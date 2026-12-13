@@ -453,6 +453,28 @@ fn imul() {
 }
 
 #[test]
+fn rotates_carry() {
+    // RCL/RCR read CF, which run_case seeds randomly, so this exercises both
+    // CF=0 and CF=1 entry states alongside random operand/count values.
+    let cases = vec![
+        reg("rcl r64,1", asm(|a| a.rcl(rax, 1i32))),
+        reg("rcl r64,imm", asm(|a| a.rcl(rbx, 7i32))),
+        reg("rcr r64,1", asm(|a| a.rcr(rdx, 1i32))),
+        reg("rcr r64,imm", asm(|a| a.rcr(rsi, 13i32))),
+        reg("rcl r32,1", asm(|a| a.rcl(eax, 1i32))),
+        reg("rcr r32,1", asm(|a| a.rcr(ebx, 1i32))),
+        reg("rcl r32,imm", asm(|a| a.rcl(ecx, 5i32))),
+        reg("rcr r64,imm63", asm(|a| a.rcr(rax, 63i32))),
+        reg("rcl r32,imm31", asm(|a| a.rcl(eax, 31i32))),
+        reg("rcl r64,cl", asm(|a| a.rcl(rax, cl))),
+        reg("rcr r32,cl", asm(|a| a.rcr(ebx, cl))),
+    ];
+    for c in &cases {
+        run_case(c, 500, 0x6C1 ^ c.name.len() as u64);
+    }
+}
+
+#[test]
 fn mulwide() {
     // 1-operand MUL/IMUL: RDX:RAX = RAX * src. Leaves SF/ZF/PF/AF undefined
     // (unchanged on both sides), so run_case's full comparison is valid.

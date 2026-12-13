@@ -687,6 +687,233 @@ impl Compiler {
         self.write_gpr(dst, width, res);
     }
 
+    /// Lower an immediate-count RCL/RCR with exact flags. CF is one extra bit
+    /// beyond the operand, so together they form a `width+1`-bit ring; see
+    /// the module-level derivation in `lower_rotate_carry_cl`'s sibling
+    /// comment. CL-count RCL/RCR are lowered by `lower_rotate_carry_cl`.
+    fn lower_rotate_carry(&mut self, kind: RotKind, dst: Gpr, count: Operand)
+        -> Result<(), CompileError> {
+        let width = dst.width;
+        let w = mem_width(width);
+        let bits = width.bits() as u64;
+        let cmask = if width == Width::W64 { 0x3F } else { 0x1F };
+        let n = match count {
+            Operand::Imm(v) => v & cmask,
+            Operand::Reg(g) => {
+                self.lower_rotate_carry_cl(kind, dst, g);
+                return Ok(());
+            }
+        };
+        if n == 0 {
+            return Ok(()); // no operand or flag change
+        }
+        let a = self.read_gpr(dst, width);
+        let one = self.one;
+        let t1 = self.b.reg();
+        let t2 = self.b.reg();
+        // The "wrap-around" term is a shift by `bits - n + 1`, which hits
+        // exactly `bits` when n == 1 — the VM's shift opcodes mask the count
+        // mod `bits`, so a literal shift by `bits` returns the input
+        // unchanged rather than 0. Short-circuit that one case to the zero
+        // register instead (every other n keeps the shift amount in
+        // [1, bits-1], where the VM's masking is a no-op).
+        let t3 = if n == 1 {
+            self.zero
+        } else {
+            let t3 = self.b.reg();
+            let sh = self.imm(bits - n + 1);
+            match kind {
+                RotKind::Rol => self.b.shr(t3, a, sh, w),
+                RotKind::Ror => self.b.shl(t3, a, sh, w),
+            }
+            t3
+        };
+        match kind {
+            RotKind::Rol => {
+                let ln = self.imm(n);
+                self.b.shl(t1, a, ln, w);
+                let sh2 = self.imm(n - 1);
+                self.b.shl(t2, CF, sh2, w);
+            }
+            RotKind::Ror => {
+                let ln = self.imm(n);
+                self.b.shr(t1, a, ln, w);
+                let sh2 = self.imm(bits - n);
+                self.b.shl(t2, CF, sh2, w);
+            }
+        }
+        let tmp = self.b.reg();
+        self.b.or(tmp, t1, t2);
+        let res = self.b.reg();
+        self.b.or(res, tmp, t3);
+        // CF: the bit of the ORIGINAL operand that rotates into the carry —
+        // bit(bits-n) for RCL, bit(n-1) for RCR.
+        let cf = {
+            let shamt = match kind {
+                RotKind::Rol => self.imm(bits - n),
+                RotKind::Ror => self.imm(n - 1),
+            };
+            let m = self.b.reg();
+            self.b.shr(m, a, shamt, w);
+            let d = self.b.reg();
+            self.b.and(d, m, one);
+            d
+        };
+        self.b.mov(CF, cf);
+        if n == 1 {
+            let shamt = self.imm(bits - 1);
+            let mtmp = self.b.reg();
+            self.b.shr(mtmp, res, shamt, w);
+            let msb = self.b.reg();
+            self.b.and(msb, mtmp, one);
+            let of = match kind {
+                RotKind::Rol => {
+                    let x = self.b.reg();
+                    self.b.xor(x, msb, cf);
+                    x
+                }
+                RotKind::Ror => {
+                    let shamt2 = self.imm(bits - 2);
+                    let m2 = self.b.reg();
+                    self.b.shr(m2, res, shamt2, w);
+                    let b2 = self.b.reg();
+                    self.b.and(b2, m2, one);
+                    let x = self.b.reg();
+                    self.b.xor(x, msb, b2);
+                    x
+                }
+            };
+            self.b.mov(OF, of);
+        }
+        // SF/ZF/PF/AF left unchanged (RCL/RCR do not touch them).
+        self.write_gpr(dst, width, res);
+        Ok(())
+    }
+
+    /// Runtime-count (CL) RCL/RCR.
+    ///
+    /// **Derivation.** CF is one extra bit beyond the `width`-bit operand, so
+    /// together they form a `width+1`-bit ring; rotating it left/right by `n`
+    /// and splitting the result back into `(new_a, new_cf)` gives (for
+    /// `1 <= n <= bits-1` — the only range `n` can take here, since the 5/6-bit
+    /// count mask this lifter uses is always `< bits+1`, so the `MOD (bits+1)`
+    /// the ISA defines is a no-op; see `vmguard-lift::Machine::rotate_carry`):
+    /// * RCL: `new_cf = bit(bits-n)(a)`;
+    ///   `new_a = (a<<n) | (cf<<(n-1)) | (a>>(bits-n+1))`.
+    /// * RCR: `new_cf = bit(n-1)(a)`;
+    ///   `new_a = (a>>n) | (cf<<(bits-n)) | (a<<(bits-n+1))`.
+    ///
+    /// Unlike plain ROL/ROR's CL lowering, `new_a` does not reduce to the
+    /// unmodified `a` at `n == 0` on its own (the carry-bit term doesn't
+    /// vanish by itself), so the destination value itself — not just the
+    /// flags — is mask-selected on `n != 0`. OF is mask-selected on `n == 1`,
+    /// matching plain ROL/ROR's CL lowering (and the `a >> (bits-n+1)` term
+    /// at `n == 1` would wrap the same way the immediate-count version special
+    /// -cases, so it too is mask-selected to 0 there instead).
+    fn lower_rotate_carry_cl(&mut self, kind: RotKind, dst: Gpr, cl: Gpr) {
+        let width = dst.width;
+        let w = mem_width(width);
+        let bits = width.bits() as u64;
+        let cmask = if width == Width::W64 { 0x3F } else { 0x1F };
+        let one = self.one;
+        let a = self.read_gpr(dst, width);
+        let clv = self.read_gpr(cl, Width::W8);
+        let cmr = self.imm(cmask);
+        let n = self.b.reg();
+        self.b.and(n, clv, cmr);
+
+        // nz = (n != 0), is_one = (n == 1), as all-ones/all-zero masks.
+        let isz = self.b.reg();
+        self.b.fzero(isz, n, MemWidth::B1);
+        let nz = self.b.reg();
+        self.b.xor(nz, isz, one);
+        let mask_nz = self.b.reg();
+        self.b.neg(mask_nz, nz);
+        let nm1 = self.b.reg();
+        self.b.xor(nm1, n, one);
+        let iso = self.b.reg();
+        self.b.fzero(iso, nm1, MemWidth::B1);
+        let mask_one = self.b.reg();
+        self.b.neg(mask_one, iso);
+
+        let bi = self.imm(bits);
+        let bits_minus_n = self.b.reg();
+        self.b.sub(bits_minus_n, bi, n);
+        let n_minus_1 = self.b.reg();
+        self.b.sub(n_minus_1, n, one);
+
+        let t1 = self.b.reg();
+        let t2 = self.b.reg();
+        let t3_raw = self.b.reg();
+        match kind {
+            RotKind::Rol => {
+                self.b.shl(t1, a, n, w);
+                self.b.shl(t2, CF, n_minus_1, w);
+                let sh = self.b.reg();
+                self.b.add(sh, bits_minus_n, one);
+                self.b.shr(t3_raw, a, sh, w);
+            }
+            RotKind::Ror => {
+                self.b.shr(t1, a, n, w);
+                self.b.shl(t2, CF, bits_minus_n, w);
+                let sh = self.b.reg();
+                self.b.add(sh, bits_minus_n, one);
+                self.b.shl(t3_raw, a, sh, w);
+            }
+        }
+        // Force the wrap-around term to 0 exactly when n == 1 (see doc comment).
+        let t3 = self.select_mask(mask_one, self.zero, t3_raw);
+        let tmp = self.b.reg();
+        self.b.or(tmp, t1, t2);
+        let cand = self.b.reg();
+        self.b.or(cand, tmp, t3);
+
+        // CF candidate from the ORIGINAL a (garbage, and discarded below, at n==0).
+        let cf_cand = {
+            let shamt = match kind {
+                RotKind::Rol => bits_minus_n,
+                RotKind::Ror => n_minus_1,
+            };
+            let m = self.b.reg();
+            self.b.shr(m, a, shamt, w);
+            let d = self.b.reg();
+            self.b.and(d, m, one);
+            d
+        };
+
+        // OF candidate from the rotated candidate result (only selected at n==1,
+        // where `cand` already equals the true result).
+        let shamt = self.imm(bits - 1);
+        let mtmp = self.b.reg();
+        self.b.shr(mtmp, cand, shamt, w);
+        let msb = self.b.reg();
+        self.b.and(msb, mtmp, one);
+        let of_cand = match kind {
+            RotKind::Rol => {
+                let x = self.b.reg();
+                self.b.xor(x, msb, cf_cand);
+                x
+            }
+            RotKind::Ror => {
+                let shamt2 = self.imm(bits - 2);
+                let m2 = self.b.reg();
+                self.b.shr(m2, cand, shamt2, w);
+                let b2 = self.b.reg();
+                self.b.and(b2, m2, one);
+                let x = self.b.reg();
+                self.b.xor(x, msb, b2);
+                x
+            }
+        };
+
+        let newcf = self.select_mask(mask_nz, cf_cand, CF);
+        let newof = self.select_mask(mask_one, of_cand, OF);
+        let newres = self.select_mask(mask_nz, cand, a);
+        self.b.mov(CF, newcf);
+        self.b.mov(OF, newof);
+        self.write_gpr(dst, width, newres);
+    }
+
     /// Lower 2-/3-operand IMUL: `dst = a * b` with CF=OF on signed overflow.
     fn lower_imul(&mut self, dst: Gpr, a: Operand, b: Operand) {
         let width = dst.width;
@@ -915,6 +1142,7 @@ impl Compiler {
             Op::Unary { kind, dst } => self.lower_unary(*kind, *dst),
             Op::Shift { kind, dst, count } => self.lower_shift(*kind, *dst, *count)?,
             Op::Rotate { kind, dst, count } => self.lower_rotate(*kind, *dst, *count)?,
+            Op::RotateCarry { kind, dst, count } => self.lower_rotate_carry(*kind, *dst, *count)?,
             Op::Imul { dst, a, b } => self.lower_imul(*dst, *a, *b),
             Op::MulWide { signed, src, width } => self.lower_mulwide(*signed, *src, *width),
             Op::Push { src } => self.lower_push(*src),

@@ -267,6 +267,10 @@ pub enum Op {
     Shift { kind: ShiftKind, dst: Gpr, count: Operand },
     /// ROL/ROR of `dst` by `count` (an immediate or CL). W32/W64 only.
     Rotate { kind: RotKind, dst: Gpr, count: Operand },
+    /// RCL/RCR of `dst` by `count` (an immediate or CL): rotate through CF,
+    /// treating CF as one extra bit beyond `dst` (a `width`+1-bit ring).
+    /// `kind` reuses `RotKind` (`Rol` = RCL, `Ror` = RCR). W32/W64 only.
+    RotateCarry { kind: RotKind, dst: Gpr, count: Operand },
     /// `dst = a * b` (two-/three-operand IMUL; low `dst.width` bits). Sets
     /// CF/OF on signed overflow; SF/ZF/PF/AF undefined. W32/W64 only.
     Imul { dst: Gpr, a: Operand, b: Operand },
@@ -576,6 +580,14 @@ fn lift_rotate(instr: &Instruction, kind: RotKind) -> Op {
     }
 }
 
+/// Lift RCL/RCR.
+fn lift_rotate_carry(instr: &Instruction, kind: RotKind) -> Op {
+    match shift_dst_count(instr) {
+        Some((dst, count)) => Op::RotateCarry { kind, dst, count },
+        None => unsupported(instr),
+    }
+}
+
 /// Lift 2-/3-operand IMUL (1-operand RDX:RAX form deferred). Destination must
 /// be a W32/W64 register; source operands must be register/immediate.
 fn lift_imul(instr: &Instruction) -> Op {
@@ -698,6 +710,8 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Sar => lift_shift(instr, ShiftKind::Sar),
         Mnemonic::Rol => lift_rotate(instr, RotKind::Rol),
         Mnemonic::Ror => lift_rotate(instr, RotKind::Ror),
+        Mnemonic::Rcl => lift_rotate_carry(instr, RotKind::Rol),
+        Mnemonic::Rcr => lift_rotate_carry(instr, RotKind::Ror),
         Mnemonic::Imul => {
             if instr.op_count() == 1 {
                 lift_mulwide(instr, true)
@@ -991,6 +1005,13 @@ impl Machine {
                     let r = self.rotate(*kind, a, cnt, w);
                     self.write(*dst, r);
                 }
+                Op::RotateCarry { kind, dst, count } => {
+                    let w = dst.width;
+                    let a = self.read(*dst);
+                    let cnt = self.operand(*count, w);
+                    let r = self.rotate_carry(*kind, a, cnt, w);
+                    self.write(*dst, r);
+                }
                 Op::Imul { dst, a, b } => {
                     let w = dst.width;
                     let av = self.operand(*a, w);
@@ -1256,6 +1277,43 @@ impl Machine {
         }
         // SF/ZF/PF/AF unchanged.
         r
+    }
+
+    /// RCL/RCR with exact x86 "rotate through carry" semantics: CF is one
+    /// extra bit beyond the `width`-bit operand, so together they form a
+    /// `width+1`-bit ring. Affects only CF and, for a count of 1, OF
+    /// (SF/ZF/PF/AF untouched). The count mask (5/6 bits, same as ROL/ROR)
+    /// is always `< width+1`, so unlike 8/16-bit RCL/RCR there is no further
+    /// `MOD (width+1)` reduction to do for the W32/W64 operands this lifter
+    /// supports.
+    fn rotate_carry(&mut self, kind: RotKind, a: u64, cnt: u64, w: Width) -> u64 {
+        let bits = w.bits();
+        let m = w.mask();
+        let mut a = a & m;
+        let n = cnt & shift_count_mask(w);
+        if n == 0 {
+            return a; // no operand or flag change
+        }
+        let mut cf = self.cf as u64;
+        for _ in 0..n {
+            let new_cf = match kind {
+                RotKind::Rol => (a >> (bits - 1)) & 1,
+                RotKind::Ror => a & 1,
+            };
+            a = match kind {
+                RotKind::Rol => ((a << 1) | cf) & m,
+                RotKind::Ror => (a >> 1) | (cf << (bits - 1)),
+            };
+            cf = new_cf;
+        }
+        self.cf = cf != 0;
+        if n == 1 {
+            self.of = match kind {
+                RotKind::Rol => (((a >> (bits - 1)) & 1) ^ cf) != 0,
+                RotKind::Ror => (((a >> (bits - 1)) & 1) ^ ((a >> (bits - 2)) & 1)) != 0,
+            };
+        }
+        a
     }
 
     /// Two-/three-operand IMUL: `dst = a * b` (low `w` bits). CF=OF iff the

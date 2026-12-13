@@ -589,9 +589,6 @@ of 1) are applied **branchlessly** with a mask-select
 all six flags, 500 random counts/case covering 0, 1 and >1). `vm-core` 194,
 protect 7. clippy clean; Windows check passes.
 
-**Next P26 increments:** RCL/RCR; 1-operand MUL/IMUL and DIV/IDIV (RDX:RAX +
-`#DE`); then indirect JMP/CALL and the VM-exit path for API calls (2I).
-
 ### P26 increment 7 — 1-operand MUL/IMUL (RDX:RAX) ✅
 
 `mul`/`imul r/m` (one explicit operand) write the full double-width product
@@ -621,6 +618,47 @@ computed for the 2-/3-operand form).
 6 flags, register and memory source, 64- and 32-bit, 400 random trials/case).
 `vm-core` 194 (opcodes covered by the existing 128-bit reference test);
 protect 7. clippy clean; Windows check passes.
+
+### P26 increment 8 — RCL/RCR (rotate through carry) ✅
+
+RCL/RCR rotate CF together with the operand, as one `width+1`-bit ring — the
+first op whose flag input (CF) also feeds back into the *result*, not just
+the other way around.
+
+* **lifter:** `Op::RotateCarry { kind, dst, count }` (reusing `RotKind`:
+  `Rol`=RCL, `Ror`=RCR); `Machine::rotate_carry` is a straightforward
+  **bit-serial reference** — one iteration per count, shifting CF in and the
+  top/bottom bit out each step — kept deliberately independent of the
+  compiler's closed-form math below, as a second, differently-derived check.
+* **compiler:** `lower_rotate_carry`/`_cl` use a closed form derived from
+  treating CF as bit `width` of a `width+1`-bit value: `new_cf = bit(bits-n)
+  (a)` and `new_a = (a<<n) | (cf<<(n-1)) | (a>>(bits-n+1))` for RCL (mirrored
+  for RCR). The lifter's 5/6-bit count mask is always `< width+1`, so the
+  ISA's `MOD (width+1)` reduction is a no-op here — one less thing to
+  implement. Two sharp edges, both hit and fixed before the tests ever ran:
+  the wrap-around term's shift amount hits exactly `width` when `n == 1`
+  (the VM masks a shift-by-`width` down to shift-by-0, returning the input
+  unchanged instead of 0 — forced to the zero register/mask-selected
+  instead); and — unlike plain ROL/ROR's CL lowering, where the result
+  reduces to the unmodified operand at `n == 0` on its own — the carry term
+  does not vanish by itself at `n == 0`, so the CL variant mask-selects the
+  destination *value*, not just the flags.
+* Both the bit-serial `Machine` and the closed-form compiler passed their
+  respective verification on the first run, independently corroborating the
+  derivation (a bit-serial loop and a closed-form bit-trick failing the same
+  way would be an unlikely coincidence).
+
+**Verified.** `vmguard-lift` **28** (`rotate_carry`: `rcl`/`rcr` by 1, by an
+odd immediate, by the full-width-minus-1 boundary, and by CL, 64- and
+32-bit, under both CF=0 and CF=1 entry states, vs the **real CPU** — CF is
+forced deterministically via an already-verified XOR/overflowing-ADD prefix
+that never touches the actual operand or count register); `vmguard-compile`
+**18** (`rotates_carry`: compiled VM vs `Machine`, all 16 GPRs + 6 flags +
+CF entry randomized by `run_case`, 11 forms incl. CL-count, 500 trials/case).
+`vm-core` 194, protect 7. clippy clean; Windows check passes.
+
+**Next P26 increments:** DIV/IDIV (RDX:RAX + `#DE`); then indirect JMP/CALL
+and the VM-exit path for API calls (2I).
 
 ---
 

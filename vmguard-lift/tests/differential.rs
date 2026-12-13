@@ -429,6 +429,59 @@ fn rotates() {
     }
 }
 
+// --- P26 inc8: RCL/RCR (rotate through CF), verified against the CPU ---
+
+#[test]
+fn rotate_carry() {
+    // RCL/RCR read CF as part of the rotation, so each case first forces a
+    // known CF via a scratch op already proven against the CPU elsewhere (XOR
+    // always clears CF; an overflowing 8-bit ADD always sets it) — using EDX,
+    // which none of these cases otherwise reads, so it never disturbs the
+    // actual rcl/rcr operand or (where used) the CL count.
+    fn cf0(a: &mut CodeAssembler) -> Result<(), IcedError> {
+        a.xor(edx, edx)
+    }
+    fn cf1(a: &mut CodeAssembler) -> Result<(), IcedError> {
+        a.mov(dl, 0xFFi32)?;
+        a.add(dl, 1i32)
+    }
+    fn rc_check(
+        build: impl Fn(&mut CodeAssembler) -> Result<(), IcedError>,
+        args: [u64; 6],
+        cmp_of: bool,
+    ) {
+        let vbytes = asm(|a| { build(a)?; a.ret() });
+        let fbytes = asm(|a| { build(a)?; a.pushfq()?; a.pop(rax)?; a.ret() });
+        let nv = run_native(&vbytes, args);
+        let rf = run_native(&fbytes, args);
+        let (cf, of) = (rf & 1 != 0, rf >> 11 & 1 != 0);
+        let m = interp(&vbytes, args);
+        assert_eq!(m.gpr[RAX as usize], nv, "rcl/rcr value");
+        assert_eq!(m.cf, cf, "rcl/rcr CF (rflags={rf:#x})");
+        if cmp_of {
+            assert_eq!(m.of, of, "rcl/rcr OF (count 1)");
+        }
+    }
+    type CfSet = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    for args in corpus() {
+        for cfset in [cf0 as CfSet, cf1 as CfSet] {
+            rc_check(|a| { cfset(a)?; a.mov(rax, rdi)?; a.rcl(rax, 1i32) }, args, true);
+            rc_check(|a| { cfset(a)?; a.mov(rax, rdi)?; a.rcl(rax, 7i32) }, args, false);
+            rc_check(|a| { cfset(a)?; a.mov(rax, rdi)?; a.rcr(rax, 1i32) }, args, true);
+            rc_check(|a| { cfset(a)?; a.mov(rax, rdi)?; a.rcr(rax, 13i32) }, args, false);
+            rc_check(|a| { cfset(a)?; a.mov(rax, rdi)?; a.rcl(eax, 1i32) }, args, true);
+            rc_check(|a| { cfset(a)?; a.mov(rax, rdi)?; a.rcr(eax, 1i32) }, args, true);
+            rc_check(|a| { cfset(a)?; a.mov(rax, rdi)?; a.rcl(eax, 5i32) }, args, false);
+            rc_check(|a| { cfset(a)?; a.mov(rax, rdi)?; a.rcr(rax, 63i32) }, args, false);
+            rc_check(|a| { cfset(a)?; a.mov(rax, rdi)?; a.rcl(eax, 31i32) }, args, false);
+            // CL count: RCX is fixed at 4 by `corpus()` (args[3]), same
+            // convention as the existing ROL/ROR `cl` case below.
+            rc_check(|a| { cfset(a)?; a.mov(rax, rdi)?; a.rcl(rax, cl) }, args, false);
+            rc_check(|a| { cfset(a)?; a.mov(rax, rdi)?; a.rcr(eax, cl) }, args, false);
+        }
+    }
+}
+
 // --- P26 inc3: 2-/3-operand IMUL, verified against the CPU (value + CF + OF) ---
 
 #[test]
