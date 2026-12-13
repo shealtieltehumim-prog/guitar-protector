@@ -1264,6 +1264,17 @@ impl Compiler {
             | Op::JmpExt { .. } => {
                 unreachable!("control-flow op routed to lower()")
             }
+            Op::BitScan { reverse, dst, src, width } => {
+                let val = self.read_alusrc(*src, *width);
+                let zf_reg: Reg = ZF;
+                let dst_r = self.gpr[dst.idx as usize];
+                let mw = mem_width(*width);
+                if *reverse {
+                    self.b.bsr(dst_r, val, zf_reg, mw);
+                } else {
+                    self.b.bsf(dst_r, val, zf_reg, mw);
+                }
+            }
             Op::Leave => {
                 let bp = self.gpr[5]; // RBP
                 let sp = self.gpr[4]; // RSP

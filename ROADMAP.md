@@ -817,7 +817,25 @@ seeded memory at frame_base.
 **Counts.** vmguard-lift 30 · vmguard-compile 29 · vm-core 196 ·
 protect 7.  clippy clean; Windows check passes.
 
-**Next P26 increments:** bit ops (BSF/BSR, BT/BTS/BTR/BTC), SHLD/SHRD,
+### Increment 14 — BSF/BSR (bit scan forward/reverse)
+
+**Lifter:** New `Op::BitScan { reverse, dst, src: AluSrc, width }`.
+BSF scans from LSB, BSR from MSB. ZF=1 when src==0 (dst unchanged);
+otherwise ZF=0, dst = bit index.
+
+**Machine:** Direct implementation using `trailing_zeros()`/`leading_zeros()`.
+
+**VM:** Two new opcodes `BSF` (0x24) and `BSR` (0x25) — `dst, src, zf, width`.
+
+**Compiler:** Reads src via `read_alusrc`, emits `bsf`/`bsr` VM op.
+
+**Tests:** 4 new pipeline tests (bsf_reg, bsf_reg64, bsr_reg, bsr_reg64),
+each 100 randomized trials, with half src=0 to exercise ZF path.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 30 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next P26 increments:** BT/BTS/BTR/BTC, POPCNT/LZCNT/TZCNT, SHLD/SHRD,
 string ops, remaining ISA gaps.
 
 ---

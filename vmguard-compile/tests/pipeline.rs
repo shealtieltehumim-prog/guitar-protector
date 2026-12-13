@@ -1071,3 +1071,136 @@ fn leave() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// BSF (bit scan forward)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bsf_reg() {
+    let bytes = asm(|a| {
+        a.bsf(ecx, edx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "BSF should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile bsf");
+
+    let mut rng = Rng(0xB5F0_0001);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        // half the trials: src=0 (ZF=1, dst unchanged)
+        if trial % 2 == 0 {
+            gpr[2] = 0; // EDX = 0
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("bsf", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn bsf_reg64() {
+    let bytes = asm(|a| {
+        a.bsf(rcx, rdx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "BSF64 should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile bsf64");
+
+    let mut rng = Rng(0xB5F0_0002);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        if trial % 2 == 0 {
+            gpr[2] = 0;
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("bsf64", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BSR (bit scan reverse)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bsr_reg() {
+    let bytes = asm(|a| {
+        a.bsr(ecx, edx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "BSR should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile bsr");
+
+    let mut rng = Rng(0xB5E0_0001);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        if trial % 2 == 0 {
+            gpr[2] = 0;
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("bsr", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn bsr_reg64() {
+    let bytes = asm(|a| {
+        a.bsr(rcx, rdx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "BSR64 should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile bsr64");
+
+    let mut rng = Rng(0xB5E0_0002);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        if trial % 2 == 0 {
+            gpr[2] = 0;
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("bsr64", trial, &lifted, &prog, gpr, flags, None);
+    }
+}

@@ -333,6 +333,10 @@ pub enum Op {
     JmpExt { target: AluSrc },
     /// `leave` = `mov rsp, rbp; pop rbp`. Single op to preserve 1:1 mapping.
     Leave,
+    /// BSF/BSR: scan `src` for the first set bit (forward from LSB or reverse
+    /// from MSB). Sets ZF=1 if src==0 (dst unchanged); otherwise ZF=0 and
+    /// dst = bit index. Other flags undefined.
+    BitScan { reverse: bool, dst: Gpr, src: AluSrc, width: Width },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -731,6 +735,25 @@ fn lift_call(instr: &Instruction) -> Op {
     }
 }
 
+fn lift_bitscan(instr: &Instruction, reverse: bool) -> Op {
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let src = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) if g.width == dst.width => AluSrc::Reg(g),
+            _ => return unsupported(instr),
+        },
+        OpKind::Memory => match mem_ref(instr) {
+            Some(m) => AluSrc::Mem(m),
+            None => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    Op::BitScan { reverse, dst, src, width: dst.width }
+}
+
 fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>) -> Op {
     // Near branches (conditional and unconditional) resolve to op indices.
     if let Some(cc) = cc_of(instr.mnemonic()) {
@@ -811,6 +834,8 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
             _ => unsupported(instr),
         },
         Mnemonic::Leave => Op::Leave,
+        Mnemonic::Bsf => lift_bitscan(instr, false),
+        Mnemonic::Bsr => lift_bitscan(instr, true),
         Mnemonic::Lahf => Op::Lahf,
         Mnemonic::Ret | Mnemonic::Retf => Op::Ret,
         _ => unsupported(instr),
@@ -1203,6 +1228,20 @@ impl Machine {
                     let (va, vb) = (self.read(*a), self.read(*b));
                     self.write(*a, vb);
                     self.write(*b, va);
+                }
+                Op::BitScan { reverse, dst, src, width } => {
+                    let v = self.read_alusrc(*src, *width) & width.mask();
+                    if v == 0 {
+                        self.zf = true;
+                    } else {
+                        self.zf = false;
+                        let bit = if *reverse {
+                            63 - v.leading_zeros()
+                        } else {
+                            v.trailing_zeros()
+                        };
+                        self.write(*dst, bit as u64);
+                    }
                 }
                 Op::Lahf => {
                     let byte = (self.sf as u64) << 7

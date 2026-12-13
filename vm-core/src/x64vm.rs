@@ -127,6 +127,13 @@ pub const CALL_NATIVE: u8 = 0x22;
 /// `JMP_NATIVE reg` — halt execution with `VmError::JmpNative(reg[r])`.
 /// Tail-call / indirect jump to external code; the VM does not resume.
 pub const JMP_NATIVE: u8 = 0x23;
+/// `BSF dst, src, width` — bit scan forward: dst = trailing_zeros(src)
+/// masked to `width` bits. If src==0: dst=src unchanged, zf_reg=1;
+/// else zf_reg=0.
+pub const BSF: u8 = 0x24;
+/// `BSR dst, src, width` — bit scan reverse: dst = (width_bits-1) - leading_zeros.
+/// Same zero semantics as BSF.
+pub const BSR: u8 = 0x25;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,6 +368,20 @@ impl Builder {
     pub fn jmp_native(&mut self, addr_reg: Reg) {
         self.u8(JMP_NATIVE);
         self.r(addr_reg);
+    }
+    pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
+        self.u8(BSF);
+        self.r(dst);
+        self.r(src);
+        self.r(zf);
+        self.u8(width as u8);
+    }
+    pub fn bsr(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
+        self.u8(BSR);
+        self.r(dst);
+        self.r(src);
+        self.r(zf);
+        self.u8(width as u8);
     }
 
     // --- labels + jumps ---
@@ -1030,6 +1051,32 @@ impl Vm {
                 JMP_NATIVE => {
                     let addr = self.get(c.reg()?)?;
                     return Err(VmError::JmpNative(addr));
+                }
+                BSF => {
+                    let dst = c.reg()?;
+                    let src_val = self.get(c.reg()?)?;
+                    let zf = c.reg()?;
+                    let w = c.width()?;
+                    let masked = src_val & wmask(w);
+                    if masked == 0 {
+                        self.set(zf, 1)?;
+                    } else {
+                        self.set(zf, 0)?;
+                        self.set(dst, masked.trailing_zeros() as u64)?;
+                    }
+                }
+                BSR => {
+                    let dst = c.reg()?;
+                    let src_val = self.get(c.reg()?)?;
+                    let zf = c.reg()?;
+                    let w = c.width()?;
+                    let masked = src_val & wmask(w);
+                    if masked == 0 {
+                        self.set(zf, 1)?;
+                    } else {
+                        self.set(zf, 0)?;
+                        self.set(dst, 63 - masked.leading_zeros() as u64)?;
+                    }
                 }
                 other => return Err(VmError::BadOpcode(other)),
             }
