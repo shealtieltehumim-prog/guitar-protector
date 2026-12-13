@@ -121,6 +121,9 @@ pub const IDIV_Q: u8 = 0x20;
 /// `dst = SIGNED remainder of (reg[hi]:reg[lo]) / reg[divisor]` at `width`
 /// (the RDX half of a 1-operand IDIV). Same error condition as [`IDIV_Q`].
 pub const IDIV_R: u8 = 0x21;
+/// `CALL_NATIVE reg` — halt execution with `VmError::CallNative(reg[r])`.
+/// The outer stub reads the address and performs the native call.
+pub const CALL_NATIVE: u8 = 0x22;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,6 +350,10 @@ impl Builder {
     }
     pub fn halt(&mut self) {
         self.u8(HALT);
+    }
+    pub fn call_native(&mut self, addr_reg: Reg) {
+        self.u8(CALL_NATIVE);
+        self.r(addr_reg);
     }
 
     // --- labels + jumps ---
@@ -647,6 +654,9 @@ pub enum VmError {
     /// which aborts the run the same way a real divide-by-zero or overflow
     /// aborts execution.
     DivideFault,
+    /// The bytecode executed a `CALL_NATIVE` instruction. The outer stub
+    /// should perform a native call to the given address and re-enter the VM.
+    CallNative(u64),
 }
 
 impl std::fmt::Display for VmError {
@@ -658,6 +668,7 @@ impl std::fmt::Display for VmError {
             VmError::BadRegister(r) => write!(f, "register {r} out of range"),
             VmError::StepLimit => write!(f, "exceeded step limit"),
             VmError::DivideFault => write!(f, "divide fault (#DE): divisor 0 or quotient overflow"),
+            VmError::CallNative(a) => write!(f, "call native 0x{a:016X}"),
         }
     }
 }
@@ -1000,6 +1011,10 @@ impl Vm {
                         Some((_, r)) => self.set(d, r)?,
                         None => return Err(VmError::DivideFault),
                     }
+                }
+                CALL_NATIVE => {
+                    let addr = self.get(c.reg()?)?;
+                    return Err(VmError::CallNative(addr));
                 }
                 other => return Err(VmError::BadOpcode(other)),
             }

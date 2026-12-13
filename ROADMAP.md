@@ -753,8 +753,34 @@ verification boundary.
 **Counts.** vmguard-lift 30 · vmguard-compile 23 · vm-core 196 ·
 protect 7.  clippy clean; Windows check passes.
 
-**Next P26 increments:** CALL (direct near), indirect JMP/CALL, and the
-VM-exit path for API calls (2I).
+### Increment 11 — CALL + VM-exit (CallExt / CALL_NATIVE)
+
+Implements the full CALL instruction across all three layers, including the
+VM-exit path needed to call external/API functions from virtualized code
+(AGENT_MANDATE 2I).
+
+**Lifter:** New `Op::CallExt { target: AluSrc }` IR op. `lift_call()`
+handles: `call [rip+disp]` (IAT pattern) → `Mem`, `call reg` → `Reg`,
+`call [reg+disp]` → `Mem`, `call rel32` (direct) → `Imm(absolute)`.
+Machine halts with `call_ext_target = Some(addr)`.
+
+**VM:** New `CALL_NATIVE` opcode (0x22) + `VmError::CallNative(u64)`.
+Reads one register, halts with the address. The outer stub performs the
+native call and re-enters the VM.
+
+**Compiler:** `CallExt` lowers in the control-flow branch of `compile()`:
+`Reg` → read GPR, `Imm` → load immediate, `Mem` → effective_addr + LOAD
+8 → `call_native`.
+
+**Tests:** 3 new pipeline tests (call_indirect_rip with 100 randomized
+trials × IAT pointer, call_indirect_reg with 100 trials, call_direct_near).
+Both Machine and VM must agree on the target address.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 26 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next P26 increments:** indirect JMP, LOOP/LOOPcc, remaining control-flow
+instructions.
 
 ---
 

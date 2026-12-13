@@ -321,6 +321,12 @@ pub enum Op {
     Jmp { target: usize },
     /// Conditional near jump: if `cc` holds, go to `target`, else fall through.
     Jcc { cc: Cc, target: usize },
+    /// External call (VM-exit): load the target function pointer from `target`
+    /// (register or memory — the IAT pattern `call [rip+disp]` uses `Mem`),
+    /// exit the VM, call natively, re-enter with RAX = return value.
+    /// Machine::run returns `false` with `call_ext_target` set to the resolved
+    /// address; x64vm halts with `VmError::CallNative(addr)`.
+    CallExt { target: AluSrc },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -681,6 +687,25 @@ fn lift_xchg(instr: &Instruction) -> Op {
     }
 }
 
+fn lift_call(instr: &Instruction) -> Op {
+    match instr.op_kind(0) {
+        OpKind::Register => match map_reg(instr.op_register(0)) {
+            Some(g) if matches!(g.width, Width::W64) => {
+                Op::CallExt { target: AluSrc::Reg(g) }
+            }
+            _ => unsupported(instr),
+        },
+        OpKind::Memory => match mem_ref(instr) {
+            Some(m) => Op::CallExt { target: AluSrc::Mem(m) },
+            None => unsupported(instr),
+        },
+        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+            Op::CallExt { target: AluSrc::Imm(instr.near_branch_target()) }
+        }
+        _ => unsupported(instr),
+    }
+}
+
 fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>) -> Op {
     // Near branches (conditional and unconditional) resolve to op indices.
     if let Some(cc) = cc_of(instr.mnemonic()) {
@@ -694,6 +719,9 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
             Some(target) => Op::Jmp { target },
             None => unsupported(instr), // indirect jmp reg/[mem]: later increment
         };
+    }
+    if instr.mnemonic() == Mnemonic::Call {
+        return lift_call(instr);
     }
     // SETcc / CMOVcc share iced's condition_code() with Jcc (handled above).
     let cc_code = instr.condition_code();
@@ -854,6 +882,8 @@ pub struct Machine {
     /// addresses are used so the differential tests can share a real buffer's
     /// address space with the native CPU.
     pub mem: std::collections::HashMap<u64, u8>,
+    /// Set by `CallExt` before halting: the resolved native target address.
+    pub call_ext_target: Option<u64>,
 }
 
 impl Machine {
@@ -981,6 +1011,11 @@ impl Machine {
                     if !self.divrem(*signed, *src, *width) {
                         return false; // #DE: divide-by-zero or quotient overflow
                     }
+                }
+                Op::CallExt { target } => {
+                    let addr = self.read_alusrc(*target, Width::W64);
+                    self.call_ext_target = Some(addr);
+                    return false;
                 }
                 op => self.exec_simple(op),
             }
@@ -1142,7 +1177,7 @@ impl Machine {
                 }
                 // Control-flow and terminators are handled by `run`.
                 Op::Jmp { .. } | Op::Jcc { .. } | Op::Ret | Op::Unsupported(_)
-                | Op::DivRem { .. } => {
+                | Op::DivRem { .. } | Op::CallExt { .. } => {
                     unreachable!("control-flow op routed to exec_simple")
                 }
             }

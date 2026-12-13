@@ -10,7 +10,7 @@
 
 use iced_x86::code_asm::*;
 
-use vm_core::x64vm::Vm;
+use vm_core::x64vm::{Vm, VmError};
 use vmguard_compile::{compile, flag_regs, gpr_reg};
 use vmguard_lift::{lift, Machine, RBX, RDI};
 
@@ -785,4 +785,145 @@ fn rip_relative() {
             assert_eq!(mv, vv, "STORE rip-rel trial {trial}: mem[{:#x}]", target + off);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// CALL (VM-exit via CallExt / CALL_NATIVE)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn call_indirect_rip() {
+    // `call [rip+disp]` — the IAT call pattern. The 8-byte memory at the
+    // target address holds the function pointer; the VM should halt with
+    // VmError::CallNative carrying that pointer.
+    let base: u64 = 0x1000;
+    let mut a = CodeAssembler::new(64).unwrap();
+    let mut iat_label = a.create_label();
+    // call [rip+iat_label]  — 6-byte FF 15 xx xx xx xx
+    a.call(qword_ptr(iat_label)).unwrap();
+    // After the call: a ret so that lift sees a terminator.
+    a.ret().unwrap();
+    a.set_label(&mut iat_label).unwrap();
+    a.db(&[0u8; 8]).unwrap(); // placeholder IAT slot
+    let bytes = a.assemble(base).unwrap();
+
+    // The call instruction is 6 bytes, ret is 1 byte → IAT slot at base+7.
+    let iat_addr = base + 7;
+    // We pass only the call instruction to lift (not the ret or IAT data).
+    let call_bytes = &bytes[..6];
+    let lifted = lift(call_bytes, base);
+
+    let prog = compile(&lifted).expect("compile call [rip+disp]");
+
+    let mut rng = Rng(0xCA11_0001);
+    for trial in 0..100 {
+        let fn_ptr = rng.next() | 1; // random non-zero target
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+
+        // --- Machine ---
+        let mut m = Machine::new();
+        m.gpr = gpr;
+        // Seed the IAT slot with fn_ptr.
+        for (i, b) in fn_ptr.to_le_bytes().iter().enumerate() {
+            m.mem.insert(iat_addr + i as u64, *b);
+        }
+        let finished = m.run(&lifted.ops);
+        assert!(!finished, "trial {trial}: Machine should halt on CallExt");
+        assert_eq!(
+            m.call_ext_target,
+            Some(fn_ptr),
+            "trial {trial}: Machine.call_ext_target"
+        );
+
+        // --- VM ---
+        let mut vm = Vm::new(prog.n_regs);
+        for i in 0..16 {
+            vm.regs[gpr_reg(i) as usize] = gpr[i];
+        }
+        for (i, b) in fn_ptr.to_le_bytes().iter().enumerate() {
+            vm.mem.insert(iat_addr + i as u64, b.clone());
+        }
+        let res = vm.run(&prog);
+        assert_eq!(
+            res,
+            Err(VmError::CallNative(fn_ptr)),
+            "trial {trial}: VM should halt with CallNative"
+        );
+    }
+}
+
+#[test]
+fn call_indirect_reg() {
+    // `call rax` — the register-indirect call.
+    let base: u64 = 0x1000;
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.call(rax).unwrap(); // FF D0 — 2 bytes
+    let bytes = a.assemble(base).unwrap();
+
+    let call_bytes = &bytes[..2];
+    let lifted = lift(call_bytes, base);
+
+    let prog = compile(&lifted).expect("compile call rax");
+
+    let mut rng = Rng(0xCA11_0002);
+    for trial in 0..100 {
+        let fn_ptr = rng.next() | 1;
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[0] = fn_ptr; // RAX = fn_ptr
+
+        // --- Machine ---
+        let mut m = Machine::new();
+        m.gpr = gpr;
+        let finished = m.run(&lifted.ops);
+        assert!(!finished, "trial {trial}: Machine should halt on CallExt");
+        assert_eq!(
+            m.call_ext_target,
+            Some(fn_ptr),
+            "trial {trial}: Machine.call_ext_target"
+        );
+
+        // --- VM ---
+        let mut vm = Vm::new(prog.n_regs);
+        for i in 0..16 {
+            vm.regs[gpr_reg(i) as usize] = gpr[i];
+        }
+        let res = vm.run(&prog);
+        assert_eq!(
+            res,
+            Err(VmError::CallNative(fn_ptr)),
+            "trial {trial}: VM should halt with CallNative"
+        );
+    }
+}
+
+#[test]
+fn call_direct_near() {
+    // `call rel32` — lifts to CallExt { target: Imm(absolute) }.
+    let base: u64 = 0x1000;
+    let target: u64 = 0x2000;
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.call(target).unwrap(); // E8 xx xx xx xx — 5 bytes
+    let bytes = a.assemble(base).unwrap();
+
+    let call_bytes = &bytes[..5];
+    let lifted = lift(call_bytes, base);
+
+    let prog = compile(&lifted).expect("compile call rel32");
+
+    // --- Machine ---
+    let mut m = Machine::new();
+    let finished = m.run(&lifted.ops);
+    assert!(!finished, "Machine should halt on CallExt");
+    assert_eq!(m.call_ext_target, Some(target), "Machine.call_ext_target");
+
+    // --- VM ---
+    let mut vm = Vm::new(prog.n_regs);
+    let res = vm.run(&prog);
+    assert_eq!(res, Err(VmError::CallNative(target)), "VM CallNative");
 }
