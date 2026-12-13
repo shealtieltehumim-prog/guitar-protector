@@ -453,6 +453,23 @@ fn imul() {
 }
 
 #[test]
+fn mulwide() {
+    // 1-operand MUL/IMUL: RDX:RAX = RAX * src. Leaves SF/ZF/PF/AF undefined
+    // (unchanged on both sides), so run_case's full comparison is valid.
+    let cases = vec![
+        reg("mul r64", asm(|a| a.mul(rbx))),
+        reg("mul r32", asm(|a| a.mul(ecx))),
+        reg("imul1 r64", asm(|a| a.imul(rbx))),
+        reg("imul1 r32", asm(|a| a.imul(ecx))),
+        mem("mul [rbx]", asm(|a| a.mul(qword_ptr(rbx)))),
+        mem("imul1 [rbx]", asm(|a| a.imul(dword_ptr(rbx)))),
+    ];
+    for c in &cases {
+        run_case(c, 400, 0x4D55 ^ c.name.len() as u64);
+    }
+}
+
+#[test]
 fn push_pop() {
     // VM vs Machine, both using sparse memory at the (random) RSP, so the full
     // register + memory comparison is valid. No flags involved.

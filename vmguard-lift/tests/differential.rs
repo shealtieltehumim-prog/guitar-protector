@@ -453,6 +453,32 @@ fn imul() {
     }
 }
 
+// --- P26 inc7: 1-operand MUL/IMUL (RDX:RAX), verified against the CPU ---
+
+#[test]
+fn mulwide() {
+    fn mulwide_check(build: impl Fn(&mut CodeAssembler) -> Result<(), IcedError>, args: [u64; 6]) {
+        let vbytes = asm(|a| { build(a)?; a.ret() });
+        let hbytes = asm(|a| { build(a)?; a.mov(rax, rdx)?; a.ret() });
+        let fbytes = asm(|a| { build(a)?; a.pushfq()?; a.pop(rax)?; a.ret() });
+        let nv = run_native(&vbytes, args);
+        let nh = run_native(&hbytes, args);
+        let rf = run_native(&fbytes, args);
+        let (cf, of) = (rf & 1 != 0, rf >> 11 & 1 != 0);
+        let m = interp(&vbytes, args);
+        assert_eq!(m.gpr[RAX as usize], nv, "mulwide RAX (low)");
+        assert_eq!(m.gpr[RDX as usize], nh, "mulwide RDX (high)");
+        assert_eq!(m.cf, cf, "mulwide CF (rflags={rf:#x})");
+        assert_eq!(m.of, of, "mulwide OF (rflags={rf:#x})");
+    }
+    for args in corpus() {
+        mulwide_check(|a| { a.mov(rax, rdi)?; a.mov(rbx, rsi)?; a.mul(rbx) }, args);
+        mulwide_check(|a| { a.mov(rax, rdi)?; a.mov(rbx, rsi)?; a.imul(rbx) }, args);
+        mulwide_check(|a| { a.mov(eax, edi)?; a.mov(ebx, esi)?; a.mul(ebx) }, args);
+        mulwide_check(|a| { a.mov(eax, edi)?; a.mov(ebx, esi)?; a.imul(ebx) }, args);
+    }
+}
+
 // --- P26 inc4: PUSH/POP — stack-neutral round-trips verified against the CPU ---
 
 #[test]

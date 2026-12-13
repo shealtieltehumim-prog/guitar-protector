@@ -28,8 +28,8 @@
 use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
 use vmguard_lift::{
-    AluKind, AluSrc, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand, Rm, RotKind, ShiftKind, UnKind,
-    Width,
+    AluKind, AluSrc, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand, RAX, RDX, Rm, RotKind,
+    ShiftKind, UnKind, Width,
 };
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
@@ -703,6 +703,35 @@ impl Compiler {
         self.write_gpr(dst, width, res);
     }
 
+    /// Lower 1-operand MUL/IMUL: `RDX:RAX = RAX * src`. CF=OF when the high
+    /// half is significant; SF/ZF/PF/AF undefined.
+    fn lower_mulwide(&mut self, signed: bool, src: AluSrc, width: Width) {
+        let w = mem_width(width);
+        let rax = Gpr { idx: RAX, width };
+        let a = self.read_gpr(rax, width);
+        let b = self.read_alusrc(src, width);
+        let low = self.b.reg();
+        self.b.mul_lo(low, a, b, w);
+        let high = self.b.reg();
+        let ovf = self.b.reg();
+        if signed {
+            self.b.imul_hi(high, a, b, w);
+            // Same "does the signed product fit in `width` bits" condition
+            // as 2-/3-operand IMUL.
+            self.b.imul_ovf(ovf, a, b, w);
+        } else {
+            self.b.mul_hi(high, a, b, w);
+            let hi_zero = self.b.reg();
+            self.b.fzero(hi_zero, high, w);
+            self.b.not(ovf, hi_zero);
+        }
+        self.b.mov(CF, ovf);
+        self.b.mov(OF, ovf);
+        // SF/ZF/PF/AF undefined (left unchanged).
+        self.write_gpr(rax, width, low);
+        self.write_gpr(Gpr { idx: RDX, width }, width, high);
+    }
+
     /// `rsp -= 8; [rsp] = src`. (RSP is GPR index 4.)
     fn lower_push(&mut self, src: Operand) {
         // Snapshot the value first: read_gpr returns the live RSP register for
@@ -887,6 +916,7 @@ impl Compiler {
             Op::Shift { kind, dst, count } => self.lower_shift(*kind, *dst, *count)?,
             Op::Rotate { kind, dst, count } => self.lower_rotate(*kind, *dst, *count)?,
             Op::Imul { dst, a, b } => self.lower_imul(*dst, *a, *b),
+            Op::MulWide { signed, src, width } => self.lower_mulwide(*signed, *src, *width),
             Op::Push { src } => self.lower_push(*src),
             Op::Pop { dst } => self.lower_pop(*dst),
             Op::Lea { dst, mem } => {

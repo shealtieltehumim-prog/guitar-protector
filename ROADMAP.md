@@ -592,6 +592,36 @@ protect 7. clippy clean; Windows check passes.
 **Next P26 increments:** RCL/RCR; 1-operand MUL/IMUL and DIV/IDIV (RDX:RAX +
 `#DE`); then indirect JMP/CALL and the VM-exit path for API calls (2I).
 
+### P26 increment 7 — 1-operand MUL/IMUL (RDX:RAX) ✅
+
+`mul`/`imul r/m` (one explicit operand) write the full double-width product
+across RDX:RAX — the first op needing two destination GPRs. CF=OF signal
+whether the high half is significant (MUL: `RDX != 0`; IMUL: the product
+doesn't fit back into `width` bits, the same condition `IMUL_OVF` already
+computed for the 2-/3-operand form).
+
+* **x64vm:** two new opcodes, `MUL_HI`/`IMUL_HI` (0x1C/0x1D) — the high
+  `width` bits of the unsigned/signed product of two registers — alongside
+  the existing `MUL_LO`/`IMUL_OVF`. Extended the existing 128-bit-reference
+  `imul_ops_match_reference` test to also assert both new opcodes.
+* **lifter:** `Op::MulWide { signed, src, width }` (W32/W64, register or
+  memory source); `Mnemonic::Mul` and single-operand `Mnemonic::Imul` both
+  route to `lift_mulwide`. `Machine::mulwide` computes `(low, high)` in
+  128-bit arithmetic and sets CF=OF from the high half.
+* **compiler:** `lower_mulwide` reads RAX, computes low/high via
+  `mul_lo`+`mul_hi` or `mul_lo`+`imul_hi`, derives CF/OF (reusing
+  `imul_ovf` for the signed case; `NOT(FZERO(high))` for the unsigned case),
+  then writes RAX (low) and RDX (high) — in that order, so a source operand
+  that happens to alias RAX/RDX (e.g. `mul rax`) is still read before being
+  overwritten, since all intermediate values live in fresh VM registers.
+
+**Verified.** `vmguard-lift` **27** (`mulwide`: `mul`/`imul r64|r32,reg`, RAX
++ RDX + CF + OF vs the **real CPU** over the boundary-value corpus);
+`vmguard-compile` **17** (`mulwide`: compiled VM vs `Machine`, all 16 GPRs +
+6 flags, register and memory source, 64- and 32-bit, 400 random trials/case).
+`vm-core` 194 (opcodes covered by the existing 128-bit reference test);
+protect 7. clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

@@ -270,6 +270,10 @@ pub enum Op {
     /// `dst = a * b` (two-/three-operand IMUL; low `dst.width` bits). Sets
     /// CF/OF on signed overflow; SF/ZF/PF/AF undefined. W32/W64 only.
     Imul { dst: Gpr, a: Operand, b: Operand },
+    /// 1-operand MUL/IMUL: `RDX:RAX = RAX * src` (`signed` picks IMUL). Low
+    /// half → RAX, high half → RDX; CF=OF when the high half is significant;
+    /// SF/ZF/PF/AF undefined. W32/W64 only.
+    MulWide { signed: bool, src: AluSrc, width: Width },
     /// `rsp -= 8; [rsp] = src` — 64-bit PUSH (no flags).
     Push { src: Operand },
     /// `dst = [rsp]; rsp += 8` — 64-bit POP (no flags).
@@ -592,6 +596,23 @@ fn lift_imul(instr: &Instruction) -> Op {
     }
 }
 
+/// Lift 1-operand MUL/IMUL (`RDX:RAX = RAX * r/m`). W32/W64 register or memory
+/// source.
+fn lift_mulwide(instr: &Instruction, signed: bool) -> Op {
+    let (src, width) = match instr.op_kind(0) {
+        OpKind::Register => match map_reg(instr.op_register(0)) {
+            Some(g) if matches!(g.width, Width::W32 | Width::W64) => (AluSrc::Reg(g), g.width),
+            _ => return unsupported(instr),
+        },
+        OpKind::Memory => match (mem_ref(instr), mem_width(instr)) {
+            (Some(m), Some(wd)) if matches!(wd, Width::W32 | Width::W64) => (AluSrc::Mem(m), wd),
+            _ => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    Op::MulWide { signed, src, width }
+}
+
 /// Lift PUSH (64-bit register or immediate source; memory source deferred).
 fn lift_push(instr: &Instruction) -> Op {
     match operand_of(instr, 0) {
@@ -677,7 +698,14 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Sar => lift_shift(instr, ShiftKind::Sar),
         Mnemonic::Rol => lift_rotate(instr, RotKind::Rol),
         Mnemonic::Ror => lift_rotate(instr, RotKind::Ror),
-        Mnemonic::Imul => lift_imul(instr),
+        Mnemonic::Imul => {
+            if instr.op_count() == 1 {
+                lift_mulwide(instr, true)
+            } else {
+                lift_imul(instr)
+            }
+        }
+        Mnemonic::Mul => lift_mulwide(instr, false),
         Mnemonic::Push => lift_push(instr),
         Mnemonic::Pop => lift_pop(instr),
         Mnemonic::Xchg => lift_xchg(instr),
@@ -970,6 +998,15 @@ impl Machine {
                     let r = self.imul(av, bv, w);
                     self.write(*dst, r);
                 }
+                Op::MulWide { signed, src, width } => {
+                    let w = *width;
+                    let rax = Gpr { idx: RAX, width: w };
+                    let a = self.read(rax);
+                    let b = self.read_alusrc(*src, w);
+                    let (low, high) = self.mulwide(*signed, a, b, w);
+                    self.write(rax, low);
+                    self.write(Gpr { idx: RDX, width: w }, high);
+                }
                 Op::Push { src } => {
                     let v = self.operand(*src, Width::W64);
                     let sp = self.gpr[RSP as usize].wrapping_sub(8);
@@ -1236,6 +1273,29 @@ impl Machine {
         self.of = overflow;
         // SF/ZF/PF/AF unchanged.
         r
+    }
+
+    /// 1-operand MUL/IMUL: returns `(low, high)` of `a * b` at `width`. Sets
+    /// CF=OF when the high half is significant (MUL: high != 0; IMUL: the
+    /// product does not fit in `width`); SF/ZF/PF/AF undefined.
+    fn mulwide(&mut self, signed: bool, a: u64, b: u64, w: Width) -> (u64, u64) {
+        let m = w.mask();
+        let bits = w.bits();
+        let (low, high, overflow) = if signed {
+            let full = (sign_extend(a & m, w) as i64 as i128) * (sign_extend(b & m, w) as i64 as i128);
+            let low = (full as u64) & m;
+            let high = ((full >> bits) as u64) & m;
+            let overflow = full != sign_extend(low, w) as i64 as i128;
+            (low, high, overflow)
+        } else {
+            let full = ((a & m) as u128) * ((b & m) as u128);
+            let low = (full as u64) & m;
+            let high = ((full >> bits) as u64) & m;
+            (low, high, high != 0)
+        };
+        self.cf = overflow;
+        self.of = overflow;
+        (low, high)
     }
 }
 

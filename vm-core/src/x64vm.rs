@@ -100,6 +100,12 @@ pub const MUL_LO: u8 = 0x1A;
 /// `dst = 1` iff the signed product `reg[a] * reg[b]` does not fit in a
 /// `width`-bit result (the CF/OF condition for 2-/3-operand IMUL).
 pub const IMUL_OVF: u8 = 0x1B;
+/// `dst = high `width` bits of the UNSIGNED product `reg[a] * reg[b]` (the RDX
+/// half of a 1-operand MUL).
+pub const MUL_HI: u8 = 0x1C;
+/// `dst = high `width` bits of the SIGNED product `reg[a] * reg[b]` (the RDX
+/// half of a 1-operand IMUL).
+pub const IMUL_HI: u8 = 0x1D;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,6 +445,14 @@ impl Builder {
     }
     pub fn imul_ovf(&mut self, dst: Reg, a: Reg, b: Reg, width: MemWidth) {
         self.flag3(IMUL_OVF, dst, a, b);
+        self.u8(width as u8);
+    }
+    pub fn mul_hi(&mut self, dst: Reg, a: Reg, b: Reg, width: MemWidth) {
+        self.flag3(MUL_HI, dst, a, b);
+        self.u8(width as u8);
+    }
+    pub fn imul_hi(&mut self, dst: Reg, a: Reg, b: Reg, width: MemWidth) {
+        self.flag3(IMUL_HI, dst, a, b);
         self.u8(width as u8);
     }
 
@@ -841,6 +855,20 @@ impl Vm {
                     let fits = p == sxt128(lo, w);
                     self.set(d, (!fits) as u64)?;
                 }
+                MUL_HI => {
+                    let (d, a, b, w) = (c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let a = (self.get(a)? & wmask(w)) as u128;
+                    let b = (self.get(b)? & wmask(w)) as u128;
+                    let hi = ((a * b) >> wbits(w)) as u64 & wmask(w);
+                    self.set(d, hi)?;
+                }
+                IMUL_HI => {
+                    let (d, a, b, w) = (c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let a = sxt128(self.get(a)?, w);
+                    let b = sxt128(self.get(b)?, w);
+                    let hi = ((a * b) >> wbits(w)) as u64 & wmask(w);
+                    self.set(d, hi)?;
+                }
                 other => return Err(VmError::BadOpcode(other)),
             }
         }
@@ -1199,9 +1227,11 @@ mod tests {
                 let b = if rng.next() & 3 == 0 { rng.next() & 0xFF } else { rng.next() } & mask;
                 let mut bld = Builder::new();
                 let (ra, rb) = (bld.reg(), bld.reg());
-                let (lo, ov) = (bld.reg(), bld.reg());
+                let (lo, ov, mhi, ihi) = (bld.reg(), bld.reg(), bld.reg(), bld.reg());
                 bld.mul_lo(lo, ra, rb, w);
                 bld.imul_ovf(ov, ra, rb, w);
+                bld.mul_hi(mhi, ra, rb, w);
+                bld.imul_hi(ihi, ra, rb, w);
                 let prog = bld.finish();
                 let mut vm = Vm::new(prog.n_regs);
                 vm.regs[ra as usize] = a;
@@ -1212,6 +1242,9 @@ mod tests {
                 let p = sxt(a) * sxt(b);
                 let losext = sxt((p as u64) & mask);
                 assert_eq!(vm.regs[ov as usize], (p != losext) as u64, "IMUL_OVF");
+                let up = (a as u128) * (b as u128);
+                assert_eq!(vm.regs[mhi as usize], ((up >> bits) as u64) & mask, "MUL_HI");
+                assert_eq!(vm.regs[ihi as usize], ((p >> bits) as u64) & mask, "IMUL_HI");
             }
         }
     }
