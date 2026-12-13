@@ -545,10 +545,31 @@ the VM to run on a stack separate from the runtime's; until then the stub path
 is for register/leaf functions and PUSH/POP are verified in the isolated
 (sparse-memory) model.
 
+### P26 increment 5 — ALU with a memory operand ✅
+
+Compiled code constantly does `add rax, [mem]` / `add [mem], rbx` /
+`cmp [mem], imm`; previously only MOV reached memory. Now every ALU op
+(ADD/SUB/ADC/SBB/AND/OR/XOR/CMP/TEST) takes one memory operand.
+
+* **lifter:** new `Rm` (Reg|Mem) and `AluSrc` (Reg|Imm|Mem); `Op::AluMem`;
+  `lift_alu` now routes `reg,[mem]`, `[mem],reg` and `[mem],imm` to it
+  (exactly one operand is memory, as x86 requires). `Machine` reads/writes the
+  memory operand and reuses the identical flag logic.
+* **compiler:** the ALU flag computation was factored into one `alu_compute`
+  shared by register-only and memory lowering; memory operands load/store at
+  width via the VM, the destination is written back only when it is not
+  CMP/TEST.
+
+**Verified.** `vmguard-lift` **25** (`alu_with_memory` in the memory harness:
+`op reg,[mem]` → RAX + flags, and `op [mem],reg` → the buffer, both vs the
+**real CPU** over boundary values); `vmguard-compile` **14** (`alu_with_memory`:
+compiled VM vs `Machine`, registers + memory + all flags, 15 forms incl.
+memory-dest, 32-bit and `adc`). `vm-core` 194, protect 7. clippy clean; Windows
+check passes.
+
 **Next P26 increments:** CL-count shift/rotate lowering in the compiler;
-RCL/RCR; 1-operand MUL/IMUL and DIV/IDIV (RDX:RAX + `#DE`);
-ALU-with-memory-operand; then indirect JMP/CALL and the VM-exit path for API
-calls (2I).
+RCL/RCR; 1-operand MUL/IMUL and DIV/IDIV (RDX:RAX + `#DE`); then indirect
+JMP/CALL and the VM-exit path for API calls (2I).
 
 ---
 

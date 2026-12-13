@@ -223,6 +223,21 @@ pub struct MemRef {
     pub disp: i64,
 }
 
+/// A read/writable ALU location: a register or a memory reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rm {
+    Reg(Gpr),
+    Mem(MemRef),
+}
+
+/// An ALU source operand that may additionally be memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AluSrc {
+    Reg(Gpr),
+    Imm(u64),
+    Mem(MemRef),
+}
+
 /// One lifted operation. A function lifts to a `Vec<Op>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
@@ -238,6 +253,16 @@ pub enum Op {
     },
     /// INC/DEC/NEG/NOT on `dst`.
     Unary { kind: UnKind, dst: Gpr },
+    /// ALU where one operand is memory: `dst = dst <kind> src` at `width`,
+    /// setting flags like [`Op::Alu`]. `writeback == false` is CMP/TEST.
+    /// Exactly one of `dst`/`src` is memory (as x86 requires).
+    AluMem {
+        kind: AluKind,
+        dst: Rm,
+        src: AluSrc,
+        width: Width,
+        writeback: bool,
+    },
     /// SHL/SHR/SAR of `dst` by `count` (an immediate or CL). W32/W64 only.
     Shift { kind: ShiftKind, dst: Gpr, count: Operand },
     /// ROL/ROR of `dst` by `count` (an immediate or CL). W32/W64 only.
@@ -417,12 +442,41 @@ fn dst_reg(instr: &Instruction) -> Option<Gpr> {
 }
 
 fn lift_alu(instr: &Instruction, kind: AluKind, writeback: bool) -> Op {
-    match (dst_reg(instr), operand_of(instr, 1)) {
-        (Some(dst), Some(src)) => Op::Alu {
-            kind,
-            dst,
-            src,
-            writeback,
+    match (instr.op_kind(0), instr.op_kind(1)) {
+        // reg, reg/imm → register-only form.
+        (OpKind::Register, k1) if k1 != OpKind::Memory => {
+            match (dst_reg(instr), operand_of(instr, 1)) {
+                (Some(dst), Some(src)) => Op::Alu { kind, dst, src, writeback },
+                _ => unsupported(instr),
+            }
+        }
+        // reg, [mem] → memory source.
+        (OpKind::Register, OpKind::Memory) => {
+            match (dst_reg(instr), mem_ref(instr)) {
+                (Some(dst), Some(m)) => Op::AluMem {
+                    kind,
+                    dst: Rm::Reg(dst),
+                    src: AluSrc::Mem(m),
+                    width: dst.width,
+                    writeback,
+                },
+                _ => unsupported(instr),
+            }
+        }
+        // [mem], reg/imm → memory destination.
+        (OpKind::Memory, _) => match (mem_ref(instr), mem_width(instr)) {
+            (Some(m), Some(width)) => {
+                let src = match instr.op_kind(1) {
+                    OpKind::Register => match map_reg(instr.op_register(1)) {
+                        Some(g) => AluSrc::Reg(g),
+                        None => return unsupported(instr),
+                    },
+                    OpKind::Memory => return unsupported(instr), // mem,mem impossible
+                    _ => AluSrc::Imm(instr.immediate(1)),
+                };
+                Op::AluMem { kind, dst: Rm::Mem(m), src, width, writeback }
+            }
+            _ => unsupported(instr),
         },
         _ => unsupported(instr),
     }
@@ -762,6 +816,26 @@ impl Machine {
         }
     }
 
+    fn read_rm(&self, rm: Rm, width: Width) -> u64 {
+        match rm {
+            Rm::Reg(g) => self.read(g),
+            Rm::Mem(m) => self.load(self.ea(&m), width),
+        }
+    }
+    fn read_alusrc(&self, src: AluSrc, width: Width) -> u64 {
+        match src {
+            AluSrc::Reg(g) => self.read(g),
+            AluSrc::Imm(v) => v & width.mask(),
+            AluSrc::Mem(m) => self.load(self.ea(&m), width),
+        }
+    }
+    fn write_rm(&mut self, rm: Rm, width: Width, val: u64) {
+        match rm {
+            Rm::Reg(g) => self.write(g, val),
+            Rm::Mem(m) => self.store(self.ea(&m), width, val),
+        }
+    }
+
     /// Compute the effective address `base + index*scale + disp` (mod 2^64).
     fn ea(&self, m: &MemRef) -> u64 {
         let base = m.base.map(|i| self.gpr[i as usize]).unwrap_or(0);
@@ -860,6 +934,14 @@ impl Machine {
                     let r = self.alu(*kind, a, b, dst.width);
                     if *writeback {
                         self.write(*dst, r);
+                    }
+                }
+                Op::AluMem { kind, dst, src, width, writeback } => {
+                    let a = self.read_rm(*dst, *width);
+                    let b = self.read_alusrc(*src, *width);
+                    let r = self.alu(*kind, a, b, *width);
+                    if *writeback {
+                        self.write_rm(*dst, *width, r);
                     }
                 }
                 Op::Unary { kind, dst } => {

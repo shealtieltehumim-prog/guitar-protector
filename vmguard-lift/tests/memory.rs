@@ -167,3 +167,64 @@ fn load_then_store_roundtrip() {
         assert_eq!(m.load(addr + i as u64, Width::W8) as u8, cpu_byte, "byte {i}");
     }
 }
+
+// --- P26 inc5: ALU with a memory operand, verified against the CPU ---
+
+#[test]
+fn alu_with_memory() {
+    // `op reg, [mem]`: compare RAX (result) + CF/PF/ZF/SF/OF against the CPU.
+    // RAX is seeded from RSI so the start state is defined on both sides.
+    fn reg_mem(build: impl Fn(&mut CodeAssembler) -> Result<(), IcedError>, rsi_val: u64, cmp_of: bool) {
+        let mut buf = fresh_buf();
+        let addr = buf.as_mut_ptr() as u64;
+        let vbytes = asm(|a| { a.mov(rax, rsi)?; build(a)?; a.ret() });
+        let fbytes = asm(|a| { a.mov(rax, rsi)?; build(a)?; a.pushfq()?; a.pop(rax)?; a.ret() });
+        let nv = run_native(&vbytes, [addr, rsi_val, 0, 0, 0, 0]);
+        let rf = run_native(&fbytes, [addr, rsi_val, 0, 0, 0, 0]);
+        let (cf, pf, zf, sf, of) =
+            (rf & 1 != 0, rf >> 2 & 1 != 0, rf >> 6 & 1 != 0, rf >> 7 & 1 != 0, rf >> 11 & 1 != 0);
+        let lifted = lift(&vbytes, 0x1000);
+        assert!(lifted.fully_supported, "{:?}", lifted.ops);
+        let mut m = Machine::new();
+        m.seed_mem(addr, &buf);
+        m.gpr[RDI as usize] = addr;
+        m.gpr[RSI as usize] = rsi_val;
+        assert!(m.run(&lifted.ops));
+        assert_eq!(m.gpr[RAX as usize], nv, "value");
+        assert_eq!(m.cf, cf, "CF");
+        assert_eq!(m.pf, pf, "PF");
+        assert_eq!(m.zf, zf, "ZF");
+        assert_eq!(m.sf, sf, "SF");
+        if cmp_of {
+            assert_eq!(m.of, of, "OF");
+        }
+    }
+    // `op [mem], reg`: compare the buffer + flags.
+    fn mem_reg(build: impl Fn(&mut CodeAssembler) -> Result<(), IcedError>, rsi_val: u64) {
+        let mut buf = fresh_buf();
+        let addr = buf.as_mut_ptr() as u64;
+        let orig = buf.clone();
+        let vbytes = asm(|a| { build(a)?; a.ret() });
+        run_native(&vbytes, [addr, rsi_val, 0, 0, 0, 0]);
+        let lifted = lift(&vbytes, 0x1000);
+        assert!(lifted.fully_supported, "{:?}", lifted.ops);
+        let mut m = Machine::new();
+        m.seed_mem(addr, &orig);
+        m.gpr[RDI as usize] = addr;
+        m.gpr[RSI as usize] = rsi_val;
+        assert!(m.run(&lifted.ops));
+        for (i, &cpu) in buf.iter().enumerate() {
+            assert_eq!(m.load(addr + i as u64, Width::W8) as u8, cpu, "byte {i}");
+        }
+    }
+    for &v in &[0u64, 1, 0x7FFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFFF] {
+        reg_mem(|a| a.add(rax, qword_ptr(rdi + 16)), v, true);
+        reg_mem(|a| a.sub(rax, qword_ptr(rdi + 8)), v, true);
+        reg_mem(|a| a.and(rax, qword_ptr(rdi)), v, true);
+        reg_mem(|a| a.cmp(rax, qword_ptr(rdi + 24)), v, true);
+        reg_mem(|a| a.add(eax, dword_ptr(rdi + 20)), v, true);
+        mem_reg(|a| a.add(qword_ptr(rdi + 16), rsi), v);
+        mem_reg(|a| a.xor(qword_ptr(rdi + 8), rsi), v);
+        mem_reg(|a| a.add(dword_ptr(rdi + 20), esi), v);
+    }
+}

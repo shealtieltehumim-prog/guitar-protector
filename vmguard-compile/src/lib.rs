@@ -28,7 +28,8 @@
 use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
 use vmguard_lift::{
-    AluKind, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand, RotKind, ShiftKind, UnKind, Width,
+    AluKind, AluSrc, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand, Rm, RotKind, ShiftKind, UnKind,
+    Width,
 };
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
@@ -202,12 +203,10 @@ impl Compiler {
         self.b.fparity(PF, res);
     }
 
-    fn lower_alu(&mut self, kind: AluKind, dst: Gpr, src: Operand, writeback: bool)
-        -> Result<(), CompileError> {
-        let width = dst.width;
+    /// Compute `a <kind> b` at `width` into a fresh register, setting all flag
+    /// registers exactly. Shared by register-only and memory ALU lowering.
+    fn alu_compute(&mut self, kind: AluKind, a: Reg, b: Reg, width: Width) -> Reg {
         let w = mem_width(width);
-        let a = self.read_gpr(dst, width);
-        let b = self.operand(src, width);
         let res = self.b.reg();
         match kind {
             AluKind::Add => {
@@ -269,10 +268,60 @@ impl Compiler {
                 self.set_szp(res, width);
             }
         }
+        res
+    }
+
+    fn lower_alu(&mut self, kind: AluKind, dst: Gpr, src: Operand, writeback: bool) {
+        let width = dst.width;
+        let a = self.read_gpr(dst, width);
+        let b = self.operand(src, width);
+        let res = self.alu_compute(kind, a, b, width);
         if writeback {
             self.write_gpr(dst, width, res);
         }
-        Ok(())
+    }
+
+    /// ALU where one operand is memory.
+    fn lower_alumem(&mut self, kind: AluKind, dst: Rm, src: AluSrc, width: Width, writeback: bool) {
+        let a = self.read_rm(dst, width);
+        let b = self.read_alusrc(src, width);
+        let res = self.alu_compute(kind, a, b, width);
+        if writeback {
+            self.write_rm(dst, width, res);
+        }
+    }
+
+    fn read_rm(&mut self, rm: Rm, width: Width) -> Reg {
+        match rm {
+            Rm::Reg(g) => self.read_gpr(g, width),
+            Rm::Mem(m) => {
+                let addr = self.effective_addr(&m);
+                let v = self.b.reg();
+                self.b.load(v, addr, mem_width(width), false);
+                v
+            }
+        }
+    }
+    fn read_alusrc(&mut self, src: AluSrc, width: Width) -> Reg {
+        match src {
+            AluSrc::Reg(g) => self.read_gpr(g, width),
+            AluSrc::Imm(v) => self.imm(v & width_mask(width)),
+            AluSrc::Mem(m) => {
+                let addr = self.effective_addr(&m);
+                let v = self.b.reg();
+                self.b.load(v, addr, mem_width(width), false);
+                v
+            }
+        }
+    }
+    fn write_rm(&mut self, rm: Rm, width: Width, val: Reg) {
+        match rm {
+            Rm::Reg(g) => self.write_gpr(g, width, val),
+            Rm::Mem(m) => {
+                let addr = self.effective_addr(&m);
+                self.b.store(addr, val, mem_width(width));
+            }
+        }
     }
 
     /// Lower an immediate-count SHL/SHR/SAR with exact flags. CL-count shifts
@@ -623,7 +672,10 @@ impl Compiler {
                 self.write_gpr(*dst, dst.width, v);
             }
             Op::Alu { kind, dst, src, writeback } => {
-                self.lower_alu(*kind, *dst, *src, *writeback)?;
+                self.lower_alu(*kind, *dst, *src, *writeback);
+            }
+            Op::AluMem { kind, dst, src, width, writeback } => {
+                self.lower_alumem(*kind, *dst, *src, *width, *writeback);
             }
             Op::Unary { kind, dst } => self.lower_unary(*kind, *dst),
             Op::Shift { kind, dst, count } => self.lower_shift(*kind, *dst, *count)?,

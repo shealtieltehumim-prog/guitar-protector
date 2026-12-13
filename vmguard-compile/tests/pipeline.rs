@@ -466,3 +466,28 @@ fn push_pop() {
         run_case(c, 300, 0x9009 ^ c.name.len() as u64);
     }
 }
+
+#[test]
+fn alu_with_memory() {
+    // rbx (PTR_GPR) points into the seeded buffer; mem operands stay in range.
+    let cases = vec![
+        mem("add rax,[rbx]", asm(|a| a.add(rax, qword_ptr(rbx)))),
+        mem("sub rcx,[rbx+8]", asm(|a| a.sub(rcx, qword_ptr(rbx + 8)))),
+        mem("and rax,[rbx]", asm(|a| a.and(rax, qword_ptr(rbx)))),
+        mem("or rdx,[rbx+16]", asm(|a| a.or(rdx, qword_ptr(rbx + 16)))),
+        mem("xor rax,[rbx]", asm(|a| a.xor(rax, qword_ptr(rbx)))),
+        mem("cmp rax,[rbx]", asm(|a| a.cmp(rax, qword_ptr(rbx)))),
+        mem("add eax,[rbx]", asm(|a| a.add(eax, dword_ptr(rbx)))),
+        mem("add [rbx],rsi", asm(|a| a.add(qword_ptr(rbx), rsi))),
+        mem("sub [rbx+8],rcx", asm(|a| a.sub(qword_ptr(rbx + 8), rcx))),
+        mem("and [rbx],rdx", asm(|a| a.and(qword_ptr(rbx), rdx))),
+        mem("xor [rbx],rax", asm(|a| a.xor(qword_ptr(rbx), rax))),
+        mem("add [rbx],imm", asm(|a| a.add(qword_ptr(rbx), 0x55i32))),
+        mem("cmp [rbx],rsi", asm(|a| a.cmp(qword_ptr(rbx), rsi))),
+        mem("add dword[rbx],ecx", asm(|a| a.add(dword_ptr(rbx), ecx))),
+        mem("adc rax,[rbx]", asm(|a| a.adc(rax, qword_ptr(rbx)))),
+    ];
+    for c in &cases {
+        run_case(c, 300, 0xA1E0 ^ c.name.len() as u64);
+    }
+}
