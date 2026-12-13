@@ -484,9 +484,31 @@ SF/ZF/PF always, OF for count 1, AF never, over the signed/unsigned corpus,
 compiled VM vs `Machine`, all six flags, 400 inputs/case). clippy clean;
 Windows check passes.
 
-**Next P26 increments:** CL-count shift lowering in the compiler; ROL/ROR/RCL/
-RCR; MUL/IMUL/DIV/IDIV (RDX:RAX); PUSH/POP; ALU-with-memory-operand; then
-indirect JMP/CALL and the VM-exit path for API calls (2I).
+### P26 increment 2 — ROL / ROR ✅
+
+Rotates affect **only CF and OF** (SF/ZF/PF/AF untouched) — a different flag
+footprint from shifts, and easy to get subtly wrong.
+
+* **lifter:** `RotKind` + `Op::Rotate`; `Machine::rotate` with exact rules —
+  count masked 5/6 bits, zero count changes nothing; CF = the bit rotated to
+  the end (LSB for ROL, MSB for ROR); OF only for a count of 1 (ROL:
+  MSB(res)^CF; ROR: MSB(res) ^ bit-below-MSB(res)); SF/ZF/PF/AF left as they
+  were.
+* **compiler:** immediate-count lowering built from `SHL`/`SHR`/`OR` on the VM
+  substrate — **no rotate opcode needed** — with CF/OF reproduced exactly and
+  SF/ZF/PF/AF left untouched.
+
+**Verified.** `vmguard-lift` **22** (`rotates`: vs the real CPU, value + CF
+always, OF for count 1; ROL/ROR, 64/32-bit, immediate and CL counts);
+`vmguard-compile` **11** (`rotates`: compiled VM vs `Machine`, all six flags —
+SF/ZF/PF/AF match because both leave them from the seeded state). clippy clean;
+Windows check passes.
+
+**Next P26 increments:** CL-count shift/rotate lowering in the compiler;
+RCL/RCR (carry-through rotates); MUL/IMUL/DIV/IDIV (RDX:RAX); PUSH/POP (needs
+the VM to use a stack separate from the runtime's — a real design item);
+ALU-with-memory-operand; then indirect JMP/CALL and the VM-exit path for API
+calls (2I).
 
 ---
 

@@ -161,6 +161,13 @@ pub enum ShiftKind {
     Sar,
 }
 
+/// Rotate kind (no carry involvement — ROL/ROR, not RCL/RCR).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotKind {
+    Rol,
+    Ror,
+}
+
 /// Branch condition, evaluated from the flags. Names follow the Intel `Jcc`
 /// conditions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,6 +240,8 @@ pub enum Op {
     Unary { kind: UnKind, dst: Gpr },
     /// SHL/SHR/SAR of `dst` by `count` (an immediate or CL). W32/W64 only.
     Shift { kind: ShiftKind, dst: Gpr, count: Operand },
+    /// ROL/ROR of `dst` by `count` (an immediate or CL). W32/W64 only.
+    Rotate { kind: RotKind, dst: Gpr, count: Operand },
     /// `dst = effective address of mem` (no flags, no memory access).
     Lea { dst: Gpr, mem: MemRef },
     /// `dst = [mem]` — load `dst.width` bytes from memory (no flags).
@@ -461,28 +470,45 @@ fn shift_count_mask(w: Width) -> u64 {
     }
 }
 
-/// Lift SHL/SHR/SAR. Destination must be a W32/W64 register (8/16-bit and
-/// memory destinations are deferred). Count is an immediate, the implicit 1, or
-/// CL.
-fn lift_shift(instr: &Instruction, kind: ShiftKind) -> Op {
+/// The `(dst register, count operand)` shared by shifts and rotates. The
+/// destination must be a W32/W64 register (8/16-bit and memory destinations are
+/// deferred); the count is an immediate, the implicit 1, or CL. Returns `None`
+/// for anything unsupported.
+fn shift_dst_count(instr: &Instruction) -> Option<(Gpr, Operand)> {
     let dst = match dst_reg(instr) {
         Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
-        _ => return unsupported(instr),
+        _ => return None,
     };
     let count = if instr.op_count() >= 2 {
         match instr.op_kind(1) {
             OpKind::Register => match map_reg(instr.op_register(1)) {
-                // Only CL is a legal shift-count register.
+                // Only CL is a legal shift-/rotate-count register.
                 Some(g) if g.idx == RCX && g.width == Width::W8 => Operand::Reg(g),
-                _ => return unsupported(instr),
+                _ => return None,
             },
             OpKind::Immediate8 => Operand::Imm(instr.immediate(1) & 0xFF),
-            _ => return unsupported(instr),
+            _ => return None,
         }
     } else {
-        Operand::Imm(1) // the shift-by-1 encoding
+        Operand::Imm(1) // the shift-/rotate-by-1 encoding
     };
-    Op::Shift { kind, dst, count }
+    Some((dst, count))
+}
+
+/// Lift SHL/SHR/SAR.
+fn lift_shift(instr: &Instruction, kind: ShiftKind) -> Op {
+    match shift_dst_count(instr) {
+        Some((dst, count)) => Op::Shift { kind, dst, count },
+        None => unsupported(instr),
+    }
+}
+
+/// Lift ROL/ROR.
+fn lift_rotate(instr: &Instruction, kind: RotKind) -> Op {
+    match shift_dst_count(instr) {
+        Some((dst, count)) => Op::Rotate { kind, dst, count },
+        None => unsupported(instr),
+    }
 }
 
 /// Lift XCHG when both operands are registers (reg/mem form is a later increment).
@@ -551,6 +577,8 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Shl => lift_shift(instr, ShiftKind::Shl),
         Mnemonic::Shr => lift_shift(instr, ShiftKind::Shr),
         Mnemonic::Sar => lift_shift(instr, ShiftKind::Sar),
+        Mnemonic::Rol => lift_rotate(instr, RotKind::Rol),
+        Mnemonic::Ror => lift_rotate(instr, RotKind::Ror),
         Mnemonic::Xchg => lift_xchg(instr),
         Mnemonic::Lea => match (dst_reg(instr), mem_ref(instr)) {
             (Some(dst), Some(mem)) if instr.op_kind(1) == OpKind::Memory => Op::Lea { dst, mem },
@@ -799,6 +827,13 @@ impl Machine {
                     let r = self.shift(*kind, a, cnt, w);
                     self.write(*dst, r);
                 }
+                Op::Rotate { kind, dst, count } => {
+                    let w = dst.width;
+                    let a = self.read(*dst);
+                    let cnt = self.operand(*count, w);
+                    let r = self.rotate(*kind, a, cnt, w);
+                    self.write(*dst, r);
+                }
                 Op::Lea { dst, mem } => {
                     let addr = self.ea(mem);
                     self.write(*dst, addr);
@@ -1003,6 +1038,38 @@ impl Machine {
             };
         }
         self.set_szp(r, w);
+        r
+    }
+
+    /// ROL/ROR with exact x86 flag semantics. Rotates affect **only CF and
+    /// OF** (SF/ZF/PF/AF are untouched). Count masked to 5/6 bits; a zero count
+    /// changes nothing. CF = the bit rotated into the end (LSB for ROL, MSB for
+    /// ROR); OF is defined only for a count of 1.
+    fn rotate(&mut self, kind: RotKind, a: u64, cnt: u64, w: Width) -> u64 {
+        let bits = w.bits();
+        let m = w.mask();
+        let a = a & m;
+        let n = cnt & shift_count_mask(w);
+        if n == 0 {
+            return a; // no operand or flag change
+        }
+        let n = n as u32;
+        let r = match kind {
+            RotKind::Rol => ((a << n) | (a >> (bits - n))) & m,
+            RotKind::Ror => ((a >> n) | (a << (bits - n))) & m,
+        };
+        let cf = match kind {
+            RotKind::Rol => r & 1,              // LSB of result
+            RotKind::Ror => (r >> (bits - 1)) & 1, // MSB of result
+        };
+        self.cf = cf != 0;
+        if n == 1 {
+            self.of = match kind {
+                RotKind::Rol => (((r >> (bits - 1)) & 1) ^ cf) != 0,
+                RotKind::Ror => (((r >> (bits - 1)) & 1) ^ ((r >> (bits - 2)) & 1)) != 0,
+            };
+        }
+        // SF/ZF/PF/AF unchanged.
         r
     }
 }

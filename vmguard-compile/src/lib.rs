@@ -27,7 +27,9 @@
 
 use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
-use vmguard_lift::{AluKind, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand, ShiftKind, UnKind, Width};
+use vmguard_lift::{
+    AluKind, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand, RotKind, ShiftKind, UnKind, Width,
+};
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
 const CF: Reg = 16;
@@ -345,6 +347,91 @@ impl Compiler {
         Ok(())
     }
 
+    /// Lower an immediate-count ROL/ROR. Rotates affect only CF and OF; built
+    /// from `SHL`/`SHR`/`OR` on the VM substrate (no rotate opcode needed).
+    fn lower_rotate(&mut self, kind: RotKind, dst: Gpr, count: Operand)
+        -> Result<(), CompileError> {
+        let width = dst.width;
+        let w = mem_width(width);
+        let bits = width.bits() as u64;
+        let cmask = if width == Width::W64 { 0x3F } else { 0x1F };
+        let n = match count {
+            Operand::Imm(v) => v & cmask,
+            Operand::Reg(_) => return Err(CompileError::Unsupported("CL-count rotate".into())),
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        let a = self.read_gpr(dst, width);
+        let ln = self.imm(n);
+        let rn = self.imm(bits - n);
+        let res = self.b.reg();
+        {
+            let t1 = self.b.reg();
+            let t2 = self.b.reg();
+            match kind {
+                RotKind::Rol => {
+                    self.b.shl(t1, a, ln, w);
+                    self.b.shr(t2, a, rn, w);
+                }
+                RotKind::Ror => {
+                    self.b.shr(t1, a, ln, w);
+                    self.b.shl(t2, a, rn, w);
+                }
+            }
+            self.b.or(res, t1, t2);
+        }
+        let one = self.one;
+        // CF: ROL → LSB(res); ROR → MSB(res).
+        let cf = match kind {
+            RotKind::Rol => {
+                let d = self.b.reg();
+                self.b.and(d, res, one);
+                d
+            }
+            RotKind::Ror => {
+                let shamt = self.imm(bits - 1);
+                let m = self.b.reg();
+                self.b.shr(m, res, shamt, w);
+                let d = self.b.reg();
+                self.b.and(d, m, one);
+                d
+            }
+        };
+        self.b.mov(CF, cf);
+        if n == 1 {
+            // msb(res)
+            let shamt = self.imm(bits - 1);
+            let mtmp = self.b.reg();
+            self.b.shr(mtmp, res, shamt, w);
+            let msb = self.b.reg();
+            self.b.and(msb, mtmp, one);
+            let of = match kind {
+                RotKind::Rol => {
+                    // MSB(res) XOR CF
+                    let x = self.b.reg();
+                    self.b.xor(x, msb, cf);
+                    x
+                }
+                RotKind::Ror => {
+                    // MSB(res) XOR bit(bits-2)(res)
+                    let shamt2 = self.imm(bits - 2);
+                    let m2 = self.b.reg();
+                    self.b.shr(m2, res, shamt2, w);
+                    let b2 = self.b.reg();
+                    self.b.and(b2, m2, one);
+                    let x = self.b.reg();
+                    self.b.xor(x, msb, b2);
+                    x
+                }
+            };
+            self.b.mov(OF, of);
+        }
+        // SF/ZF/PF/AF left unchanged (rotates do not touch them).
+        self.write_gpr(dst, width, res);
+        Ok(())
+    }
+
     fn lower_unary(&mut self, kind: UnKind, dst: Gpr) {
         let width = dst.width;
         let w = mem_width(width);
@@ -496,6 +583,7 @@ impl Compiler {
             }
             Op::Unary { kind, dst } => self.lower_unary(*kind, *dst),
             Op::Shift { kind, dst, count } => self.lower_shift(*kind, *dst, *count)?,
+            Op::Rotate { kind, dst, count } => self.lower_rotate(*kind, *dst, *count)?,
             Op::Lea { dst, mem } => {
                 let addr = self.effective_addr(mem);
                 self.write_gpr(*dst, dst.width, addr);

@@ -383,3 +383,48 @@ fn shifts() {
         shift_check(|a| { a.mov(rax, rdi)?; a.sar(eax, cl) }, args, false);
     }
 }
+
+// --- P26 inc2: ROL/ROR, verified against the CPU (CF + OF only) ---
+
+#[test]
+fn rotates() {
+    // Rotates affect only CF and OF; SF/ZF/PF/AF are untouched (so their value
+    // is the caller's leftover, which Machine does not model — not compared).
+    // Value always; CF always; OF only for a count of 1.
+    fn rot_check(
+        build: impl Fn(&mut CodeAssembler) -> Result<(), IcedError>,
+        args: [u64; 6],
+        cmp_of: bool,
+    ) {
+        let vbytes = asm(|a| {
+            build(a)?;
+            a.ret()
+        });
+        let fbytes = asm(|a| {
+            build(a)?;
+            a.pushfq()?;
+            a.pop(rax)?;
+            a.ret()
+        });
+        let nv = run_native(&vbytes, args);
+        let rf = run_native(&fbytes, args);
+        let (cf, of) = (rf & 1 != 0, rf >> 11 & 1 != 0);
+        let m = interp(&vbytes, args);
+        assert_eq!(m.gpr[RAX as usize], nv, "rotate value");
+        assert_eq!(m.cf, cf, "rotate CF (rflags={rf:#x})");
+        if cmp_of {
+            assert_eq!(m.of, of, "rotate OF (count 1)");
+        }
+    }
+    for args in corpus() {
+        rot_check(|a| { a.mov(rax, rdi)?; a.rol(rax, 1i32) }, args, true);
+        rot_check(|a| { a.mov(rax, rdi)?; a.rol(rax, 7i32) }, args, false);
+        rot_check(|a| { a.mov(rax, rdi)?; a.ror(rax, 1i32) }, args, true);
+        rot_check(|a| { a.mov(rax, rdi)?; a.ror(rax, 13i32) }, args, false);
+        rot_check(|a| { a.mov(rax, rdi)?; a.rol(eax, 1i32) }, args, true);
+        rot_check(|a| { a.mov(rax, rdi)?; a.ror(eax, 1i32) }, args, true);
+        rot_check(|a| { a.mov(rax, rdi)?; a.rol(eax, 5i32) }, args, false);
+        rot_check(|a| { a.mov(rax, rdi)?; a.ror(rax, 63i32) }, args, false);
+        rot_check(|a| { a.mov(rax, rdi)?; a.rol(rax, cl) }, args, false);
+    }
+}

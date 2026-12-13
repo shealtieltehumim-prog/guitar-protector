@@ -415,3 +415,23 @@ fn shifts() {
         run_case(c, 400, 0x5417 ^ c.name.len() as u64);
     }
 }
+
+#[test]
+fn rotates() {
+    // Rotates leave SF/ZF/PF/AF unchanged in both Machine and the compiler, and
+    // both start from the same seeded flags, so run_case's full comparison is
+    // valid.
+    let cases = vec![
+        reg("rol r64,1", asm(|a| a.rol(rax, 1i32))),
+        reg("rol r64,7", asm(|a| a.rol(rax, 7i32))),
+        reg("ror r64,1", asm(|a| a.ror(rbx, 1i32))),
+        reg("ror r64,13", asm(|a| a.ror(rbx, 13i32))),
+        reg("rol r32,1", asm(|a| a.rol(eax, 1i32))),
+        reg("ror r32,1", asm(|a| a.ror(ecx, 1i32))),
+        reg("rol r32,5", asm(|a| a.rol(eax, 5i32))),
+        reg("ror r64,63", asm(|a| a.ror(rdx, 63i32))),
+    ];
+    for c in &cases {
+        run_case(c, 400, 0xC0FE ^ c.name.len() as u64);
+    }
+}
