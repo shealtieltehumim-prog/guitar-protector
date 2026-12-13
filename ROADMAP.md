@@ -800,7 +800,25 @@ the compiler emits `jmp_native` or `call_native` based on the op variant.
 **Counts.** vmguard-lift 30 · vmguard-compile 28 · vm-core 196 ·
 protect 7.  clippy clean; Windows check passes.
 
-**Next P26 increments:** LOOP/LOOPcc, XADD, CMPXCHG, remaining ISA gaps.
+### Increment 13 — LEAVE instruction
+
+**Lifter:** New `Op::Leave` — single compound op preserving 1:1
+instruction-to-op mapping.  Semantics: `mov rsp, rbp; pop rbp`.
+
+**Machine:** Direct implementation — copies RBP→RSP, loads [RSP]→RBP,
+advances RSP by 8.
+
+**Compiler:** Decomposes into MOV+LOAD+ADD+MOV (using existing
+primitives — no new x64vm opcodes needed).
+
+**Tests:** 1 new pipeline test (leave), 100 randomized trials with
+seeded memory at frame_base.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 29 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next P26 increments:** bit ops (BSF/BSR, BT/BTS/BTR/BTC), SHLD/SHRD,
+string ops, remaining ISA gaps.
 
 ---
 

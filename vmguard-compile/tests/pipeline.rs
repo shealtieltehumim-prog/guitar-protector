@@ -12,7 +12,7 @@ use iced_x86::code_asm::*;
 
 use vm_core::x64vm::{Vm, VmError};
 use vmguard_compile::{compile, flag_regs, gpr_reg};
-use vmguard_lift::{lift, Machine, RBX, RDI};
+use vmguard_lift::{lift, Machine, RBP, RBX, RDI, RSP};
 
 /// Deterministic xorshift so any failure reproduces.
 struct Rng(u64);
@@ -1016,5 +1016,58 @@ fn jmp_indirect_reg() {
         }
         let res = vm.run(&prog);
         assert_eq!(res, Err(VmError::JmpNative(fn_ptr)), "trial {trial}: VM JmpNative");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LEAVE (mov rsp,rbp; pop rbp)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn leave() {
+    let bytes = asm(|a| {
+        a.leave()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "LEAVE should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile leave");
+
+    let mut rng = Rng(0x1EA7_0001);
+    for trial in 0..100 {
+        let saved_bp = rng.next();
+        let frame_base = MEM_BASE + 128;
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RSP as usize] = rng.next();
+        gpr[RBP as usize] = frame_base;
+
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+
+        let mut seed_bytes = [0u8; MEM_LEN];
+        for b in seed_bytes.iter_mut() {
+            *b = rng.next() as u8;
+        }
+        let off = (frame_base - MEM_BASE) as usize;
+        seed_bytes[off..off + 8].copy_from_slice(&saved_bp.to_le_bytes());
+
+        compare_once(
+            "leave",
+            trial,
+            &lifted,
+            &prog,
+            gpr,
+            flags,
+            Some(&seed_bytes),
+        );
     }
 }

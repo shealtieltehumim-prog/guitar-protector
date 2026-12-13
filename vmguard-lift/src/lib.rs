@@ -331,6 +331,8 @@ pub enum Op {
     /// Machine::run returns `false` with `jmp_ext_target` set;
     /// x64vm halts with `VmError::JmpNative(addr)`.
     JmpExt { target: AluSrc },
+    /// `leave` = `mov rsp, rbp; pop rbp`. Single op to preserve 1:1 mapping.
+    Leave,
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -808,6 +810,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
             (Some(dst), Some(mem)) if instr.op_kind(1) == OpKind::Memory => Op::Lea { dst, mem },
             _ => unsupported(instr),
         },
+        Mnemonic::Leave => Op::Leave,
         Mnemonic::Lahf => Op::Lahf,
         Mnemonic::Ret | Mnemonic::Retf => Op::Ret,
         _ => unsupported(instr),
@@ -1141,6 +1144,12 @@ impl Machine {
                     let v = self.load(sp, Width::W64);
                     self.gpr[RSP as usize] = sp.wrapping_add(8);
                     self.write(*dst, v);
+                }
+                Op::Leave => {
+                    self.gpr[RSP as usize] = self.gpr[RBP as usize];
+                    let sp = self.gpr[RSP as usize];
+                    self.gpr[RBP as usize] = self.load(sp, Width::W64);
+                    self.gpr[RSP as usize] = sp.wrapping_add(8);
                 }
                 Op::Lea { dst, mem } => {
                     let addr = self.ea(mem);

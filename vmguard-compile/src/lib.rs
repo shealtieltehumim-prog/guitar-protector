@@ -1264,6 +1264,18 @@ impl Compiler {
             | Op::JmpExt { .. } => {
                 unreachable!("control-flow op routed to lower()")
             }
+            Op::Leave => {
+                let bp = self.gpr[5]; // RBP
+                let sp = self.gpr[4]; // RSP
+                self.b.mov(sp, bp); // rsp = rbp
+                let v = self.b.reg();
+                self.b.load(v, sp, MemWidth::B8, false); // v = [rsp]
+                let eight = self.imm(8);
+                let nsp = self.b.reg();
+                self.b.add(nsp, sp, eight); // rsp += 8
+                self.b.mov(sp, nsp);
+                self.b.mov(bp, v); // rbp = popped value
+            }
             Op::Lahf => return Err(CompileError::Unsupported("LAHF".into())),
             Op::Unsupported(m) => return Err(CompileError::Unsupported(m.clone())),
         }
