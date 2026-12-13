@@ -523,9 +523,30 @@ mix of small/large operands so overflow both happens and doesn't);
 64/32-bit, positive and negative immediates); `vmguard-compile` **12** (`imul`:
 compiled VM vs `Machine`, all six flags). clippy clean; Windows check passes.
 
+### P26 increment 4 — PUSH / POP ✅
+
+64-bit PUSH/POP — in every non-leaf function's prologue/epilogue. No flags; no
+new VM opcode (reuses `SUB`/`STORE` and `LOAD`/`ADD`).
+
+* **lifter:** `Op::Push { src }` / `Op::Pop { dst }`; `Machine` does `rsp -= 8;
+  [rsp] = src` and `dst = [rsp]; rsp += 8`.
+* **compiler:** lowering with the RSP-aliasing hazard handled (the value is
+  snapshotted before RSP is decremented, so `push rsp` stores the original;
+  POP writes its destination last, so `pop rsp` ends with the loaded value).
+
+**Verified.** `vmguard-lift` **24** (`push_pop`: stack-neutral round-trips —
+`push X; pop Y` ⇒ `Y = X`, and push-imm — compared against the **real CPU** via
+value, which is valid because the sequences restore RSP); `vmguard-compile`
+**13** (`push_pop`: compiled VM vs `Machine`, registers + memory, incl. the
+`push rsp` edge case). clippy clean; Windows check passes.
+
+**Note (deferred):** executing PUSH/POP *inside* the native stub (P25) needs
+the VM to run on a stack separate from the runtime's; until then the stub path
+is for register/leaf functions and PUSH/POP are verified in the isolated
+(sparse-memory) model.
+
 **Next P26 increments:** CL-count shift/rotate lowering in the compiler;
-RCL/RCR; 1-operand MUL/IMUL and DIV/IDIV (RDX:RAX + `#DE`); PUSH/POP (needs the
-VM to use a stack separate from the runtime's — a real design item);
+RCL/RCR; 1-operand MUL/IMUL and DIV/IDIV (RDX:RAX + `#DE`);
 ALU-with-memory-operand; then indirect JMP/CALL and the VM-exit path for API
 calls (2I).
 

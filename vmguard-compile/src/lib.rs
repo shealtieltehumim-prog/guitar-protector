@@ -448,6 +448,34 @@ impl Compiler {
         self.write_gpr(dst, width, res);
     }
 
+    /// `rsp -= 8; [rsp] = src`. (RSP is GPR index 4.)
+    fn lower_push(&mut self, src: Operand) {
+        // Snapshot the value first: read_gpr returns the live RSP register for
+        // W64, so `push rsp` would otherwise store the decremented value.
+        let v0 = self.operand(src, Width::W64);
+        let v = self.b.reg();
+        self.b.mov(v, v0);
+        let sp = self.gpr[4];
+        let eight = self.imm(8);
+        let nsp = self.b.reg();
+        self.b.sub(nsp, sp, eight);
+        self.b.mov(sp, nsp);
+        self.b.store(nsp, v, MemWidth::B8);
+    }
+
+    /// `dst = [rsp]; rsp += 8`.
+    fn lower_pop(&mut self, dst: Gpr) {
+        let sp = self.gpr[4];
+        let v = self.b.reg();
+        self.b.load(v, sp, MemWidth::B8, false);
+        let eight = self.imm(8);
+        let nsp = self.b.reg();
+        self.b.add(nsp, sp, eight);
+        self.b.mov(sp, nsp);
+        // Written last, so `pop rsp` correctly ends with rsp = the loaded value.
+        self.write_gpr(dst, Width::W64, v);
+    }
+
     fn lower_unary(&mut self, kind: UnKind, dst: Gpr) {
         let width = dst.width;
         let w = mem_width(width);
@@ -601,6 +629,8 @@ impl Compiler {
             Op::Shift { kind, dst, count } => self.lower_shift(*kind, *dst, *count)?,
             Op::Rotate { kind, dst, count } => self.lower_rotate(*kind, *dst, *count)?,
             Op::Imul { dst, a, b } => self.lower_imul(*dst, *a, *b),
+            Op::Push { src } => self.lower_push(*src),
+            Op::Pop { dst } => self.lower_pop(*dst),
             Op::Lea { dst, mem } => {
                 let addr = self.effective_addr(mem);
                 self.write_gpr(*dst, dst.width, addr);

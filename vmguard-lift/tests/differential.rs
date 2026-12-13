@@ -452,3 +452,30 @@ fn imul() {
         imul_check(|a| a.imul_3(rax, rdi, -3i32), args);
     }
 }
+
+// --- P26 inc4: PUSH/POP — stack-neutral round-trips verified against the CPU ---
+
+#[test]
+fn push_pop() {
+    // These sequences restore RSP, so their RAX result is independent of the
+    // actual stack location — letting check_value compare against the CPU even
+    // though Machine models the stack in its own sparse memory.
+    for args in corpus() {
+        // push rdi; pop rax  → rax = rdi
+        check_value(|a| { a.push(rdi)?; a.pop(rax) }, args);
+        // push rsi; push rdi; pop rax; pop rcx; (rax=rdi, rcx=rsi); sub rax,rcx
+        check_value(
+            |a| {
+                a.push(rsi)?;
+                a.push(rdi)?;
+                a.pop(rax)?;
+                a.pop(rcx)?;
+                a.sub(rax, rcx)
+            },
+            args,
+        );
+        // push imm; pop rax  → rax = sign-extended imm
+        check_value(|a| { a.push(0x1234i32)?; a.pop(rax) }, args);
+        check_value(|a| { a.push(-7i32)?; a.pop(rax) }, args);
+    }
+}

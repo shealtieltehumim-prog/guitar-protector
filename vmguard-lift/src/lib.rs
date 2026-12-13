@@ -245,6 +245,10 @@ pub enum Op {
     /// `dst = a * b` (two-/three-operand IMUL; low `dst.width` bits). Sets
     /// CF/OF on signed overflow; SF/ZF/PF/AF undefined. W32/W64 only.
     Imul { dst: Gpr, a: Operand, b: Operand },
+    /// `rsp -= 8; [rsp] = src` — 64-bit PUSH (no flags).
+    Push { src: Operand },
+    /// `dst = [rsp]; rsp += 8` — 64-bit POP (no flags).
+    Pop { dst: Gpr },
     /// `dst = effective address of mem` (no flags, no memory access).
     Lea { dst: Gpr, mem: MemRef },
     /// `dst = [mem]` — load `dst.width` bytes from memory (no flags).
@@ -534,6 +538,23 @@ fn lift_imul(instr: &Instruction) -> Op {
     }
 }
 
+/// Lift PUSH (64-bit register or immediate source; memory source deferred).
+fn lift_push(instr: &Instruction) -> Op {
+    match operand_of(instr, 0) {
+        Some(Operand::Reg(g)) if g.width == Width::W64 => Op::Push { src: Operand::Reg(g) },
+        Some(Operand::Imm(v)) => Op::Push { src: Operand::Imm(v) },
+        _ => unsupported(instr),
+    }
+}
+
+/// Lift POP into a 64-bit register (memory destination deferred).
+fn lift_pop(instr: &Instruction) -> Op {
+    match dst_reg(instr) {
+        Some(g) if g.width == Width::W64 => Op::Pop { dst: g },
+        _ => unsupported(instr),
+    }
+}
+
 /// Lift XCHG when both operands are registers (reg/mem form is a later increment).
 fn lift_xchg(instr: &Instruction) -> Op {
     match (instr.op_kind(0), instr.op_kind(1)) {
@@ -603,6 +624,8 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Rol => lift_rotate(instr, RotKind::Rol),
         Mnemonic::Ror => lift_rotate(instr, RotKind::Ror),
         Mnemonic::Imul => lift_imul(instr),
+        Mnemonic::Push => lift_push(instr),
+        Mnemonic::Pop => lift_pop(instr),
         Mnemonic::Xchg => lift_xchg(instr),
         Mnemonic::Lea => match (dst_reg(instr), mem_ref(instr)) {
             (Some(dst), Some(mem)) if instr.op_kind(1) == OpKind::Memory => Op::Lea { dst, mem },
@@ -864,6 +887,18 @@ impl Machine {
                     let bv = self.operand(*b, w);
                     let r = self.imul(av, bv, w);
                     self.write(*dst, r);
+                }
+                Op::Push { src } => {
+                    let v = self.operand(*src, Width::W64);
+                    let sp = self.gpr[RSP as usize].wrapping_sub(8);
+                    self.gpr[RSP as usize] = sp;
+                    self.store(sp, Width::W64, v);
+                }
+                Op::Pop { dst } => {
+                    let sp = self.gpr[RSP as usize];
+                    let v = self.load(sp, Width::W64);
+                    self.gpr[RSP as usize] = sp.wrapping_add(8);
+                    self.write(*dst, v);
                 }
                 Op::Lea { dst, mem } => {
                     let addr = self.ea(mem);

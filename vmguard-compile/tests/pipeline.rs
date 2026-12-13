@@ -451,3 +451,18 @@ fn imul() {
         run_case(c, 400, 0x1303 ^ c.name.len() as u64);
     }
 }
+
+#[test]
+fn push_pop() {
+    // VM vs Machine, both using sparse memory at the (random) RSP, so the full
+    // register + memory comparison is valid. No flags involved.
+    let cases = vec![
+        mem("push rax; pop rcx", asm(|a| { a.push(rax)?; a.pop(rcx) })),
+        mem("push/push/pop/pop", asm(|a| { a.push(rax)?; a.push(rbx)?; a.pop(rcx)?; a.pop(rdx) })),
+        mem("push imm; pop rax", asm(|a| { a.push(0x5678i32)?; a.pop(rax) })),
+        mem("push rsp; pop rax", asm(|a| { a.push(rsp)?; a.pop(rax) })),
+    ];
+    for c in &cases {
+        run_case(c, 300, 0x9009 ^ c.name.len() as u64);
+    }
+}
