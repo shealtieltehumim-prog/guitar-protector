@@ -36,6 +36,11 @@ pub use opcodes::*;
 mod flatten;
 pub use flatten::flatten;
 
+// Phase P23: the route-B VM substrate — an x86-64-oriented register machine
+// that lifted native code compiles down to. Separate from the route-A
+// typed-stack VM above so neither disturbs the other.
+pub mod x64vm;
+
 mod register;
 // Phase 14d: the one function from `register` that genuinely needs to
 // be public -- `vm-macro`'s generated code (in whatever downstream

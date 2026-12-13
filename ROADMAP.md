@@ -198,6 +198,56 @@ flags, NAND/NOR basis, conditional-jump decomposition) to receive this IR.
 
 ---
 
+## P23 — `vm-core` route-B VM substrate 🔄 IN PROGRESS
+
+**Decision (architecture).** vm-core's existing VM is a *typed-stack* machine
+(`Value` = I64/Bool/F64/…, `Chunk` = `Vec<u8>`) built for the route-A
+`#[virtualize]` source macro. Machine code needs a *register machine over raw
+64-bit words* with byte-addressable memory and exact flags — a genuinely
+different machine. Rather than retrofit x64 semantics into the 6.3k-line
+route-A interpreter (and risk its 188 tests), P23 adds the route-B VM as a new
+module, **`vm-core/src/x64vm.rs`**. Same crate (so it still "extends vm-core's
+ISA" per the mandate) and same bytecode conventions; the per-build
+obfuscation machinery (opcode randomization, handler metamorphism, rolling
+key) is wired into it in later increments.
+
+### P23 increment 1 — primitive basis (2C.3) + arithmetic + memory ✅
+
+**Built.** A register-VM bytecode + reference interpreter (`x64vm.rs`):
+* **State:** a virtual register file (`Vec<u64>`) + sparse byte-addressable
+  memory (unseeded bytes read as 0, matching the lifter's model so results can
+  be cross-checked once the P24 compiler exists).
+* **Primitives:** `ADD` (the one arithmetic primitive), `NAND`, `NOR` (the only
+  logic primitives — the VMProtect basis, 2C.3), `MOV`/`MOV_IMM`, and
+  `LOAD`/`STORE` at widths 1/2/4/8 with zero/sign extension.
+* **Derived logic built only from NAND:** `NOT(a)=NAND(a,a)`,
+  `AND=NOT(NAND)`, `OR=NAND(NOT,NOT)`, `XOR` = the classic 4-NAND chain,
+  `NEG(a)=ADD(NOT(a),1)`, `SUB(a,b)=ADD(a,NEG(b))`. A `Builder` emits these as
+  NAND/ADD sequences over fresh (SSA-friendly) virtual registers, so `x ^ y`
+  compiles to a chain of handlers rather than one recognizable `xor` — exactly
+  the point of the basis.
+
+**Verified (empirically).** `cargo test -p vm-core` — **188/188** (183 route-A
+untouched + 5 new), clippy clean on the new module, `cargo check --target
+x86_64-pc-windows-msvc` passes.
+* `nand_nor_primitives` / `derived_logic_equals_direct`: over **6000** random
+  inputs plus edge values (0, 1, MAX, sign bit, 0xFFFFFFFF), every derived op
+  (`NOT/AND/OR/XOR/NEG/SUB`) equals its direct Rust meaning — the primitive
+  basis proven correct, not asserted.
+* `or_via_nor_basis`: `OR = NOT(NOR(a,b))` checked too, so the NOR primitive is
+  a usable alternate basis for later per-build metamorphism.
+* `memory_roundtrip_all_widths`: store→load at every width, zero- and
+  sign-extended, matches the expected truncation/extension.
+
+**Next P23 increments:** (2) full RFLAGS emulation as VM ops (compute each
+flag, extract a bit) and conditional-jump decomposition (no JCC handler —
+compute flags → extract bit → computed jump); (3) rolling-key operand
+encryption (2C.4) and wiring the route-B opcodes into the existing per-build
+randomization/metamorphism. Then **P24** compiles the `vmguard-lift` IR to this
+bytecode.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly
