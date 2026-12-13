@@ -334,8 +334,9 @@ impl Compiler {
         let cmask = if width == Width::W64 { 0x3F } else { 0x1F };
         let n = match count {
             Operand::Imm(v) => v & cmask,
-            Operand::Reg(_) => {
-                return Err(CompileError::Unsupported("CL-count shift".into()))
+            Operand::Reg(g) => {
+                self.lower_shift_cl(kind, dst, g);
+                return Ok(());
             }
         };
         if n == 0 {
@@ -406,7 +407,10 @@ impl Compiler {
         let cmask = if width == Width::W64 { 0x3F } else { 0x1F };
         let n = match count {
             Operand::Imm(v) => v & cmask,
-            Operand::Reg(_) => return Err(CompileError::Unsupported("CL-count rotate".into())),
+            Operand::Reg(g) => {
+                self.lower_rotate_cl(kind, dst, g);
+                return Ok(());
+            }
         };
         if n == 0 {
             return Ok(());
@@ -479,6 +483,208 @@ impl Compiler {
         // SF/ZF/PF/AF left unchanged (rotates do not touch them).
         self.write_gpr(dst, width, res);
         Ok(())
+    }
+
+    /// `mask ? cand : old`, where `mask` is 0 or all-ones and `cand`/`old` are
+    /// 0/1 flag values. Used to apply a flag conditionally (on a runtime
+    /// count) without a branch.
+    fn select_mask(&mut self, mask: Reg, cand: Reg, old: Reg) -> Reg {
+        let nm = self.b.reg();
+        self.b.not(nm, mask);
+        let x = self.b.reg();
+        self.b.and(x, mask, cand);
+        let y = self.b.reg();
+        self.b.and(y, nm, old);
+        let r = self.b.reg();
+        self.b.or(r, x, y);
+        r
+    }
+
+    /// Runtime-count (CL) SHL/SHR/SAR. The count masks to 5/6 bits; a zero
+    /// count leaves flags unchanged (mask-selected), OF is applied only when
+    /// the count is 1, AF is left undefined. Matches `Machine` exactly.
+    fn lower_shift_cl(&mut self, kind: ShiftKind, dst: Gpr, cl: Gpr) {
+        let width = dst.width;
+        let w = mem_width(width);
+        let bits = width.bits() as u64;
+        let cmask = if width == Width::W64 { 0x3F } else { 0x1F };
+        let one = self.one;
+        let a = self.read_gpr(dst, width);
+        let clv = self.read_gpr(cl, Width::W8);
+        let cmr = self.imm(cmask);
+        let n = self.b.reg();
+        self.b.and(n, clv, cmr); // masked count
+        let res = self.b.reg();
+        match kind {
+            ShiftKind::Shl => self.b.shl(res, a, n, w),
+            ShiftKind::Shr => self.b.shr(res, a, n, w),
+            ShiftKind::Sar => self.b.sar(res, a, n, w),
+        }
+        // nz = (n != 0) → mask of all-ones when the shift actually happened.
+        let isz = self.b.reg();
+        self.b.fzero(isz, n, MemWidth::B1);
+        let nz = self.b.reg();
+        self.b.xor(nz, isz, one);
+        let mask_nz = self.b.reg();
+        self.b.neg(mask_nz, nz);
+        // CF candidate (garbage for n==0, discarded by the select).
+        let cf_cand = {
+            let shamt = self.b.reg();
+            match kind {
+                ShiftKind::Shl => {
+                    let bi = self.imm(bits);
+                    self.b.sub(shamt, bi, n); // bits - n
+                }
+                ShiftKind::Shr | ShiftKind::Sar => self.b.sub(shamt, n, one), // n - 1
+            }
+            let t = self.b.reg();
+            self.b.shr(t, a, shamt, w);
+            let d = self.b.reg();
+            self.b.and(d, t, one);
+            d
+        };
+        let newcf = self.select_mask(mask_nz, cf_cand, CF);
+        self.b.mov(CF, newcf);
+        // SF/ZF/PF from the result, applied only when n != 0.
+        let zf_cand = self.b.reg();
+        self.b.fzero(zf_cand, res, w);
+        let nzf = self.select_mask(mask_nz, zf_cand, ZF);
+        self.b.mov(ZF, nzf);
+        let sf_cand = self.b.reg();
+        self.b.fsign(sf_cand, res, w);
+        let nsf = self.select_mask(mask_nz, sf_cand, SF);
+        self.b.mov(SF, nsf);
+        let pf_cand = self.b.reg();
+        self.b.fparity(pf_cand, res);
+        let npf = self.select_mask(mask_nz, pf_cand, PF);
+        self.b.mov(PF, npf);
+        // OF, applied only when n == 1.
+        let nm1 = self.b.reg();
+        self.b.xor(nm1, n, one);
+        let iso = self.b.reg();
+        self.b.fzero(iso, nm1, MemWidth::B1);
+        let mask_one = self.b.reg();
+        self.b.neg(mask_one, iso);
+        let of_cand = match kind {
+            ShiftKind::Shl => {
+                let shamt = self.imm(bits - 1);
+                let m = self.b.reg();
+                self.b.shr(m, res, shamt, w);
+                let msb = self.b.reg();
+                self.b.and(msb, m, one);
+                let x = self.b.reg();
+                self.b.xor(x, msb, cf_cand);
+                x
+            }
+            ShiftKind::Shr => {
+                let shamt = self.imm(bits - 1);
+                let m = self.b.reg();
+                self.b.shr(m, a, shamt, w);
+                let msb = self.b.reg();
+                self.b.and(msb, m, one);
+                msb
+            }
+            ShiftKind::Sar => self.zero,
+        };
+        let nof = self.select_mask(mask_one, of_cand, OF);
+        self.b.mov(OF, nof);
+        self.write_gpr(dst, width, res);
+    }
+
+    /// Runtime-count (CL) ROL/ROR. Rotates affect only CF and OF; a zero count
+    /// leaves them unchanged; OF only for a count of 1.
+    fn lower_rotate_cl(&mut self, kind: RotKind, dst: Gpr, cl: Gpr) {
+        let width = dst.width;
+        let w = mem_width(width);
+        let bits = width.bits() as u64;
+        let cmask = if width == Width::W64 { 0x3F } else { 0x1F };
+        let one = self.one;
+        let a = self.read_gpr(dst, width);
+        let clv = self.read_gpr(cl, Width::W8);
+        let cmr = self.imm(cmask);
+        let n = self.b.reg();
+        self.b.and(n, clv, cmr);
+        // res = rotate(a, n): for n==0 the two shift amounts are n and bits-n;
+        // bits-0 == bits, which the VM shift masks back to 0, so both halves
+        // equal `a` and OR gives `a` — correct no-op.
+        let rn = self.b.reg();
+        {
+            let bi = self.imm(bits);
+            self.b.sub(rn, bi, n); // bits - n
+        }
+        let res = self.b.reg();
+        {
+            let t1 = self.b.reg();
+            let t2 = self.b.reg();
+            match kind {
+                RotKind::Rol => {
+                    self.b.shl(t1, a, n, w);
+                    self.b.shr(t2, a, rn, w);
+                }
+                RotKind::Ror => {
+                    self.b.shr(t1, a, n, w);
+                    self.b.shl(t2, a, rn, w);
+                }
+            }
+            self.b.or(res, t1, t2);
+        }
+        // nz / is-one masks.
+        let isz = self.b.reg();
+        self.b.fzero(isz, n, MemWidth::B1);
+        let nz = self.b.reg();
+        self.b.xor(nz, isz, one);
+        let mask_nz = self.b.reg();
+        self.b.neg(mask_nz, nz);
+        // CF: ROL → LSB(res), ROR → MSB(res).
+        let cf_cand = match kind {
+            RotKind::Rol => {
+                let d = self.b.reg();
+                self.b.and(d, res, one);
+                d
+            }
+            RotKind::Ror => {
+                let shamt = self.imm(bits - 1);
+                let m = self.b.reg();
+                self.b.shr(m, res, shamt, w);
+                let d = self.b.reg();
+                self.b.and(d, m, one);
+                d
+            }
+        };
+        let newcf = self.select_mask(mask_nz, cf_cand, CF);
+        self.b.mov(CF, newcf);
+        // OF only for n == 1.
+        let nm1 = self.b.reg();
+        self.b.xor(nm1, n, one);
+        let iso = self.b.reg();
+        self.b.fzero(iso, nm1, MemWidth::B1);
+        let mask_one = self.b.reg();
+        self.b.neg(mask_one, iso);
+        let shamt = self.imm(bits - 1);
+        let mtmp = self.b.reg();
+        self.b.shr(mtmp, res, shamt, w);
+        let msb = self.b.reg();
+        self.b.and(msb, mtmp, one);
+        let of_cand = match kind {
+            RotKind::Rol => {
+                let x = self.b.reg();
+                self.b.xor(x, msb, cf_cand);
+                x
+            }
+            RotKind::Ror => {
+                let shamt2 = self.imm(bits - 2);
+                let m2 = self.b.reg();
+                self.b.shr(m2, res, shamt2, w);
+                let b2 = self.b.reg();
+                self.b.and(b2, m2, one);
+                let x = self.b.reg();
+                self.b.xor(x, msb, b2);
+                x
+            }
+        };
+        let nof = self.select_mask(mask_one, of_cand, OF);
+        self.b.mov(OF, nof);
+        self.write_gpr(dst, width, res);
     }
 
     /// Lower 2-/3-operand IMUL: `dst = a * b` with CF=OF on signed overflow.

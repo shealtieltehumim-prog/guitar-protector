@@ -479,3 +479,38 @@ fn push_pop() {
         check_value(|a| { a.push(-7i32)?; a.pop(rax) }, args);
     }
 }
+
+// --- P26 inc6 prep: CL-count shifts at specific counts (incl. 0), vs the CPU ---
+
+#[test]
+fn shift_cl_counts() {
+    fn chk(
+        build: impl Fn(&mut CodeAssembler) -> Result<(), IcedError>,
+        args: [u64; 6],
+        cmp_cf: bool,
+        cmp_of: bool,
+    ) {
+        let vbytes = asm(|a| { build(a)?; a.ret() });
+        let fbytes = asm(|a| { build(a)?; a.pushfq()?; a.pop(rax)?; a.ret() });
+        let nv = run_native(&vbytes, args);
+        let rf = run_native(&fbytes, args);
+        let m = interp(&vbytes, args);
+        assert_eq!(m.gpr[RAX as usize], nv, "cl-shift value");
+        if cmp_cf {
+            assert_eq!(m.cf, rf & 1 != 0, "cl-shift CF");
+        }
+        if cmp_of {
+            assert_eq!(m.of, rf >> 11 & 1 != 0, "cl-shift OF");
+        }
+    }
+    for args in corpus() {
+        for cnt in [0u64, 1, 5, 31, 32, 63] {
+            chk(|a| { a.mov(rax, rdi)?; a.mov(rcx, cnt)?; a.shl(rax, cl) }, args, cnt != 0, cnt == 1);
+            chk(|a| { a.mov(rax, rdi)?; a.mov(rcx, cnt)?; a.shr(rax, cl) }, args, cnt != 0, cnt == 1);
+            chk(|a| { a.mov(rax, rdi)?; a.mov(rcx, cnt)?; a.sar(rax, cl) }, args, cnt != 0, cnt == 1);
+            // 32-bit — exercises the count==0 zero-extension question.
+            chk(|a| { a.mov(rax, rdi)?; a.mov(rcx, cnt)?; a.shl(eax, cl) }, args, cnt != 0, cnt == 1);
+            chk(|a| { a.mov(rax, rdi)?; a.mov(rcx, cnt)?; a.sar(eax, cl) }, args, cnt != 0, cnt == 1);
+        }
+    }
+}

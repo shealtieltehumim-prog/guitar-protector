@@ -491,3 +491,33 @@ fn alu_with_memory() {
         run_case(c, 300, 0xA1E0 ^ c.name.len() as u64);
     }
 }
+
+#[test]
+fn shifts_cl() {
+    // CL-count shifts: run_case's random RCX exercises counts 0, 1 and >1.
+    // Compared against Machine on all six flags (AF unchanged on both).
+    let cases = vec![
+        reg("shl r64,cl", asm(|a| a.shl(rax, cl))),
+        reg("shr r64,cl", asm(|a| a.shr(rbx, cl))),
+        reg("sar r64,cl", asm(|a| a.sar(rdx, cl))),
+        reg("shl r32,cl", asm(|a| a.shl(eax, cl))),
+        reg("shr r32,cl", asm(|a| a.shr(ebx, cl))),
+        reg("sar r32,cl", asm(|a| a.sar(edx, cl))),
+    ];
+    for c in &cases {
+        run_case(c, 500, 0xC1_5417 ^ c.name.len() as u64);
+    }
+}
+
+#[test]
+fn rotates_cl() {
+    let cases = vec![
+        reg("rol r64,cl", asm(|a| a.rol(rax, cl))),
+        reg("ror r64,cl", asm(|a| a.ror(rbx, cl))),
+        reg("rol r32,cl", asm(|a| a.rol(eax, cl))),
+        reg("ror r32,cl", asm(|a| a.ror(ebx, cl))),
+    ];
+    for c in &cases {
+        run_case(c, 500, 0xC0_FE01 ^ c.name.len() as u64);
+    }
+}

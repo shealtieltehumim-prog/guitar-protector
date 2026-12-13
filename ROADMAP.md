@@ -567,9 +567,30 @@ compiled VM vs `Machine`, registers + memory + all flags, 15 forms incl.
 memory-dest, 32-bit and `adc`). `vm-core` 194, protect 7. clippy clean; Windows
 check passes.
 
-**Next P26 increments:** CL-count shift/rotate lowering in the compiler;
-RCL/RCR; 1-operand MUL/IMUL and DIV/IDIV (RDX:RAX + `#DE`); then indirect
-JMP/CALL and the VM-exit path for API calls (2I).
+### P26 increment 6 — CL-count (runtime) shifts & rotates in the compiler ✅
+
+The lifter and `Machine` already handled CL (runtime) counts; this adds the
+compiler lowering. The count is known only at run time, so the
+count-dependent flag rules (a zero count changes nothing; OF only for a count
+of 1) are applied **branchlessly** with a mask-select
+(`mask ? candidate : old`, where `mask` comes from `NEG` of a 0/1 predicate).
+
+* `select_mask` helper; `lower_shift_cl` / `lower_rotate_cl` compute the
+  result and candidate flags, then select CF/SF/ZF/PF under a "count != 0" mask
+  and OF under a "count == 1" mask (both from `FZERO` + `NEG`). AF left
+  undefined, matching `Machine`.
+* An edge case pinned first: `shl eax, cl` with `cl == 0` still zero-extends
+  RAX — confirmed against the **real CPU** (`shift_cl_counts`) before writing
+  the lowering, so `Machine` and the compiler agree with hardware at count 0.
+
+**Verified.** `vmguard-lift` **26** (`shift_cl_counts`: CL shifts at counts
+0/1/5/31/32/63, 64- and 32-bit, value + CF + OF vs the real CPU);
+`vmguard-compile` **16** (`shifts_cl`, `rotates_cl`: compiled VM vs `Machine`,
+all six flags, 500 random counts/case covering 0, 1 and >1). `vm-core` 194,
+protect 7. clippy clean; Windows check passes.
+
+**Next P26 increments:** RCL/RCR; 1-operand MUL/IMUL and DIV/IDIV (RDX:RAX +
+`#DE`); then indirect JMP/CALL and the VM-exit path for API calls (2I).
 
 ---
 
