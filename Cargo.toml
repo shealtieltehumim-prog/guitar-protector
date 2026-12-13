@@ -9,5 +9,6 @@ members = [
     "license-server",
     # --- new: binary-level protector (route B) ---
     "vmguard-pe",   # P21: PE32+ parser/rewriter
+    "vmguard-lift", # P22: x86-64 decoder + semantic lifter
     "vmguard-cli",  # the user-facing `vmguard` tool
 ]

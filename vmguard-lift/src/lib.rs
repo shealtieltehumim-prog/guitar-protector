@@ -1,0 +1,530 @@
+//! vmguard-lift — x86-64 decoder and semantic lifter (phase P22).
+//!
+//! The protector cannot virtualize machine code it does not *understand*.
+//! This crate decodes a byte stream with `iced-x86` and lifts each
+//! instruction into a small, explicit IR that captures not just the data
+//! operation but the **exact RFLAGS semantics** — the point where naive
+//! devirtualizers and lifters routinely get it wrong, and where a correct
+//! protector earns its keep.
+//!
+//! ## Scope of this increment
+//!
+//! P22 lands the first vertical slice end-to-end, validated differentially
+//! against a real CPU (see the crate's tests): straight-line integer code
+//! made of MOV, the flag-setting ALU ops (ADD/SUB/AND/OR/XOR/CMP/TEST),
+//! the unary ops (INC/DEC/NEG/NOT), and LEA, terminated by RET. Operand
+//! widths 8/16/32/64 with correct partial-register write semantics (a 32-bit
+//! write zero-extends to 64; 16/8-bit writes preserve the upper bits).
+//!
+//! Memory loads/stores, control flow (Jcc/JMP/CALL), RIP-relative addressing
+//! and the wider ISA are deliberately **not yet** lifted; such instructions
+//! produce [`Op::Unsupported`] so coverage is always honest and measurable,
+//! never silently wrong. Those are the next P22 increments.
+
+#![deny(unsafe_code)]
+
+use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+
+// ---------------------------------------------------------------------------
+// Register model
+// ---------------------------------------------------------------------------
+
+/// Operand width in bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Width {
+    W8,
+    W16,
+    W32,
+    W64,
+}
+
+impl Width {
+    pub fn bits(self) -> u32 {
+        match self {
+            Width::W8 => 8,
+            Width::W16 => 16,
+            Width::W32 => 32,
+            Width::W64 => 64,
+        }
+    }
+    /// Mask covering the low `bits` of a u64.
+    pub fn mask(self) -> u64 {
+        match self {
+            Width::W64 => u64::MAX,
+            _ => (1u64 << self.bits()) - 1,
+        }
+    }
+    /// The sign bit for this width.
+    pub fn sign_bit(self) -> u64 {
+        1u64 << (self.bits() - 1)
+    }
+}
+
+/// A general-purpose register reference: an index 0..=15 in x86 encoding
+/// order (RAX=0, RCX=1, RDX=2, RBX=3, RSP=4, RBP=5, RSI=6, RDI=7, R8..R15)
+/// plus the access width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gpr {
+    pub idx: u8,
+    pub width: Width,
+}
+
+/// Map an iced `Register` to our `(index, width)` model.
+///
+/// Returns `None` for anything this slice does not model yet: non-GPRs
+/// (XMM/segment/…), the high-byte registers AH/BH/CH/DH, and the `None`
+/// register. Callers turn that into [`Op::Unsupported`].
+pub fn map_reg(reg: Register) -> Option<Gpr> {
+    if !reg.is_gpr() {
+        return None;
+    }
+    // High-byte registers alias bits 8..16 of their parent and need distinct
+    // read/write handling; left to a later increment.
+    if matches!(reg, Register::AH | Register::BH | Register::CH | Register::DH) {
+        return None;
+    }
+    let width = match reg.size() {
+        1 => Width::W8,
+        2 => Width::W16,
+        4 => Width::W32,
+        8 => Width::W64,
+        _ => return None,
+    };
+    let full = reg.full_register(); // RAX-family 64-bit parent
+    let idx = (full as u32).checked_sub(Register::RAX as u32)?;
+    if idx > 15 {
+        return None;
+    }
+    Some(Gpr {
+        idx: idx as u8,
+        width,
+    })
+}
+
+// Convenience indices (verified by a unit test, not assumed).
+pub const RAX: u8 = 0;
+pub const RCX: u8 = 1;
+pub const RDX: u8 = 2;
+pub const RBX: u8 = 3;
+pub const RSP: u8 = 4;
+pub const RBP: u8 = 5;
+pub const RSI: u8 = 6;
+pub const RDI: u8 = 7;
+
+// ---------------------------------------------------------------------------
+// IR
+// ---------------------------------------------------------------------------
+
+/// A source operand for an IR op: a register read, or an immediate already
+/// extended to its final 64-bit value by the decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operand {
+    Reg(Gpr),
+    Imm(u64),
+}
+
+/// Binary ALU operation kind (all set flags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AluKind {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+}
+
+/// Unary operation kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnKind {
+    Inc,
+    Dec,
+    Neg,
+    Not,
+}
+
+/// A memory reference `base + index*scale + disp` (address computation only;
+/// used by LEA in this slice).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemRef {
+    pub base: Option<u8>,
+    pub index: Option<u8>,
+    pub scale: u8,
+    pub disp: i64,
+}
+
+/// One lifted operation. A function lifts to a `Vec<Op>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    /// `dst = src` (no flags).
+    Mov { dst: Gpr, src: Operand },
+    /// `dst = dst <kind> src`, setting flags. `writeback == false` models
+    /// CMP (Sub) and TEST (And): flags only.
+    Alu {
+        kind: AluKind,
+        dst: Gpr,
+        src: Operand,
+        writeback: bool,
+    },
+    /// INC/DEC/NEG/NOT on `dst`.
+    Unary { kind: UnKind, dst: Gpr },
+    /// `dst = effective address of mem` (no flags, no memory access).
+    Lea { dst: Gpr, mem: MemRef },
+    /// Load SF/ZF/AF/PF/CF into AH (bit 1 reads 1), matching `lahf`.
+    Lahf,
+    /// Return — terminates a straight-line function here.
+    Ret,
+    /// An instruction this slice does not lift yet. Carries the mnemonic text
+    /// so coverage reporting is exact.
+    Unsupported(String),
+}
+
+/// A lifted function: its ops plus a note on whether every instruction was
+/// understood.
+#[derive(Debug, Clone)]
+pub struct Lifted {
+    pub ops: Vec<Op>,
+    pub fully_supported: bool,
+}
+
+impl Lifted {
+    /// Count of unsupported ops (0 when `fully_supported`).
+    pub fn unsupported_count(&self) -> usize {
+        self.ops
+            .iter()
+            .filter(|o| matches!(o, Op::Unsupported(_)))
+            .count()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifter
+// ---------------------------------------------------------------------------
+
+/// Decode `code` (starting at virtual address `rip`) and lift it to IR,
+/// stopping after a RET or at end of buffer.
+pub fn lift(code: &[u8], rip: u64) -> Lifted {
+    let mut decoder = Decoder::with_ip(64, code, rip, DecoderOptions::NONE);
+    let mut ops = Vec::new();
+    let mut fully = true;
+    let mut instr = Instruction::default();
+    while decoder.can_decode() {
+        decoder.decode_out(&mut instr);
+        let op = lift_one(&instr);
+        let is_ret = matches!(op, Op::Ret);
+        if matches!(op, Op::Unsupported(_)) {
+            fully = false;
+        }
+        ops.push(op);
+        if is_ret {
+            break;
+        }
+    }
+    Lifted {
+        ops,
+        fully_supported: fully,
+    }
+}
+
+fn operand_of(instr: &Instruction, i: u32) -> Option<Operand> {
+    match instr.op_kind(i) {
+        OpKind::Register => map_reg(instr.op_register(i)).map(Operand::Reg),
+        OpKind::Immediate8
+        | OpKind::Immediate16
+        | OpKind::Immediate32
+        | OpKind::Immediate64
+        | OpKind::Immediate8to16
+        | OpKind::Immediate8to32
+        | OpKind::Immediate8to64
+        | OpKind::Immediate32to64 => Some(Operand::Imm(instr.immediate(i))),
+        _ => None,
+    }
+}
+
+fn dst_reg(instr: &Instruction) -> Option<Gpr> {
+    if instr.op_kind(0) == OpKind::Register {
+        map_reg(instr.op_register(0))
+    } else {
+        None
+    }
+}
+
+fn lift_alu(instr: &Instruction, kind: AluKind, writeback: bool) -> Op {
+    match (dst_reg(instr), operand_of(instr, 1)) {
+        (Some(dst), Some(src)) => Op::Alu {
+            kind,
+            dst,
+            src,
+            writeback,
+        },
+        _ => unsupported(instr),
+    }
+}
+
+fn lift_unary(instr: &Instruction, kind: UnKind) -> Op {
+    match dst_reg(instr) {
+        Some(dst) => Op::Unary { kind, dst },
+        None => unsupported(instr),
+    }
+}
+
+fn unsupported(instr: &Instruction) -> Op {
+    Op::Unsupported(format!("{:?}", instr.mnemonic()))
+}
+
+fn lift_one(instr: &Instruction) -> Op {
+    match instr.mnemonic() {
+        Mnemonic::Mov => match (dst_reg(instr), operand_of(instr, 1)) {
+            (Some(dst), Some(src)) => Op::Mov { dst, src },
+            _ => unsupported(instr),
+        },
+        Mnemonic::Add => lift_alu(instr, AluKind::Add, true),
+        Mnemonic::Sub => lift_alu(instr, AluKind::Sub, true),
+        Mnemonic::And => lift_alu(instr, AluKind::And, true),
+        Mnemonic::Or => lift_alu(instr, AluKind::Or, true),
+        Mnemonic::Xor => lift_alu(instr, AluKind::Xor, true),
+        Mnemonic::Cmp => lift_alu(instr, AluKind::Sub, false),
+        Mnemonic::Test => lift_alu(instr, AluKind::And, false),
+        Mnemonic::Inc => lift_unary(instr, UnKind::Inc),
+        Mnemonic::Dec => lift_unary(instr, UnKind::Dec),
+        Mnemonic::Neg => lift_unary(instr, UnKind::Neg),
+        Mnemonic::Not => lift_unary(instr, UnKind::Not),
+        Mnemonic::Lea => match dst_reg(instr) {
+            Some(dst) if instr.op_kind(1) == OpKind::Memory => {
+                if instr.memory_base() == Register::RIP {
+                    return unsupported(instr); // RIP-relative: later increment
+                }
+                let base = map_reg_mem(instr.memory_base());
+                let index = map_reg_mem(instr.memory_index());
+                Op::Lea {
+                    dst,
+                    mem: MemRef {
+                        base,
+                        index,
+                        scale: instr.memory_index_scale() as u8,
+                        disp: instr.memory_displacement64() as i64,
+                    },
+                }
+            }
+            _ => unsupported(instr),
+        },
+        Mnemonic::Lahf => Op::Lahf,
+        Mnemonic::Ret | Mnemonic::Retf => Op::Ret,
+        _ => unsupported(instr),
+    }
+}
+
+/// Map a register used only for its 64-bit value in an address (base/index).
+fn map_reg_mem(reg: Register) -> Option<u8> {
+    if reg == Register::None {
+        return None;
+    }
+    map_reg(reg).map(|g| g.idx)
+}
+
+// ---------------------------------------------------------------------------
+// Interpreter (reference semantics)
+// ---------------------------------------------------------------------------
+
+/// A minimal x86-64 integer machine: 16 GPRs and the arithmetic flags.
+#[derive(Debug, Clone, Default)]
+pub struct Machine {
+    pub gpr: [u64; 16],
+    pub cf: bool,
+    pub pf: bool,
+    pub af: bool,
+    pub zf: bool,
+    pub sf: bool,
+    pub of: bool,
+}
+
+impl Machine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn read(&self, g: Gpr) -> u64 {
+        self.gpr[g.idx as usize] & g.width.mask()
+    }
+
+    fn write(&mut self, g: Gpr, val: u64) {
+        let slot = &mut self.gpr[g.idx as usize];
+        match g.width {
+            Width::W64 => *slot = val,
+            // 32-bit writes zero the upper 32 bits.
+            Width::W32 => *slot = val & 0xFFFF_FFFF,
+            // 16/8-bit writes preserve the upper bits.
+            Width::W16 => *slot = (*slot & !0xFFFF) | (val & 0xFFFF),
+            Width::W8 => *slot = (*slot & !0xFF) | (val & 0xFF),
+        }
+    }
+
+    fn operand(&self, op: Operand, width: Width) -> u64 {
+        match op {
+            Operand::Reg(g) => self.read(g),
+            Operand::Imm(v) => v & width.mask(),
+        }
+    }
+
+    /// Low-byte parity, as x86 defines PF.
+    fn parity(v: u64) -> bool {
+        ((v as u8).count_ones() & 1) == 0
+    }
+
+    fn set_szp(&mut self, result: u64, width: Width) {
+        self.zf = (result & width.mask()) == 0;
+        self.sf = (result & width.sign_bit()) != 0;
+        self.pf = Self::parity(result);
+    }
+
+    /// Execute a lifted function to completion (until Ret or end).
+    /// Returns `false` if an unsupported op was hit (state is left as-is up
+    /// to that point).
+    pub fn run(&mut self, ops: &[Op]) -> bool {
+        for op in ops {
+            match op {
+                Op::Mov { dst, src } => {
+                    let v = self.operand(*src, dst.width);
+                    self.write(*dst, v);
+                }
+                Op::Alu {
+                    kind,
+                    dst,
+                    src,
+                    writeback,
+                } => {
+                    let a = self.read(*dst);
+                    let b = self.operand(*src, dst.width);
+                    let r = self.alu(*kind, a, b, dst.width);
+                    if *writeback {
+                        self.write(*dst, r);
+                    }
+                }
+                Op::Unary { kind, dst } => {
+                    let a = self.read(*dst);
+                    let r = self.unary(*kind, a, dst.width);
+                    self.write(*dst, r);
+                }
+                Op::Lea { dst, mem } => {
+                    let base = mem.base.map(|i| self.gpr[i as usize]).unwrap_or(0);
+                    let index = mem.index.map(|i| self.gpr[i as usize]).unwrap_or(0);
+                    let addr = base
+                        .wrapping_add(index.wrapping_mul(mem.scale as u64))
+                        .wrapping_add(mem.disp as u64);
+                    self.write(*dst, addr);
+                }
+                Op::Lahf => {
+                    let byte = (self.sf as u64) << 7
+                        | (self.zf as u64) << 6
+                        | (self.af as u64) << 4
+                        | (self.pf as u64) << 2
+                        | 1u64 << 1
+                        | (self.cf as u64);
+                    self.gpr[RAX as usize] =
+                        (self.gpr[RAX as usize] & !0xFF00) | (byte << 8);
+                }
+                Op::Ret => return true,
+                Op::Unsupported(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn alu(&mut self, kind: AluKind, a: u64, b: u64, w: Width) -> u64 {
+        let mask = w.mask();
+        match kind {
+            AluKind::Add => {
+                let full = (a & mask).wrapping_add(b & mask);
+                let r = full & mask;
+                self.cf = full_carry_add(a & mask, b & mask, w);
+                self.af = ((a ^ b ^ r) & 0x10) != 0;
+                self.of = add_overflow(a & mask, b & mask, r, w);
+                self.set_szp(r, w);
+                r
+            }
+            AluKind::Sub => {
+                let r = (a & mask).wrapping_sub(b & mask) & mask;
+                self.cf = (a & mask) < (b & mask);
+                self.af = ((a ^ b ^ r) & 0x10) != 0;
+                self.of = sub_overflow(a & mask, b & mask, r, w);
+                self.set_szp(r, w);
+                r
+            }
+            AluKind::And => {
+                let r = (a & b) & mask;
+                self.cf = false;
+                self.of = false;
+                self.af = false;
+                self.set_szp(r, w);
+                r
+            }
+            AluKind::Or => {
+                let r = (a | b) & mask;
+                self.cf = false;
+                self.of = false;
+                self.af = false;
+                self.set_szp(r, w);
+                r
+            }
+            AluKind::Xor => {
+                let r = (a ^ b) & mask;
+                self.cf = false;
+                self.of = false;
+                self.af = false;
+                self.set_szp(r, w);
+                r
+            }
+        }
+    }
+
+    fn unary(&mut self, kind: UnKind, a: u64, w: Width) -> u64 {
+        let mask = w.mask();
+        match kind {
+            // INC/DEC set OF/SF/ZF/AF/PF but leave CF untouched.
+            UnKind::Inc => {
+                let r = (a.wrapping_add(1)) & mask;
+                self.af = ((a ^ 1 ^ r) & 0x10) != 0;
+                self.of = add_overflow(a & mask, 1, r, w);
+                self.set_szp(r, w);
+                r
+            }
+            UnKind::Dec => {
+                let r = (a.wrapping_sub(1)) & mask;
+                self.af = ((a ^ 1 ^ r) & 0x10) != 0;
+                self.of = sub_overflow(a & mask, 1, r, w);
+                self.set_szp(r, w);
+                r
+            }
+            // NEG == 0 - a: CF set unless a==0; other flags like SUB from 0.
+            UnKind::Neg => {
+                let r = (0u64.wrapping_sub(a)) & mask;
+                self.cf = (a & mask) != 0;
+                self.af = ((a ^ r) & 0x10) != 0;
+                self.of = sub_overflow(0, a & mask, r, w);
+                self.set_szp(r, w);
+                r
+            }
+            // NOT affects no flags.
+            UnKind::Not => (!a) & mask,
+        }
+    }
+}
+
+fn full_carry_add(a: u64, b: u64, w: Width) -> bool {
+    match w {
+        Width::W64 => a.checked_add(b).is_none(),
+        _ => (a + b) > w.mask(),
+    }
+}
+
+fn add_overflow(a: u64, b: u64, r: u64, w: Width) -> bool {
+    let s = w.sign_bit();
+    // Overflow iff operands share a sign that differs from the result's.
+    ((a ^ r) & (b ^ r) & s) != 0
+}
+
+fn sub_overflow(a: u64, b: u64, r: u64, w: Width) -> bool {
+    let s = w.sign_bit();
+    // Overflow iff minuend and subtrahend differ in sign and result's sign
+    // differs from the minuend's.
+    ((a ^ b) & (a ^ r) & s) != 0
+}

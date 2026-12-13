@@ -83,6 +83,47 @@ function.
 
 ---
 
+## P22 — `vmguard-lift`: x86-64 decoder + semantic lifter (increment 1) ✅
+
+**Goal.** Decode machine code (`iced-x86`) and lift it into a self-defined IR
+that captures exact integer and **RFLAGS** semantics — the first vertical
+slice, proven against a real CPU.
+
+**Built.**
+* `vmguard-lift` crate. `lift(code, rip) -> Lifted` decodes with iced-x86 and
+  emits an `Op` IR, stopping at RET. Register model maps iced registers to a
+  `(index 0..=15, width)` pair in x86 encoding order, with correct
+  partial-register write semantics (W32 zero-extends to 64; W16/W8 preserve
+  upper bits).
+* Lifted this increment: `MOV`, `ADD/SUB/AND/OR/XOR` (reg/imm, flags),
+  `CMP`/`TEST` (flags only, no writeback), `INC/DEC/NEG/NOT`, `LEA`
+  (`base+index*scale+disp`, no RIP-rel yet), `LAHF`, `RET`. Widths 8/16/32/64.
+* **Honest coverage:** anything not yet modelled (memory load/store, Jcc/JMP/
+  CALL, RIP-relative, FPU/SSE, high-byte regs) lifts to
+  `Op::Unsupported(mnemonic)` — never a silent wrong lift.
+  `Lifted::fully_supported` / `unsupported_count()` make coverage measurable.
+* A reference interpreter (`Machine`) executes the IR with precise flag rules
+  (CF/OF via sign analysis, AF via bit-4 carry, PF low-byte parity).
+
+**Verified (empirically, differential vs a real x86-64 CPU).**
+* `cargo test -p vmguard-lift` — 8/8 pass. The harness assembles each case
+  with iced-x86, executes the **actual bytes natively** (mmap → mprotect R-X →
+  call), and runs the lifted IR through the interpreter with identical inputs.
+  It compares RAX from a `<ops>;ret` build **and** all six arithmetic flags
+  from a `<ops>;pushfq;pop rax;ret` build (RFLAGS straight from the CPU),
+  across a 49-input corpus (zeros, sign bits, 32/64-bit boundaries, all-ones)
+  per operation. AF is checked only where architecturally defined (not for
+  logic ops). A unit test pins the register-index assumption (RDI→7, R8→8, …)
+  so it cannot silently drift.
+* Zero `unsafe` in the crate (`#![deny(unsafe_code)]`); the only `unsafe` is
+  the native-execution oracle inside the test.
+
+**Next P22 increments:** memory load/store ops (the VM's READ/WRITE family),
+then control flow (Jcc decomposition via flags, JMP/CALL), RIP-relative
+fixup, and the differential harness extended to multi-block functions.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

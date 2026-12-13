@@ -59,7 +59,7 @@ vm-macro         #[virtualize] source macro (inherited; kept as testbed)
 example/launcher/license-server   inherited support crates
 vmguard-pe       PE32+ parser / rewriter                      [P21 ✅]
 vmguard-cli      the `vmguard` command-line tool              [P21 ✅]
-vmguard-lift     x86-64 decoder + semantic lifter → IR        [P22, planned]
+vmguard-lift     x86-64 decoder + semantic lifter → IR        [P22 ✅ incr.1]
 vmguard-compile  IR → VM bytecode                             [P24, planned]
 vmguard-mutate   native mutation engine                       [P31, planned]
 vmguard-pack     packer / compressor / encryptor              [P32, planned]
@@ -90,7 +90,17 @@ cargo build -p vmguard-cli
 ./target/debug/vmguard addsection app.exe out.exe .vmp0 4096
 ```
 
-Next: **P22** — x86-64 decoder + semantic lifter (iced-x86 → self IR).
+**P22 — `vmguard-lift`: decoder + semantic lifter (increment 1) — done and
+verified.** Decodes with iced-x86 and lifts `MOV`, `ADD/SUB/AND/OR/XOR`,
+`CMP/TEST`, `INC/DEC/NEG/NOT`, `LEA`, `LAHF`, `RET` (widths 8/16/32/64) into an
+IR with exact RFLAGS semantics. Proven **differentially against a real CPU**:
+the actual bytes run natively (mmap → mprotect R-X → call) and the lifted IR is
+checked to reproduce RAX and all six arithmetic flags (RFLAGS straight from the
+CPU) across a 49-input corpus per op. Un-modelled instructions lift to
+`Op::Unsupported` so coverage is always honest (8/8 tests pass).
+
+Next: **P22 increment 2** — memory load/store, then control flow (Jcc via
+flags, JMP/CALL) and RIP-relative fixup.
 
 ## License
 

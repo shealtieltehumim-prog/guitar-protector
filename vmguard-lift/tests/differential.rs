@@ -1,0 +1,251 @@
+//! P22 differential verification: lift real machine code, then prove the IR
+//! interpreter agrees with a **real x86-64 CPU** on both the result value and
+//! every arithmetic flag.
+//!
+//! For each case we assemble a short instruction sequence with iced-x86,
+//! execute the actual bytes natively (mmap + mprotect R-X + call), and run
+//! the lifted IR through the interpreter with the same inputs. The native
+//! value comes from a `<ops>; ret` build; the native flags come from a
+//! `<ops>; pushfq; pop rax; ret` build (RFLAGS captured straight from the
+//! CPU). This is the "IR interpreter vs original execution" check the
+//! roadmap requires — not a comparison against our own second guess.
+//!
+//! Linux x86-64 only (it executes native code); skipped elsewhere.
+
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use iced_x86::code_asm::*;
+use vmguard_lift::*;
+
+type Fn6 = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64;
+
+/// Map SysV argument registers to GPR indices: rdi, rsi, rdx, rcx, r8, r9.
+const ARG_IDX: [usize; 6] = [7, 6, 2, 1, 8, 9];
+
+/// Execute raw machine code natively and return RAX.
+fn run_native(bytes: &[u8], args: [u64; 6]) -> u64 {
+    assert!(!bytes.is_empty());
+    #[allow(unsafe_code)]
+    unsafe {
+        let len = bytes.len();
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let map_len = ((len + page - 1) / page) * page;
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            map_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(p, libc::MAP_FAILED, "mmap failed");
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, len);
+        // Flip to R-X (avoids W^X restrictions on RWX pages).
+        assert_eq!(
+            libc::mprotect(p, map_len, libc::PROT_READ | libc::PROT_EXEC),
+            0,
+            "mprotect R-X failed"
+        );
+        let f: Fn6 = std::mem::transmute(p);
+        let r = f(args[0], args[1], args[2], args[3], args[4], args[5]);
+        libc::munmap(p, map_len);
+        r
+    }
+}
+
+fn asm(build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    build(&mut a).expect("assemble ops");
+    a.assemble(0x1000).expect("encode")
+}
+
+fn interp(value_bytes: &[u8], args: [u64; 6]) -> Machine {
+    let lifted = lift(value_bytes, 0x1000);
+    assert!(
+        lifted.fully_supported,
+        "every instruction in the case must lift; got {:?}",
+        lifted.ops
+    );
+    let mut m = Machine::new();
+    for (slot, &v) in ARG_IDX.iter().zip(args.iter()) {
+        m.gpr[*slot] = v;
+    }
+    assert!(m.run(&lifted.ops), "interpreter hit unsupported op");
+    m
+}
+
+/// Check that the lifted IR reproduces the CPU's RAX for `build`.
+fn check_value(build: impl Fn(&mut CodeAssembler) -> Result<(), IcedError>, args: [u64; 6]) {
+    let value_bytes = asm(|a| {
+        build(a)?;
+        a.ret()
+    });
+    let native = run_native(&value_bytes, args);
+    let m = interp(&value_bytes, args);
+    assert_eq!(
+        m.gpr[RAX as usize], native,
+        "RAX mismatch: ir=0x{:X} cpu=0x{:X}",
+        m.gpr[RAX as usize], native
+    );
+}
+
+/// Check RAX **and** the flags the CPU reports in RFLAGS after `build`.
+/// `check_af` is false for logic ops, where AF is architecturally undefined.
+fn check_full(
+    build: impl Fn(&mut CodeAssembler) -> Result<(), IcedError>,
+    args: [u64; 6],
+    check_af: bool,
+) {
+    let value_bytes = asm(|a| {
+        build(a)?;
+        a.ret()
+    });
+    let flag_bytes = asm(|a| {
+        build(a)?;
+        a.pushfq()?;
+        a.pop(rax)?;
+        a.ret()
+    });
+    let native_val = run_native(&value_bytes, args);
+    let rflags = run_native(&flag_bytes, args);
+    let (cf, pf, af, zf, sf, of) = (
+        rflags & 1 != 0,
+        rflags >> 2 & 1 != 0,
+        rflags >> 4 & 1 != 0,
+        rflags >> 6 & 1 != 0,
+        rflags >> 7 & 1 != 0,
+        rflags >> 11 & 1 != 0,
+    );
+    let m = interp(&value_bytes, args);
+    assert_eq!(m.gpr[RAX as usize], native_val, "RAX mismatch");
+    assert_eq!(m.cf, cf, "CF mismatch (rflags=0x{rflags:X})");
+    assert_eq!(m.pf, pf, "PF mismatch (rflags=0x{rflags:X})");
+    assert_eq!(m.zf, zf, "ZF mismatch (rflags=0x{rflags:X})");
+    assert_eq!(m.sf, sf, "SF mismatch (rflags=0x{rflags:X})");
+    assert_eq!(m.of, of, "OF mismatch (rflags=0x{rflags:X})");
+    if check_af {
+        assert_eq!(m.af, af, "AF mismatch (rflags=0x{rflags:X})");
+    }
+}
+
+// Interesting value corpus: zero, small, sign-bit, boundaries, mixed.
+fn corpus() -> Vec<[u64; 6]> {
+    let vals: [u64; 7] = [
+        0,
+        1,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0xFFFF_FFFF,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_FFFF_FFFF,
+    ];
+    let mut out = Vec::new();
+    for &a in &vals {
+        for &b in &vals {
+            out.push([a, b, 3, 4, 5, 6]);
+        }
+    }
+    out
+}
+
+#[test]
+fn map_reg_indices_are_encoding_order() {
+    // The whole model assumes iced's RAX block is in x86 encoding order.
+    use iced_x86::Register::*;
+    assert_eq!(map_reg(RAX).unwrap().idx, 0);
+    assert_eq!(map_reg(RCX).unwrap().idx, 1);
+    assert_eq!(map_reg(RDX).unwrap().idx, 2);
+    assert_eq!(map_reg(RBX).unwrap().idx, 3);
+    assert_eq!(map_reg(RSI).unwrap().idx, 6);
+    assert_eq!(map_reg(RDI).unwrap().idx, 7);
+    assert_eq!(map_reg(R8).unwrap().idx, 8);
+    assert_eq!(map_reg(R15).unwrap().idx, 15);
+    assert_eq!(map_reg(EAX).unwrap().width, Width::W32);
+    assert_eq!(map_reg(AX).unwrap().width, Width::W16);
+    assert_eq!(map_reg(AL).unwrap().width, Width::W8);
+    // High-byte and non-GPR are not modelled yet.
+    assert!(map_reg(AH).is_none());
+    assert!(map_reg(XMM0).is_none());
+}
+
+#[test]
+fn mov_and_lea() {
+    check_value(|a| a.mov(rax, rdi), corpus()[10]);
+    check_value(|a| a.mov(eax, edi), [0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0, 0, 0]);
+    // LEA address arithmetic, 64-bit and with scale+disp.
+    for args in corpus() {
+        check_value(|a| a.lea(rax, qword_ptr(rdi + 0x20)), args);
+        check_value(|a| a.lea(rax, qword_ptr(rdi + rsi * 4 + 8)), args);
+        check_value(|a| a.lea(eax, dword_ptr(rdi + rsi)), args);
+    }
+}
+
+// `rax` is not an argument register, so at function entry it holds whatever
+// the caller left there. Each sequence therefore loads `rax` from `rdi`
+// first, giving the native CPU and the interpreter the same defined start
+// state before the operation under test.
+
+#[test]
+fn add_sub_64_flags() {
+    for args in corpus() {
+        check_full(|a| { a.mov(rax, rdi)?; a.add(rax, rsi) }, args, true);
+        check_full(|a| { a.mov(rax, rdi)?; a.sub(rax, rsi) }, args, true);
+        check_full(|a| { a.mov(rax, rdi)?; a.add(rax, 1i32) }, args, true);
+        check_full(|a| { a.mov(rax, rdi)?; a.sub(rax, 0x7Fi32) }, args, true);
+    }
+}
+
+#[test]
+fn add_sub_32_flags_and_zero_extension() {
+    for args in corpus() {
+        check_full(|a| { a.mov(rax, rdi)?; a.add(eax, esi) }, args, true);
+        check_full(|a| { a.mov(rax, rdi)?; a.sub(eax, esi) }, args, true);
+    }
+}
+
+#[test]
+fn logic_ops_flags() {
+    for args in corpus() {
+        check_full(|a| { a.mov(rax, rdi)?; a.and(rax, rsi) }, args, false);
+        check_full(|a| { a.mov(rax, rdi)?; a.or(rax, rsi) }, args, false);
+        check_full(|a| { a.mov(rax, rdi)?; a.xor(rax, rsi) }, args, false);
+        check_full(|a| { a.mov(rax, rdi)?; a.and(eax, esi) }, args, false);
+    }
+}
+
+#[test]
+fn cmp_test_set_flags_without_writeback() {
+    for args in corpus() {
+        // CMP/TEST must not change RAX, only flags.
+        check_full(|a| { a.mov(rax, rdi)?; a.cmp(rax, rsi) }, args, true);
+        check_full(|a| { a.mov(rax, rdi)?; a.test(rax, rsi) }, args, false);
+    }
+}
+
+#[test]
+fn unary_ops_flags() {
+    for args in corpus() {
+        check_full(|a| { a.mov(rax, rdi)?; a.inc(rax) }, args, true);
+        check_full(|a| { a.mov(rax, rdi)?; a.dec(rax) }, args, true);
+        check_full(|a| { a.mov(rax, rdi)?; a.neg(rax) }, args, true);
+        check_full(|a| { a.mov(rax, rdi)?; a.inc(eax) }, args, true);
+        // NOT touches no flags; just check the value.
+        check_value(|a| { a.mov(rax, rdi)?; a.not(rax) }, args);
+    }
+}
+
+#[test]
+fn a_small_real_function() {
+    // secret(a,b) = a*? no mul yet — use a flag-free integer expression:
+    //   rax = rdi; rax += rsi; rax -= 7; rax ^= rdi; return rax
+    let build = |a: &mut CodeAssembler| -> Result<(), IcedError> {
+        a.mov(rax, rdi)?;
+        a.add(rax, rsi)?;
+        a.sub(rax, 7i32)?;
+        a.xor(rax, rdi)?;
+        Ok(())
+    };
+    for args in corpus() {
+        check_full(build, args, false); // ends in XOR → AF undefined
+    }
+}

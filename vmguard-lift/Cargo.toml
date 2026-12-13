@@ -1,0 +1,13 @@
+[package]
+name = "vmguard-lift"
+version = "0.1.0"
+edition = "2021"
+description = "x86-64 decoder + semantic lifter to a self-defined IR. Phase P22 of guitar-protector."
+license = "MIT"
+
+[dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }
+
+[dev-dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "code_asm"] }
+libc = "0.2"
