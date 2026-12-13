@@ -1,0 +1,15 @@
+[package]
+name = "vmguard-protect"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Drives lift -> compile -> embed to produce a protected PE (guitar-protector P25)"
+
+[dependencies]
+vmguard-pe = { path = "../vmguard-pe" }
+vmguard-lift = { path = "../vmguard-lift" }
+vmguard-compile = { path = "../vmguard-compile" }
+vm-core = { path = "../vm-core" }
+
+[dev-dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "code_asm"] }

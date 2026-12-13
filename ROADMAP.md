@@ -349,12 +349,53 @@ CF). clippy clean; Windows check passes.
 
 `LAHF` remains deferred (needs byte assembly from flags; rare in modern x64).
 
-**The compiler now covers every op the lifter emits except `LAHF`.** Next:
-**P25** — the native stub generator and function replacement: the end-to-end
-milestone where `vmguard protect` virtualizes a function and the binary still
-runs. This is the hardest phase (embedding the VM runtime into the target PE,
-building the enter/exit stub, patching call sites) and is expected to span
-several increments.
+**The compiler now covers every op the lifter emits except `LAHF`.**
+
+---
+
+## P25 — `vmguard-protect`: produce a protected PE 🔄 IN PROGRESS
+
+**Goal (the milestone).** `vmguard protect` takes a function, virtualizes it,
+and the binary still runs. This is the hardest phase — embedding the VM
+runtime into the target PE, building the native enter/exit stub, patching the
+entry — and spans several increments. The final "loads and runs under Windows"
+check is the documented debt inherited from P21: Wine cannot initialise in the
+build sandbox, so run-verification needs a real Windows host. Everything
+checkable *without* Windows is built and verified here.
+
+### P25 increment 1 — protect pipeline + bytecode embedding ✅
+
+**Built.** New `vmguard-protect` crate driving the whole binary-level pipeline:
+`protect_function(input, func_rva, max_len)` parses the PE (`vmguard-pe`),
+carves the function, lifts it (`vmguard-lift`) up to its first `RET`, compiles
+it to VM bytecode (`vmguard-compile`), and embeds that bytecode as a `.vmp0`
+section inside a small self-describing blob
+(`b"VMP0"·version·n_regs·code_len·code`). `vmguard protect <in> <out>
+[func_rva] [maxlen]` CLI command. The entry patch, the enter/exit stub and the
+embedded runtime are later increments, so the original function is left intact
+and the output is a valid, still-runnable image with one extra data section.
+
+**Verified (empirically, in-sandbox).** `cargo test -p vmguard-protect` 3/3,
+clippy clean, Windows check passes:
+* `minimal_pe_parses` / `protect_embeds_correct_bytecode`: a hand-built minimal
+  PE32+ (no external linker) carrying a leaf function is protected; the
+  rewritten image **re-parses** as a valid 2-section PE, the `.vmp0` blob
+  **round-trips** to exactly the compiler's program, and — crucially — the
+  **embedded program, run on the VM, reproduces the function's semantics**
+  versus the native-verified `Machine` over 500 random inputs (so what we
+  embedded is correct, not merely present).
+* `blob_roundtrip`: the self-describing blob format round-trips and rejects
+  garbage.
+* **Real PE:** `vmguard protect` on a `clang --target x86_64-pc-windows-msvc` +
+  `lld-link` leaf `_start` embeds its 59-byte VM bytecode as `.vmp0` at RVA
+  `0x2000`; `vmguard info` shows both sections; the output re-parses.
+
+**Next P25 increments:** (2) the native **enter/exit stub** (context
+save/restore across the VM call), verifiable in-sandbox by executing the
+generated stub bytes natively (as the lifter's differential harness does); (3)
+embedding the VM **runtime** and **patching the entry** to redirect the
+function into the VM — the point at which the run-under-Windows debt becomes
+testable on a real host.
 
 ---
 

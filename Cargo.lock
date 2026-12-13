@@ -496,6 +496,7 @@ version = "0.1.0"
 dependencies = [
  "vmguard-lift",
  "vmguard-pe",
+ "vmguard-protect",
 ]
 
 [[package]]
@@ -518,6 +519,17 @@ dependencies = [
 [[package]]
 name = "vmguard-pe"
 version = "0.1.0"
+
+[[package]]
+name = "vmguard-protect"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
+ "vm-core",
+ "vmguard-compile",
+ "vmguard-lift",
+ "vmguard-pe",
+]
 
 [[package]]
 name = "wasi"

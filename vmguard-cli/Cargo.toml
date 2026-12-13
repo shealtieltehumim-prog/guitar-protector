@@ -12,3 +12,4 @@ path = "src/main.rs"
 [dependencies]
 vmguard-pe = { path = "../vmguard-pe" }
 vmguard-lift = { path = "../vmguard-lift" }
+vmguard-protect = { path = "../vmguard-protect" }

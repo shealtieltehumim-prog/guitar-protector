@@ -17,10 +17,13 @@ fn usage() -> &'static str {
      \x20 vmguard roundtrip  <in.exe> <out.exe>\n\
      \x20 vmguard addsection <in.exe> <out.exe> <name> <nbytes>\n\
      \x20 vmguard lift       <in.exe> [maxbytes]\n\
+     \x20 vmguard protect    <in.exe> <out.exe> [func_rva_hex] [maxlen]\n\
      \n\
      `roundtrip` must reproduce the input byte-for-byte; `addsection` appends\n\
      a zero-filled section and rewrites the headers; `lift` decodes the code\n\
-     at the entry point into IR and reports P22 instruction coverage.\n"
+     at the entry point into IR and reports P22 instruction coverage;\n\
+     `protect` lifts+compiles a function (default: the entry point) to VM\n\
+     bytecode and embeds it as a .vmp0 section (P25 increment 1).\n"
 }
 
 fn main() -> ExitCode {
@@ -118,6 +121,41 @@ fn run(args: &[String]) -> Result<(), String> {
                     other => println!("  ok {addr:#010x}  {other:?}"),
                 }
             }
+            Ok(())
+        }
+        "protect" => {
+            let inp = args.get(2).ok_or_else(|| usage().to_string())?;
+            let out = args.get(3).ok_or_else(|| usage().to_string())?;
+            let bytes = std::fs::read(inp).map_err(|e| format!("{inp}: {e}"))?;
+            let pe = Pe::parse(&bytes).map_err(|e| e.to_string())?;
+            let func_rva = match args.get(4) {
+                Some(s) => u32::from_str_radix(s.trim_start_matches("0x"), 16)
+                    .map_err(|_| "func_rva must be hex".to_string())?,
+                None => pe.entry_point(),
+            };
+            let maxlen: usize = args
+                .get(5)
+                .map(|s| s.parse().map_err(|_| "maxlen must be an integer".to_string()))
+                .transpose()?
+                .unwrap_or(4096);
+            let (output, report) = vmguard_protect::protect_function(&bytes, func_rva, maxlen)
+                .map_err(|e| e.to_string())?;
+            std::fs::write(out, &output).map_err(|e| format!("{out}: {e}"))?;
+            // Re-parse to prove the rewrite is a valid image.
+            Pe::parse(&output).map_err(|e| format!("output failed re-parse: {e}"))?;
+            println!(
+                "protected function @ RVA 0x{:08X}: {} ops -> {} bytes VM bytecode, embedded as \
+                 .vmp0 (section #{}) at RVA 0x{:08X}; output re-parses OK",
+                report.func_rva,
+                report.ops_lifted,
+                report.bytecode_len,
+                report.vmp0_section,
+                report.vmp0_rva
+            );
+            println!(
+                "note: P25 inc1 embeds bytecode only; the enter/exit stub, embedded runtime and \
+                 entry patch are later increments, so the original function is left intact."
+            );
             Ok(())
         }
         "" | "-h" | "--help" | "help" => {
