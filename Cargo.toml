@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    # --- inherited from vm-guard-rs (route A: #[virtualize] source macro + runtime) ---
+    "vm-core",
+    "vm-macro",
+    "example",
+    "launcher",
+    "license-server",
+    # --- new: binary-level protector (route B) ---
+    "vmguard-pe",   # P21: PE32+ parser/rewriter
+    "vmguard-cli",  # the user-facing `vmguard` tool
+]

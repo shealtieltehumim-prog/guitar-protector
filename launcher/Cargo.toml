@@ -1,0 +1,42 @@
+[package]
+name = "launcher"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Phase 6b: wraps an already-built release binary as an encrypted-at-rest payload, decrypted once and executed at startup -- on Linux directly from an anonymous memfd with no filesystem path ever created (Phase 6g), elsewhere (and as a fallback on any memfd failure) into a one-time temp file -- so a static look at the shipped launcher file sees ciphertext and one small, generic stub, not the real program Phases 1-6a hardened. See ROADMAP.md's Phase 6b and 6g entries for the full design story, including why the temp-file path is the chosen trade-off rather than true in-memory self-decryption, and the real red-team finding that motivated the memfd path."
+
+[dependencies]
+vm-core = { path = "../vm-core" }
+# Phase 8c: lets the build.rs-generated `payload.rs` hide the embedded
+# key (a non-phone-home build's whole key; Phase 7c originally called
+# this field `KEY_MATERIAL`) behind the same per-byte VM-interpreter
+# scatter every other embedded secret in this project already gets, via
+# `obfuscate_bytes!` -- see vm-macro/src/lib.rs's own doc comment on
+# that macro, and ROADMAP.md's Phase 8c entry, for the full story.
+# `vm-macro` has no dependency on `vm-core` itself (see its own
+# Cargo.toml), so this introduces no circularity -- `example`'s
+# Cargo.toml already demonstrates this exact shape (both crates as
+# plain dependencies of an application crate).
+vm-macro = { path = "../vm-macro" }
+chacha20poly1305 = "0.10"
+rand = "0.8"
+# Phase 7c: a synchronous HTTP(S) client to fetch the license server's
+# real key at runtime. `default-features = false` + explicit `rustls`:
+# pure-Rust TLS, no system OpenSSL dependency to vary by platform --
+# consistent with this crate's existing "pin the real surface needed,
+# not everything a crate could offer" reasoning (see vm-core/Cargo.toml's
+# own windows-sys feature list for the same idiom already established).
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+hex = "0.4"
+
+[build-dependencies]
+chacha20poly1305 = "0.10"
+rand = "0.8"
+hex = "0.4"
+
+# Only Linux gets the memfd-based exec path (Phase 6g) -- `memfd_create`
+# and the `/proc/self/fd` exec trick are both Linux-specific; macOS and
+# Windows keep using `run_bytes_as_child`'s ordinary temp-file approach
+# unchanged, so they have no need of this dependency at all.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

@@ -1,0 +1,58 @@
+[package]
+name = "vm-core"
+version = "0.1.0"
+edition = "2021"
+description = "Bytecode virtual-machine engine used to run virtualized Rust logic at runtime, so static analysis sees a generic interpreter loop instead of the real control flow."
+license = "MIT"
+
+[dependencies]
+rand = "0.8"
+# Phase 15d: vm-core now also obfuscates its OWN Windows API module/function
+# name strings (see `winapi_resolve`), reusing the existing, already-tested
+# `obfuscate_str!`/`obfuscate_bytes!` proc-macros instead of inventing a
+# second string-hiding mechanism. Confirmed safe to add: vm-macro/Cargo.toml
+# has no dependency on vm-core, so this is a one-directional edge, not a
+# cycle. Required `extern crate self as vm_core;` in this crate's own
+# lib.rs -- see that line's doc comment for why.
+vm-macro = { path = "../vm-macro" }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Pinned to the real Win32 FFI surface this needs, not the full `windows`
+# crate (unneeded COM/WinRT machinery) or the unmaintained `winapi` --
+# see ROADMAP.md's Phase 4 entry for why. Feature names are Cargo
+# features this crate itself defines per Win32 namespace, confirmed
+# against the published crate's own docs, not guessed.
+windows-sys = { version = "0.61", features = [
+    "Win32_System_Diagnostics_Debug",  # IsDebuggerPresent, CheckRemoteDebuggerPresent,
+                                        # DebugActiveProcess & friends, DEBUG_EVENT
+    "Win32_System_Threading",          # GetCurrentProcess, OpenProcess, GetCurrentProcessId
+    "Wdk_System_Threading",            # NtQueryInformationProcess, ProcessDebugPort
+    "Win32_Foundation",                # HANDLE, CloseHandle, DBG_CONTINUE, HLOCAL, LocalFree --
+                                        # the latter two confirmed by grepping windows-sys 0.61.2's
+                                        # own vendored source directly (real CI caught two wrong
+                                        # guesses in a row for LocalFree's module path first --
+                                        # see the Phase 5c build-fix commits -- so this one was
+                                        # verified against the actual crate source, not guessed)
+    "Win32_Security",                  # SetKernelObjectSecurity, DACL_SECURITY_INFORMATION
+    "Win32_Security_Authorization",    # GetSecurityInfo, SDDL conversion, SE_KERNEL_OBJECT --
+                                        # added for Phase 5c (anti_dump Windows hardening); see
+                                        # that module's doc comment for the research behind it
+    "Win32_System_Kernel",             # AddVectoredExceptionHandler, RemoveVectoredExceptionHandler,
+                                        # EXCEPTION_POINTERS, PVECTORED_EXCEPTION_HANDLER -- added for
+                                        # Phase 15b (SEH-based anti-debug layer); confirmed by grepping
+                                        # windows-sys 0.61.2's own vendored source directly (same
+                                        # discipline as the LocalFree note above), not guessed from docs
+    "Win32_System_LibraryLoader",      # GetModuleHandleA, GetProcAddress -- added for Phase 15d (IAT
+                                        # obfuscation: resolving the real Win32 API functions at
+                                        # runtime instead of linking them statically, so their names
+                                        # don't appear directly in the import table). Confirmed by
+                                        # grepping windows-sys 0.61.2's vendored
+                                        # `src/Windows/Win32/System/mod.rs` directly: this feature
+                                        # gates the whole `LibraryLoader` submodule, not guessed.
+] }
+
+[build-dependencies]
+rand = "0.8"

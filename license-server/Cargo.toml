@@ -1,0 +1,9 @@
+[package]
+name = "license-server"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Phase 7c: a tiny, standalone HTTP service that serves one half of the launcher's payload-decryption key. See ROADMAP.md's Phase 7c entry for the full design, why it is deliberately this simple, and -- just as important -- what this does and does not close on its own."
+
+[dependencies]
+tiny_http = "0.12"

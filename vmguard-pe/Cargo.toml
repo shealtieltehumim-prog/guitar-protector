@@ -1,0 +1,8 @@
+[package]
+name = "vmguard-pe"
+version = "0.1.0"
+edition = "2021"
+description = "Bounds-checked PE32+ (x86-64) parser and rewriter: round-trip, section injection. Phase P21 of guitar-protector's binary-level protector."
+license = "MIT"
+
+[dependencies]

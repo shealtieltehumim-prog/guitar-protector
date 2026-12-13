@@ -1,0 +1,1367 @@
+name: CI
+
+# Why this exists (see ROADMAP.md's Windows-support entry for the full
+# story): this project's own development sandbox is Linux-only and has
+# no network path to download a Windows (or macOS) Rust target, so
+# nothing here can be locally compiled, let alone run, for those
+# platforms. GitHub Actions' hosted runners are the only real way to
+# verify Windows/macOS behavior empirically instead of just hoping the
+# `#[cfg(...)]` gates are right — matching this project's whole
+# "verified, not just written" rule, just routed through CI instead of
+# a local terminal.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Needed for `gh api .../comments` to post a commit comment -- not by
+# anything in the `test` job below (its own tee'd-log-to-commit-comment
+# diagnostic mechanism was removed once Phase 5c's build/test/clippy
+# failures that needed it were all found and fixed; see git history,
+# e.g. commit 967ce34, for the same cycle happening before), but still
+# by the `flake-hunt` job further down, for its own still-unresolved
+# investigation. Revisit this permission once *that* mystery is
+# resolved too and nothing else here still needs it.
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / ${{ matrix.dispatch }} / add=${{ matrix.handler_add }}
+    runs-on: ${{ matrix.os }}
+    # Added after a real incident (see ROADMAP.md's Phase 4 entry): a
+    # hand-rolled Windows real-attach test once hung this job for 30+
+    # minutes with zero progress, twice, each requiring a manual
+    # `gh run cancel` -- GitHub's own default job timeout is 360
+    # minutes, so without this, a hang here would run for six hours
+    # before anyone not actively watching would notice. 20 minutes is
+    # generous (a healthy run completes in under two) while still
+    # being far short of "effectively unbounded." Defense in depth,
+    # not a substitute for the test-level fix: this bounds the blast
+    # radius of *any* future hang here, not just the one that already
+    # happened and was separately fixed at the test level.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Phase 5g: vm-core/build.rs picks one of its dispatch-loop
+        # shapes at random, per build, via `VMG_FORCE_DISPATCH` left
+        # unset -- fine for a real shipped build, but it means a plain
+        # 3-OS matrix only ever exercises *one* shape per push, by
+        # chance, leaving the others genuinely untested until random
+        # luck happens to cover them. Crossing this second dimension,
+        # with `VMG_FORCE_DISPATCH` pinned below, makes every shape
+        # actually verified on every push instead of hoped-for -- the
+        # same reasoning this file already applies to needing real
+        # Windows/macOS runners instead of just trusting a
+        # `#[cfg(...)]` gate is right. Phase 5h added the fourth,
+        # `meta`, shape on top of the three Phase 5g introduced. Phase
+        # 16a added the fifth, `generated_tree` -- stack mode only (see
+        # ROADMAP.md's Phase 16a entry); deliberately *not* added to
+        # `register-mode-across-dispatch-shapes` below, since that
+        # phase's own scope stops at stack mode and this matrix should
+        # not silently claim coverage the code doesn't have.
+        dispatch: [jump_table, binary_search, threaded, meta, generated_tree]
+        # Phase 13: same reasoning as `dispatch` just above, one level
+        # down -- `add_impl`'s bodies (see vm-core/build.rs's
+        # `HANDLER_ADD_VARIANTS` doc comment) are picked per build the
+        # same way `vmg_dispatch` is, so without this dimension a plain
+        # push only ever verifies whichever one random chance picked.
+        # Crossed with the full 3-OS x 5-dispatch grid rather than
+        # pinned to one OS/shape combo (unlike the Phase 6b/6c steps
+        # further down, whose own outcome genuinely doesn't depend on
+        # dispatch shape or OS): `add_impl` runs on every OS through
+        # every dispatch shape, so a bug specific to one combination
+        # (a wrapping edge case only the bitwise adder gets wrong on a
+        # given OS's toolchain, say) would go unverified by a
+        # single-cell gate the way dispatch shapes themselves would.
+        # Phase 17 added the third value, "generated": pinning this
+        # dimension to "generated" still only pins *which algorithm*
+        # `add_impl` uses, not the specific random bit-chunk partition
+        # within it (that's still fresh every build, the same way
+        # pinning `dispatch` to `generated_tree` doesn't pin the
+        # specific random tree) -- so this axis, like `dispatch`
+        # already does for its own random shape, verifies the
+        # mechanism on every push while still relying on accumulated
+        # pushes over time, not any single one, to have exercised a
+        # wide spread of actual partitions. Honest cost: three values
+        # instead of two takes this matrix from 3x5x2=30 cells to
+        # 3x5x3=45 -- revisit this if CI minutes become a real
+        # constraint, same spirit as every other "named, not hidden"
+        # tradeoff in this project.
+        handler_add: [direct, bitwise, generated]
+    env:
+      VMG_FORCE_DISPATCH: ${{ matrix.dispatch }}
+      VMG_FORCE_HANDLER_ADD: ${{ matrix.handler_add }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo build --workspace
+        shell: bash
+        run: cargo build --workspace --verbose
+
+      # Not a one-off: this project's anti_debug module makes specific
+      # claims about Linux's Yama ptrace_scope (see ROADMAP.md's Phase 4
+      # entry for the real bug this surfaced once already), so knowing
+      # what posture each CI run actually tested against is worth
+      # keeping visible permanently, not just while that was being
+      # investigated.
+      - name: Report Yama ptrace_scope (Linux only)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          echo "::notice::yama ptrace_scope = $(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo 'N/A (module not loaded)')"
+
+      - name: cargo test --workspace
+        shell: bash
+        # Step-level timeout, tighter than the job-level one above, so
+        # a hang here specifically is attributed to *this* step rather
+        # than just reading as "the whole job timed out" -- this is
+        # the exact step that hung for real once already (see the
+        # job-level timeout's comment above).
+        timeout-minutes: 10
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+      # Phase 6b: packs `example` into `launcher` and checks, for real,
+      # that (a) the packed binary's behavior is byte-for-byte
+      # transparent and (b) example's own recognizable code -- Rust's
+      # mangled symbol names, confirmed genuinely present in the
+      # *unwrapped* binary first, as a ground truth -- does not appear
+      # anywhere in launcher's raw bytes. See scripts/pack_and_verify.sh
+      # and ROADMAP.md's Phase 6b entry. Gated to one dispatch shape:
+      # this step's own behavior doesn't depend on which of the four
+      # `vmg_dispatch` shapes vm-core was built with (launcher only
+      # calls vm_core::anti_debug/anti_dump directly, it doesn't run
+      # any virtualized bytecode itself), so running it on all three
+      # OSes once each -- not all twelve matrix cells -- gets the real
+      # cross-platform coverage that *does* matter here (the temp-file
+      # executable-bit/spawn/cleanup logic genuinely differs by OS)
+      # without quadrupling release-build time for no added signal.
+      # Phase 13 added a second `handler_add` dimension to the matrix
+      # (see above) -- pinned to 'direct' here too, same reasoning as
+      # `dispatch == 'jump_table'` just above: this step's outcome
+      # doesn't depend on which ADD handler body vm-core was built
+      # with either, so without this it would needlessly run twice per
+      # OS instead of once.
+      - name: Phase 6b -- pack example into launcher and verify
+        if: matrix.dispatch == 'jump_table' && matrix.handler_add == 'direct'
+        shell: bash
+        # Invoked as `bash scripts/...` rather than `./scripts/...` so
+        # this doesn't depend on the executable bit surviving checkout
+        # identically on every OS -- one less cross-platform variable,
+        # for free.
+        run: bash scripts/pack_and_verify.sh
+
+      # Phase 6c: disassembles a real `--release` build of `example`
+      # and confirms, directly against the compiled machine code, that
+      # the native_junk insertions (into run()'s four dispatch loops
+      # and the 48 threaded_dispatch handler functions) survive LLVM's
+      # optimizer rather than being folded away -- see
+      # scripts/verify_native_junk.sh and ROADMAP.md's Phase 6c entry.
+      # Linux-only and gated to one matrix cell for the same reason as
+      # the Phase 6b step above (this check's own outcome doesn't
+      # depend on which `vmg_dispatch` shape triggered this particular
+      # job; the script itself builds both `jump_table` and `threaded`
+      # internally to get its own cross-shape comparison), plus GNU
+      # objdump/nm -- unlike pack_and_verify.sh's portable `grep -a` --
+      # aren't guaranteed to exist, or take the same flags, on
+      # windows-latest/macos-latest.
+      - name: Phase 6c -- verify native-junk survives in a real release build (Linux only)
+        if: runner.os == 'Linux' && matrix.dispatch == 'jump_table' && matrix.handler_add == 'direct'
+        shell: bash
+        run: bash scripts/verify_native_junk.sh
+
+  # Phase 14d: whether a `#[virtualize]`'d function's `Chunk` (and each
+  # `obfuscate_str!`/`obfuscate_bytes!` per-byte decode chunk) ends up
+  # stack- or register-encoded is picked by `vm-macro` itself, per call,
+  # via `VMG_FORCE_ARCH`/a random coin flip -- not a `vm-core/build.rs`
+  # axis the way `dispatch` above is (see `vm-macro/src/lib.rs`'s
+  # `vmg_pick_arch` doc comment for exactly why that distinction is
+  # real, not cosmetic: a `build.rs`-declared `cfg` never crosses the
+  # `vm-core` -> downstream-crate boundary `#[virtualize]`'s generated
+  # code actually lives on the far side of). The main `test` matrix
+  # above leaves `VMG_FORCE_ARCH` unset, so it already exercises *some*
+  # natural mix of both encodings across its 24 cells, but by chance,
+  # not by guarantee -- exactly the gap this project's own "verified,
+  # not hoped-for" rule exists to close (same reasoning `dispatch`
+  # itself was added for). Register mode has its own independent
+  # interpreter loop for all five `vmg_dispatch` shapes
+  # (`vm-core/src/register.rs`'s `run_register`), so this axis
+  # genuinely needs crossing with `dispatch` to cover all five shapes'
+  # register-mode code specifically -- unlike the OS-independent
+  # `handler_*` axes further down, it does *not* get its own dedicated,
+  # single-OS job pattern copied blindly; it keeps `dispatch` crossed
+  # alongside it instead, for the same reason the main `test` job
+  # crosses `dispatch` with OS: this is the one axis whose own
+  # correctness-relevant code genuinely varies by it. No OS dependency,
+  # though (register mode is pure stack-position bookkeeping and
+  # portable arithmetic, no platform-specific calls of its own) -- so,
+  # like every `handler-*-variants` job below, this runs on
+  # ubuntu-latest only, 2 (arch) x 5 (dispatch) = 10 cells rather than
+  # tripling the main job's already-24-cell grid to 72.
+  register-mode-across-dispatch-shapes:
+    name: arch=${{ matrix.arch }} / dispatch=${{ matrix.dispatch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [stack, register]
+        # Phase 16a's `generated_tree` shape was scoped to stack mode
+        # only at the time (register mode fell back to `jump_table` for
+        # it), which is why this matrix was deliberately kept at four
+        # values -- see ROADMAP.md's Phase 16a entry. Phase 16c gave
+        # register mode its own real `generated_tree` block (reusing
+        # `register_dispatch::HANDLERS`, reached via the same
+        # `generated_tree_lookup` tree stack mode already builds every
+        # run), so `arch=register` x `dispatch=generated_tree` is now
+        # genuine, previously-untested coverage, not a redundant copy
+        # of the `jump_table` cell -- hence five values here too.
+        dispatch: [jump_table, binary_search, threaded, meta, generated_tree]
+    env:
+      VMG_FORCE_ARCH: ${{ matrix.arch }}
+      VMG_FORCE_DISPATCH: ${{ matrix.dispatch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  # Phase 13b: a real design-strategy correction, named rather than
+  # quietly made. ADD's own `handler_add` variant (above) was crossed
+  # with the *full* 3-OS x 4-dispatch grid -- fine for the first
+  # instruction-level primitive, but doing that again per handler does
+  # not scale (a third full dimension here would mean 48 jobs for two
+  # handlers' worth of coverage, and it only gets worse from there).
+  # SUB's `handler_sub_variant` has no correctness dependency on either
+  # OS or dispatch shape -- it's pure bit arithmetic, no OS-specific
+  # calls, same as ADD's own variant actually was too in hindsight -- so
+  # this pins both to one representative value (ubuntu-latest,
+  # jump_table) the same way the Phase 6b/6c steps above already pin
+  # dispatch shape for their own OS-independent-reasoning-aside checks,
+  # and only crosses the one dimension that actually needs independent
+  # verification. This is the pattern future handlers' variants should
+  # follow too, not the full-grid-cross ADD got first.
+  # Phase 18 adds "generated" as a third value here -- same reasoning
+  # as `handler_add`'s own third value on the main `test` matrix above
+  # (pinning this dimension still only pins *which algorithm* `sub_impl`
+  # uses, not the random chunk partition within "generated", which
+  # stays fresh every run), just as a dedicated single-dimension job
+  # rather than a third full-grid dimension, matching this job's own
+  # established pattern rather than ADD's first-handler exception.
+  handler-sub-variants:
+    name: handler_sub_variant=${{ matrix.handler_sub }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_sub: [direct, bitwise, generated]
+    env:
+      VMG_FORCE_HANDLER_SUB: ${{ matrix.handler_sub }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  # Phase 13c: same pattern as `handler-sub-variants` above, applied to
+  # MUL's `handler_mul_variant`. Still no OS or dispatch-shape dependency
+  # -- `mul_impl`'s bitwise variant is a shift-and-add multiplier, pure
+  # integer arithmetic -- so this is another dedicated, cheap job rather
+  # than a third full-grid dimension on the main `test` matrix. Every
+  # handler from here on gets its own small job like this one and
+  # `handler-sub-variants`, not a bigger cross on `test`.
+  handler-mul-variants:
+    name: handler_mul_variant=${{ matrix.handler_mul }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_mul: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_MUL: ${{ matrix.handler_mul }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  # Phase 13d: same pattern again, applied to DIV's `handler_div_variant`.
+  # Still no OS or dispatch-shape dependency -- `div_impl`'s bitwise
+  # variant is a restoring binary long division, pure integer
+  # arithmetic plus one explicit divide-by-zero check, no OS-specific
+  # calls -- so this is another dedicated, cheap job rather than a
+  # fourth full-grid dimension on the main `test` matrix.
+  handler-div-variants:
+    name: handler_div_variant=${{ matrix.handler_div }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_div: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_DIV: ${{ matrix.handler_div }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  # Phase 13e: same pattern again, applied to REM's `handler_rem_variant`.
+  # Still no OS or dispatch-shape dependency -- `rem_impl`'s bitwise
+  # variant is its own restoring-division loop, pure integer arithmetic
+  # plus one explicit divisor-is-zero check, no OS-specific calls -- so
+  # this is another dedicated, cheap job rather than a fifth full-grid
+  # dimension on the main `test` matrix.
+  handler-rem-variants:
+    name: handler_rem_variant=${{ matrix.handler_rem }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_rem: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_REM: ${{ matrix.handler_rem }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  # Phase 13f: same pattern again, applied to NEG's `handler_neg_variant`
+  # -- the first single-operand handler, but no different a dependency
+  # story: `neg_impl`'s bitwise variant is pure bit arithmetic, no OS or
+  # dispatch-shape dependency, no OS-specific calls, so this is another
+  # dedicated, cheap job rather than a sixth full-grid dimension on the
+  # main `test` matrix. Phase 18 adds "generated" as a third value, same
+  # reasoning as `handler-sub-variants`' own Phase 18 note above (`NEG`
+  # shares `SUB`'s generator, with `zero_a = true`).
+  handler-neg-variants:
+    name: handler_neg_variant=${{ matrix.handler_neg }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_neg: [direct, bitwise, generated]
+    env:
+      VMG_FORCE_HANDLER_NEG: ${{ matrix.handler_neg }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  # Phase 13g: same pattern again, three separate times, for `AND`,
+  # `OR`, and `XOR`'s own `handler_*_variant` cfgs -- three small jobs,
+  # not one job crossing all three together (2 x 2 x 2 = 8 cells for a
+  # single phase would repeat 13a's own already-corrected mistake, just
+  # one dimension later), and not one bigger dimension on the main
+  # `test` matrix either. None of the three has any OS or dispatch-
+  # shape dependency -- De Morgan's-law bitwise recoding is pure
+  # per-bit logic, no OS-specific calls. Phase 18 adds "generated" as a
+  # third value to all three, same reasoning as `handler-sub-variants`'
+  # own Phase 18 note above.
+  handler-and-variants:
+    name: handler_and_variant=${{ matrix.handler_and }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_and: [direct, bitwise, generated]
+    env:
+      VMG_FORCE_HANDLER_AND: ${{ matrix.handler_and }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-or-variants:
+    name: handler_or_variant=${{ matrix.handler_or }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_or: [direct, bitwise, generated]
+    env:
+      VMG_FORCE_HANDLER_OR: ${{ matrix.handler_or }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-xor-variants:
+    name: handler_xor_variant=${{ matrix.handler_xor }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_xor: [direct, bitwise, generated]
+    env:
+      VMG_FORCE_HANDLER_XOR: ${{ matrix.handler_xor }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  # Phase 13h: same pattern again, two separate times, for `SHL`'s and
+  # `SHR`'s own `handler_shl_variant`/`handler_shr_variant` cfgs -- two
+  # small jobs, not one job crossing both together (2 x 2 = 4 cells for
+  # a phase with only two new axes doesn't need the dedicated-job split
+  # as urgently as 13g's three did, but staying consistent with every
+  # prior handler phase's pattern here, rather than special-casing this
+  # one, is the point). Neither variant has any OS dependency -- the
+  # bit-by-bit reconstruction loops are pure per-bit logic with no
+  # OS-specific calls, same as every handler phase before this one.
+  handler-shl-variants:
+    name: handler_shl_variant=${{ matrix.handler_shl }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_shl: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_SHL: ${{ matrix.handler_shl }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-shr-variants:
+    name: handler_shr_variant=${{ matrix.handler_shr }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_shr: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_SHR: ${{ matrix.handler_shr }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  # Phase 13i: same pattern again, two separate times, for `EQ`'s and
+  # `NE`'s own `handler_eq_variant`/`handler_ne_variant` cfgs -- the
+  # first opcodes in this phase whose result is a `bool`, not an
+  # `i64`, but no different a dependency story: the XOR-then-fold loop
+  # is pure per-bit logic with no OS-specific calls, same as every
+  # handler phase before this one. Phase 18 adds "generated" as a third
+  # value to both, same reasoning as `handler-sub-variants`' own Phase
+  # 18 note above.
+  handler-eq-variants:
+    name: handler_eq_variant=${{ matrix.handler_eq }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_eq: [direct, bitwise, generated]
+    env:
+      VMG_FORCE_HANDLER_EQ: ${{ matrix.handler_eq }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-ne-variants:
+    name: handler_ne_variant=${{ matrix.handler_ne }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_ne: [direct, bitwise, generated]
+    env:
+      VMG_FORCE_HANDLER_NE: ${{ matrix.handler_ne }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  # Phase 13j: same pattern again, four separate times, for `LT`,
+  # `LE`, `GT`, and `GE`'s own `handler_*_variant` cfgs -- four small
+  # jobs, not one job crossing all four together (2^4 = 16 cells for a
+  # single phase would repeat 13a's own already-corrected mistake,
+  # worse this time), and not a wider dimension on the main `test`
+  # matrix either. The sign-bias MSB-first bit-serial comparator has
+  # no OS or dispatch-shape dependency -- pure per-bit logic, no
+  # OS-specific calls, same as every handler phase before this one.
+  # Phase 18 adds "generated" as a third value to all four, same
+  # reasoning as `handler-sub-variants`' own Phase 18 note above.
+  handler-lt-variants:
+    name: handler_lt_variant=${{ matrix.handler_lt }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_lt: [direct, bitwise, generated]
+    env:
+      VMG_FORCE_HANDLER_LT: ${{ matrix.handler_lt }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-le-variants:
+    name: handler_le_variant=${{ matrix.handler_le }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_le: [direct, bitwise, generated]
+    env:
+      VMG_FORCE_HANDLER_LE: ${{ matrix.handler_le }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-gt-variants:
+    name: handler_gt_variant=${{ matrix.handler_gt }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_gt: [direct, bitwise, generated]
+    env:
+      VMG_FORCE_HANDLER_GT: ${{ matrix.handler_gt }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-ge-variants:
+    name: handler_ge_variant=${{ matrix.handler_ge }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_ge: [direct, bitwise, generated]
+    env:
+      VMG_FORCE_HANDLER_GE: ${{ matrix.handler_ge }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  # Phase 13k: same pattern again, two separate times, for `FNEG`'s
+  # and `FSUB`'s own `handler_fneg_variant`/`handler_fsub_variant`
+  # cfgs -- the first handlers in this phase touching `f64` rather
+  # than `i64`/`bool`. Neither variant has any OS dependency (a raw
+  # sign-bit XOR, or that same XOR followed by the plain native `+`
+  # operator, are both pure bit/arithmetic operations with no
+  # OS-specific calls), same as every handler phase before this one.
+  handler-fneg-variants:
+    name: handler_fneg_variant=${{ matrix.handler_fneg }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_fneg: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_FNEG: ${{ matrix.handler_fneg }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-fsub-variants:
+    name: handler_fsub_variant=${{ matrix.handler_fsub }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_fsub: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_FSUB: ${{ matrix.handler_fsub }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  # Phase 13l: the float comparison family -- `FEQ`/`FNE`/`FLT`/`FLE`/
+  # `FGT`/`FGE`. Six separate small jobs, same reasoning as every
+  # other handler phase: never crossed with each other, with the
+  # other handler axes, or with OS/dispatch shape, to avoid the
+  # exponential job-count blowup 13a already named and rejected. Each
+  # "bitwise" variant's real work (a bit-serial comparator loop over a
+  # sign/representation-corrected `u64` key, plus an `is_nan()` check)
+  # is pure and has no OS-specific behavior, same as every float
+  # handler phase before this one.
+  handler-feq-variants:
+    name: handler_feq_variant=${{ matrix.handler_feq }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_feq: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_FEQ: ${{ matrix.handler_feq }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-fne-variants:
+    name: handler_fne_variant=${{ matrix.handler_fne }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_fne: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_FNE: ${{ matrix.handler_fne }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-flt-variants:
+    name: handler_flt_variant=${{ matrix.handler_flt }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_flt: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_FLT: ${{ matrix.handler_flt }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-fle-variants:
+    name: handler_fle_variant=${{ matrix.handler_fle }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_fle: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_FLE: ${{ matrix.handler_fle }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-fgt-variants:
+    name: handler_fgt_variant=${{ matrix.handler_fgt }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_fgt: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_FGT: ${{ matrix.handler_fgt }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-fge-variants:
+    name: handler_fge_variant=${{ matrix.handler_fge }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_fge: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_FGE: ${{ matrix.handler_fge }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  # Phase 13m: `BITNOT`/`NOT` -- the last two non-float opcodes in this
+  # phase, each its own small job for the same reason every prior
+  # handler phase got one rather than crossing them together.
+  #
+  # Phase 18 adds "generated" as a third value to `BITNOT` alone, same
+  # reasoning as `handler-sub-variants`' own Phase 18 note above -- `NOT`
+  # (below) keeps its original two values; see build.rs's own
+  # `HANDLER_NOT_VARIANTS` comment for why it's inapplicable, not merely
+  # deferred, to that one handler.
+  handler-bitnot-variants:
+    name: handler_bitnot_variant=${{ matrix.handler_bitnot }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_bitnot: [direct, bitwise, generated]
+    env:
+      VMG_FORCE_HANDLER_BITNOT: ${{ matrix.handler_bitnot }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-not-variants:
+    name: handler_not_variant=${{ matrix.handler_not }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_not: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_NOT: ${{ matrix.handler_not }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  # Phase 13n: `FREM`, the first of the four float-arithmetic opcodes
+  # honestly deferred in 13k and picked up now that the owner decided
+  # the real soft-float engineering cost is worth paying. Its own
+  # small job, same reasoning as every prior handler phase.
+  handler-frem-variants:
+    name: handler_frem_variant=${{ matrix.handler_frem }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_frem: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_FREM: ${{ matrix.handler_frem }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-fdiv-variants:
+    name: handler_fdiv_variant=${{ matrix.handler_fdiv }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_fdiv: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_FDIV: ${{ matrix.handler_fdiv }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-fmul-variants:
+    name: handler_fmul_variant=${{ matrix.handler_fmul }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_fmul: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_FMUL: ${{ matrix.handler_fmul }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  handler-fadd-variants:
+    name: handler_fadd_variant=${{ matrix.handler_fadd }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        handler_fadd: [direct, bitwise]
+    env:
+      VMG_FORCE_HANDLER_FADD: ${{ matrix.handler_fadd }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace -- --nocapture
+
+      - name: cargo clippy --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: run example (smoke test)
+        shell: bash
+        run: cargo run -p example
+
+  # One-off investigation, not normal CI: hunts the intermittent
+  # ubuntu-latest failure named in ROADMAP.md's Phase 4 entry
+  # (reports_clean_when_not_traced / anti_dump's parallel test) by
+  # running each suspect test a hundred times in a loop instead of
+  # once. A single `cargo test --workspace` run only exercises each of
+  # them once, and this failure's observed rate (1 run in 6, across the
+  # runs this investigation has produced so far) is too low for a
+  # handful of ordinary runs to reliably reproduce -- but far too high
+  # not to actually chase down. workflow_dispatch-only so it never
+  # slows down or spams a normal push; remove this job (and, per the
+  # `permissions:` comment above, revisit whether anything here still
+  # needs `contents: write`) once this mystery is actually resolved
+  # one way or another.
+  flake-hunt:
+    if: github.event_name == 'workflow_dispatch'
+    name: flake-hunt (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Report Yama ptrace_scope
+        shell: bash
+        run: |
+          echo "::notice::yama ptrace_scope = $(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo 'N/A (module not loaded)')"
+
+      - name: Build the vm-core test binary once
+        shell: bash
+        run: cargo test -p vm-core --lib --no-run
+
+      - name: Loop reports_clean_when_not_traced and anti_dump's parallel test
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          total=100
+
+          fail=0
+          for i in $(seq 1 "$total"); do
+            cargo test -p vm-core --lib anti_debug::tests::reports_clean_when_not_traced -- --exact --nocapture > hunt-output.log 2>&1
+            if [ $? -ne 0 ]; then
+              fail=1
+              echo "::error::reports_clean_when_not_traced failed on iteration $i/$total"
+              {
+                echo "**flake-hunt: \`anti_debug::tests::reports_clean_when_not_traced\` failed on iteration $i/$total (run ${{ github.run_id }})**"
+                echo '```'
+                cat hunt-output.log
+                echo '```'
+              } > comment-body.md
+              gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/comments" -f body="$(cat comment-body.md)"
+              break
+            fi
+          done
+          if [ "$fail" -eq 0 ]; then
+            echo "::notice::reports_clean_when_not_traced: all $total iterations passed"
+          else
+            echo "::notice::reports_clean_when_not_traced: failed at iteration $i/$total -- see commit comment"
+          fi
+
+          fail2=0
+          for j in $(seq 1 "$total"); do
+            cargo test -p vm-core --lib anti_dump::tests::harden_once_does_not_break_the_anti_debug_probe_on_a_clean_process -- --exact --nocapture > hunt-output2.log 2>&1
+            if [ $? -ne 0 ]; then
+              fail2=1
+              echo "::error::anti_dump's test failed on iteration $j/$total"
+              {
+                echo "**flake-hunt: \`anti_dump::tests::harden_once_does_not_break_the_anti_debug_probe_on_a_clean_process\` failed on iteration $j/$total (run ${{ github.run_id }})**"
+                echo '```'
+                cat hunt-output2.log
+                echo '```'
+              } > comment-body2.md
+              gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/comments" -f body="$(cat comment-body2.md)"
+              break
+            fi
+          done
+          if [ "$fail2" -eq 0 ]; then
+            echo "::notice::anti_dump's test: all $total iterations passed"
+          else
+            echo "::notice::anti_dump's test: failed at iteration $j/$total -- see commit comment"
+          fi
+
+      # The loop above tested each suspect test *in isolation*, 100
+      # times, with zero failures -- a real result, not nothing, but it
+      # rules out "this test alone has an intrinsic ~1-in-6/7 chance of
+      # failing" rather than confirming anything. The original failure
+      # that started this whole investigation happened inside a *full*
+      # `cargo test --workspace` run, with every other test's forked
+      # children also competing for the CPU at the same time -- a kind
+      # of contention an isolated loop can't reproduce by construction.
+      # This loops the real, full command instead, to test that
+      # specific difference directly rather than assume it doesn't
+      # matter.
+      - name: Loop the full `cargo test --workspace`, under real concurrent load
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          total=40
+          fail3=0
+          for k in $(seq 1 "$total"); do
+            cargo test --workspace > hunt-output3.log 2>&1
+            if [ $? -ne 0 ]; then
+              fail3=1
+              echo "::error::cargo test --workspace failed on iteration $k/$total"
+              {
+                echo "**flake-hunt: full \`cargo test --workspace\` failed on iteration $k/$total (run ${{ github.run_id }})**"
+                echo '```'
+                cat hunt-output3.log
+                echo '```'
+              } > comment-body3.md
+              gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/comments" -f body="$(cat comment-body3.md)"
+              break
+            fi
+          done
+          if [ "$fail3" -eq 0 ]; then
+            echo "::notice::full cargo test --workspace: all $total iterations passed"
+          else
+            echo "::notice::full cargo test --workspace: failed at iteration $k/$total -- see commit comment"
+          fi

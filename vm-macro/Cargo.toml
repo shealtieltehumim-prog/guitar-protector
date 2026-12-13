@@ -1,0 +1,15 @@
+[package]
+name = "vm-macro"
+version = "0.1.0"
+edition = "2021"
+description = "Proc-macros: obfuscate_str! (compile-time string encryption, per-build random key) and the vm_fn! builder-DSL for hand-authoring virtualized functions."
+license = "MIT"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"
+rand = "0.8"

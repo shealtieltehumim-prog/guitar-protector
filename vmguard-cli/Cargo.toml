@@ -1,0 +1,13 @@
+[package]
+name = "vmguard-cli"
+version = "0.1.0"
+edition = "2021"
+description = "guitar-protector command-line tool. P21: inspect and rewrite PE32+ images."
+license = "MIT"
+
+[[bin]]
+name = "vmguard"
+path = "src/main.rs"
+
+[dependencies]
+vmguard-pe = { path = "../vmguard-pe" }
