@@ -763,17 +763,13 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
     }
 }
 
-/// Extract the memory operand as a [`MemRef`], or `None` for RIP-relative
-/// (deferred to a later increment) or an unmappable base/index register.
+/// Extract the memory operand as a [`MemRef`], or `None` for an unmappable
+/// base/index register.  RIP-relative is supported: iced resolves the
+/// displacement to an absolute address during decode, so we represent it as
+/// `base: None` with the absolute target in `disp`.
 fn mem_ref(instr: &Instruction) -> Option<MemRef> {
-    if instr.memory_base() == Register::RIP {
-        return None;
-    }
-    // A base or index register that is present but unmappable (e.g. a
-    // high-byte or non-GPR, which cannot occur in a legal address anyway)
-    // makes the whole reference unsupported rather than silently wrong.
     let base = match instr.memory_base() {
-        Register::None => None,
+        Register::RIP | Register::None => None,
         r => Some(map_reg(r)?.idx),
     };
     let index = match instr.memory_index() {

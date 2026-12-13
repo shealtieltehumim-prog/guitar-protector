@@ -721,8 +721,40 @@ Rust division; `divrem_faults_not_bad_opcode`: divisor-0/overflow/
 `i128::MIN / -1` all return `DivideFault`, not a panic or `BadOpcode`).
 protect 7. clippy clean; Windows check passes.
 
-**Next P26 increments:** indirect JMP/CALL and the VM-exit path for API
-calls (2I).
+### P26 increment 10 — RIP-relative memory addressing ✅
+
+**Problem.** x86-64 uses RIP-relative addressing (`[rip+disp32]`) for
+nearly all global data access and IAT calls (`call [rip+disp]`).  The
+lifter's `mem_ref()` returned `None` for any RIP-relative operand, making
+every such instruction `Unsupported`.
+
+**Key insight (iced-x86 source verified).** iced's decoder already resolves
+the RIP-relative displacement to an **absolute virtual address** during
+decode (`decoder.rs:1427`: `let addr = ip.wrapping_add(…)`), so
+`memory_displacement64()` is the final target address, not a raw offset.
+Representing this as `MemRef { base: None, index: None, scale: 1, disp:
+<absolute> }` lets the existing `ea()` (Machine) and `effective_addr()`
+(compiler) handle it without any new runtime computation — both already
+start from zero when `base` is `None` and add `disp`.
+
+**Change:** one line in `mem_ref()`: treat `Register::RIP` the same as
+`Register::None` (base absent), letting the absolute displacement pass
+through.  No changes needed in Machine, compiler, or VM opcodes.
+
+**Verification.** Pipeline test (`rip_relative`): LEA, MOV (load), and MOV
+(store) with genuine RIP-relative encoding (iced CodeAssembler forward
+labels), 100 randomized trials each, Machine vs compiled VM.  All pass.
+Differential (native CPU) testing is structurally impossible for
+RIP-relative: the assembled code runs at a different virtual address than
+the lifter's `rip`, so the absolute addresses inherently differ — the
+pipeline layer (which uses the same `rip` for both sides) is the correct
+verification boundary.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 23 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next P26 increments:** CALL (direct near), indirect JMP/CALL, and the
+VM-exit path for API calls (2I).
 
 ---
 

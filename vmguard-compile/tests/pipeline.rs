@@ -623,3 +623,166 @@ fn rotates_cl() {
         run_case(c, 500, 0xC0_FE01 ^ c.name.len() as u64);
     }
 }
+
+#[test]
+fn rip_relative() {
+    // --- LEA rax, [rip+disp] ---
+    // Forward label gives genuine RIP-relative encoding.
+    let lea_bytes = {
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut lbl = a.create_label();
+        a.lea(rax, qword_ptr(lbl)).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut lbl).unwrap();
+        a.db(&[0u8; 8]).unwrap();
+        a.assemble(0x1000).unwrap()
+    };
+    // lea (7 bytes) + ret (1 byte); label is at 0x1008.
+    let lea_code = &lea_bytes[..8];
+    let target: u64 = 0x1008;
+
+    let lifted = lift(lea_code, 0x1000);
+    assert!(lifted.fully_supported, "LEA rip-rel did not lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile LEA rip-rel");
+
+    let mut rng = Rng(0xCA_FE_01_F0);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("lea [rip+disp]", trial, &lifted, &prog, gpr, flags, None);
+    }
+
+    // Also verify the actual value: rax must be the absolute target address.
+    let mut m = Machine::new();
+    assert!(m.run(&lifted.ops));
+    assert_eq!(m.gpr[0], target, "LEA rip-rel should produce absolute addr {target:#x}");
+
+    // --- MOV rax, [rip+disp] (load) ---
+    let mov_bytes = {
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut lbl = a.create_label();
+        a.mov(rax, qword_ptr(lbl)).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut lbl).unwrap();
+        a.db(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]).unwrap();
+        a.assemble(0x1000).unwrap()
+    };
+    let mov_code = &mov_bytes[..8];
+
+    let lifted_mov = lift(mov_code, 0x1000);
+    assert!(lifted_mov.fully_supported, "MOV rip-rel did not lift: {:?}", lifted_mov.ops);
+    let prog_mov = compile(&lifted_mov).expect("compile MOV rip-rel");
+
+    let data = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+
+        let mut m = Machine::new();
+        m.gpr = gpr;
+        m.cf = flags[0];
+        m.pf = flags[1];
+        m.af = flags[2];
+        m.zf = flags[3];
+        m.sf = flags[4];
+        m.of = flags[5];
+        m.seed_mem(target, &data);
+        assert!(m.run(&lifted_mov.ops), "MOV rip-rel: Machine hit unsupported op");
+
+        let mut vm = Vm::new(prog_mov.n_regs);
+        for i in 0..16 {
+            vm.regs[gpr_reg(i) as usize] = gpr[i];
+        }
+        let fr = flag_regs();
+        for (k, &reg) in fr.iter().enumerate() {
+            vm.regs[reg as usize] = flags[k] as u64;
+        }
+        for (i, &b) in data.iter().enumerate() {
+            vm.mem.insert(target + i as u64, b);
+        }
+        vm.run(&prog_mov).unwrap_or_else(|e| panic!("MOV rip-rel: VM error: {e}"));
+
+        assert_eq!(
+            vm.regs[gpr_reg(0) as usize], m.gpr[0],
+            "MOV rip-rel trial {trial}: rax mismatch"
+        );
+    }
+
+    // --- MOV [rip+disp], rbx (store) ---
+    let store_bytes = {
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut lbl = a.create_label();
+        a.mov(qword_ptr(lbl), rbx).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut lbl).unwrap();
+        a.db(&[0u8; 8]).unwrap();
+        a.assemble(0x1000).unwrap()
+    };
+    let store_code = &store_bytes[..8];
+
+    let lifted_st = lift(store_code, 0x1000);
+    assert!(lifted_st.fully_supported, "STORE rip-rel did not lift: {:?}", lifted_st.ops);
+    let prog_st = compile(&lifted_st).expect("compile STORE rip-rel");
+
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+
+        let mut m = Machine::new();
+        m.gpr = gpr;
+        m.cf = flags[0];
+        m.pf = flags[1];
+        m.af = flags[2];
+        m.zf = flags[3];
+        m.sf = flags[4];
+        m.of = flags[5];
+        assert!(m.run(&lifted_st.ops), "STORE rip-rel: Machine hit unsupported op");
+
+        let mut vm = Vm::new(prog_st.n_regs);
+        for i in 0..16 {
+            vm.regs[gpr_reg(i) as usize] = gpr[i];
+        }
+        let fr = flag_regs();
+        for (k, &reg) in fr.iter().enumerate() {
+            vm.regs[reg as usize] = flags[k] as u64;
+        }
+        vm.run(&prog_st).unwrap_or_else(|e| panic!("STORE rip-rel: VM error: {e}"));
+
+        // Compare stored memory at target.
+        for off in 0..8u64 {
+            let mv = m.mem.get(&(target + off)).copied().unwrap_or(0);
+            let vv = vm.mem.get(&(target + off)).copied().unwrap_or(0);
+            assert_eq!(mv, vv, "STORE rip-rel trial {trial}: mem[{:#x}]", target + off);
+        }
+    }
+}
