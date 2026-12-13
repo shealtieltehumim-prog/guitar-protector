@@ -229,3 +229,70 @@ fn virtualized_arith_flags_run_natively() {
         0xdef0,
     );
 }
+
+#[test]
+fn virtualized_memory_function_runs_natively() {
+    // A function that actually touches memory through a pointer:
+    //   rax = [rdi] + [rdi+8];  [rdi+16] = rax;  return rax
+    // rdi points at a real 4-qword buffer. vm_run enables raw (process) memory,
+    // so the VM reads/writes that real buffer.
+    // Separate loads then a reg-reg add (the lifter does not model ALU with a
+    // memory operand yet — a deferred P22 item):
+    //   rax = [rdi]; rcx = [rdi+8]; rax += rcx; [rdi+16] = rax; return rax
+    let bytes = asm_func(|a| {
+        a.mov(rax, qword_ptr(rdi))?;
+        a.mov(rcx, qword_ptr(rdi + 8))?;
+        a.add(rax, rcx)?;
+        a.mov(qword_ptr(rdi + 16), rax)
+    });
+    let (func, prog) = compile_func(&bytes);
+    let code = prog.code.clone();
+    let n_regs = prog.n_regs;
+
+    let mut rng = Rng(0x0D15_EA5E);
+    for trial in 0..200 {
+        let x = rng.next();
+        let y = rng.next();
+        let mut buffer: [u64; 4] = [x, y, 0xDEAD_BEEF, 0];
+        let buf_addr = buffer.as_mut_ptr() as u64;
+
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[7] = buf_addr; // rdi
+
+        // Reference: Machine with the buffer mirrored into its sparse memory.
+        let mut m = Machine::new();
+        m.gpr = gpr;
+        let init: Vec<u8> = buffer.iter().flat_map(|w| w.to_le_bytes()).collect();
+        m.seed_mem(buf_addr, &init);
+        assert!(m.run(&func.ops));
+
+        // Native: the stub runs the VM over the real buffer.
+        let mut ctx = Ctx { gpr, rflags: 0x202 };
+        let vm_run_ptr: unsafe extern "C" fn(*mut Ctx, *const u8, usize, usize) = vm_run;
+        let stub = make_stub(
+            (&mut ctx as *mut Ctx) as u64,
+            code.as_ptr() as u64,
+            code.len(),
+            n_regs,
+            vm_run_ptr as usize as u64,
+        );
+        let routine = build_loaded_call(&gpr, 0x202, &stub);
+        let returned = exec(&routine);
+
+        // rax result
+        assert_eq!(ctx.gpr[0], x.wrapping_add(y), "trial {trial}: sum in rax");
+        assert_eq!(ctx.gpr[0], m.gpr[0], "trial {trial}: rax vs Machine");
+        assert_eq!(returned, ctx.gpr[0], "trial {trial}: restored rax");
+        // the store actually landed in the real buffer
+        assert_eq!(buffer[2], x.wrapping_add(y), "trial {trial}: stored sum");
+        // and matches the Machine's view of that memory
+        let stored_bytes: Vec<u8> = (0..8).map(|i| *m.mem.get(&(buf_addr + 16 + i)).unwrap_or(&0)).collect();
+        assert_eq!(buffer[2].to_le_bytes().to_vec(), stored_bytes, "trial {trial}: mem vs Machine");
+        // unchanged inputs preserved
+        assert_eq!(buffer[0], x);
+        assert_eq!(buffer[1], y);
+    }
+}

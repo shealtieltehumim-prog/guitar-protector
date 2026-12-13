@@ -473,6 +473,12 @@ impl Builder {
 pub struct Vm {
     pub regs: Vec<u64>,
     pub mem: HashMap<u64, u8>,
+    /// When `true`, `LOAD`/`STORE` hit **real process memory** at the absolute
+    /// address (raw pointer access) instead of the sparse `mem` map. This is
+    /// the mode the embedded runtime uses so a virtualized function reads and
+    /// writes its actual stack and data; the default (`false`) keeps the
+    /// isolated sparse model used for differential testing.
+    pub raw_memory: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -542,6 +548,7 @@ impl Vm {
         Vm {
             regs: vec![0; n_regs],
             mem: HashMap::new(),
+            raw_memory: false,
         }
     }
 
@@ -559,7 +566,18 @@ impl Vm {
     fn load_mem(&self, addr: u64, w: MemWidth, signed: bool) -> u64 {
         let mut v = 0u64;
         for i in 0..w.bytes() {
-            let b = *self.mem.get(&addr.wrapping_add(i)).unwrap_or(&0);
+            let a = addr.wrapping_add(i);
+            let b = if self.raw_memory {
+                // SAFETY: in raw mode the VM runs as the real function, so `a`
+                // is an address that function would itself access; the embedded
+                // runtime only enables this when that invariant holds.
+                #[allow(unsafe_code)]
+                unsafe {
+                    core::ptr::read(a as *const u8)
+                }
+            } else {
+                *self.mem.get(&a).unwrap_or(&0)
+            };
             v |= (b as u64) << (8 * i);
         }
         if signed && w != MemWidth::B8 {
@@ -574,7 +592,17 @@ impl Vm {
     fn store_mem(&mut self, addr: u64, w: MemWidth, val: u64) {
         let val = val & w.mask();
         for i in 0..w.bytes() {
-            self.mem.insert(addr.wrapping_add(i), (val >> (8 * i)) as u8);
+            let a = addr.wrapping_add(i);
+            let byte = (val >> (8 * i)) as u8;
+            if self.raw_memory {
+                // SAFETY: see `load_mem`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    core::ptr::write(a as *mut u8, byte);
+                }
+            } else {
+                self.mem.insert(a, byte);
+            }
         }
     }
 

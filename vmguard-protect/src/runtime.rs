@@ -76,6 +76,9 @@ pub unsafe extern "C" fn vm_run(ctx: *mut Ctx, code: *const u8, code_len: usize,
     let prog = Program { code, n_regs };
 
     let mut vm = Vm::new(n_regs);
+    // The virtualized function reads and writes its real stack and data, so the
+    // VM accesses process memory directly.
+    vm.raw_memory = true;
     vm.regs[..16].copy_from_slice(&ctx.gpr);
     let flags = unpack_rflags(ctx.rflags);
     vm.regs[FLAG_REG_BASE..FLAG_REG_BASE + 6].copy_from_slice(&flags);

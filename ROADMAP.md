@@ -426,9 +426,31 @@ relocated addresses + embedded runtime** so an actual `.exe` runs the VM. The
 "loads and runs under Windows" check stays the documented P21/P25 debt (Wine
 cannot initialise in the sandbox).
 
-**Next P25 increments:** (3) VM memory ↔ process memory so stack/data-accessing
-functions virtualize; (4) PE entry-patch + address relocation + embedded
-runtime, then the run-under-Windows validation on a real host.
+### P25 increment 3 — VM ↔ process memory ✅
+
+**Built.** `x64vm::Vm` gains a `raw_memory` flag: when set, `LOAD`/`STORE` hit
+**real process memory** at the absolute address (raw pointer access) instead of
+the sparse test map. `vm_run` enables it, so a virtualized function reads and
+writes its actual stack and data. Default stays the sparse model, so all
+existing differential tests are unaffected.
+
+**Verified.** `virtualized_memory_function_runs_natively`: a function that
+loads two qwords through a pointer, sums them, and stores the result back
+(`rax=[rdi]; rcx=[rdi+8]; rax+=rcx; [rdi+16]=rax`) runs **fully virtualized,
+natively, over a real buffer**, 200 random inputs — the sum lands in the real
+buffer and matches the `Machine` reference (seeded with the same memory), and
+inputs are left intact. `cargo test -p vmguard-protect` 7/7, `vm-core` 192/192,
+clippy clean, Windows check passes. (ALU-with-memory-operand, e.g.
+`add rax,[mem]`, is still a deferred lifter item, so the test uses explicit
+loads.)
+
+**Next P25 increments:** (4) the PE-side finish — **entry patch** (redirect the
+function to the stub), **address relocation** (resolve the baked `Ctx`/code/
+runtime addresses against the image base and sections), and **embedding the VM
+runtime** into the PE; then the "loads and runs under Windows" validation on a
+real host (the standing P21/P25 debt — Wine cannot initialise in the sandbox).
+Also outstanding in the lifter/compiler: ALU-with-memory-operand, shifts/
+rotates, MUL/DIV, PUSH/POP, indirect/`CALL` (the VM-exit path, 2I), and LAHF.
 
 ---
 
