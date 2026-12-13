@@ -118,9 +118,23 @@ slice, proven against a real CPU.
 * Zero `unsafe` in the crate (`#![deny(unsafe_code)]`); the only `unsafe` is
   the native-execution oracle inside the test.
 
-**Next P22 increments:** memory load/store ops (the VM's READ/WRITE family),
-then control flow (Jcc decomposition via flags, JMP/CALL), RIP-relative
-fixup, and the differential harness extended to multi-block functions.
+### P22 increment 2 — memory load/store ✅
+
+* MOV now lifts memory operands: register ← `[base+index*scale+disp]` (Load)
+  and `[mem]` ← register/immediate (Store), widths 8/16/32/64. RIP-relative is
+  still deferred (lifts to `Op::Unsupported`), as is memory as an ALU operand.
+* The interpreter gained a sparse byte-addressable memory (`load`/`store`/
+  `seed_mem`) using absolute addresses, so tests share a real buffer's address
+  space with the CPU. Effective-address computation is shared with LEA.
+* **Verified:** `tests/memory.rs`, 4/4. A real heap buffer's address is passed
+  in `rdi`; loads are checked to reproduce the CPU's value across all widths
+  and a `base+index*scale` form; stores (register and immediate sources) are
+  checked to leave the interpreter's memory byte-identical to what the CPU
+  wrote; a load-then-store copy round-trips. Total `vmguard-lift`: 12/12.
+
+**Next P22 increments:** control flow (Jcc decomposition via flags, JMP/CALL),
+RIP-relative fixup, memory as an ALU operand, and the differential harness
+extended to multi-block functions.
 
 ---
 

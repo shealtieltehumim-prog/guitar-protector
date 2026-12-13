@@ -99,8 +99,15 @@ checked to reproduce RAX and all six arithmetic flags (RFLAGS straight from the
 CPU) across a 49-input corpus per op. Un-modelled instructions lift to
 `Op::Unsupported` so coverage is always honest (8/8 tests pass).
 
-Next: **P22 increment 2** — memory load/store, then control flow (Jcc via
-flags, JMP/CALL) and RIP-relative fixup.
+**P22 increment 2 — memory load/store — done and verified.** MOV now lifts
+loads (`reg ← [base+index*scale+disp]`) and stores (`[mem] ← reg/imm`) in all
+widths; the interpreter gained a byte-addressable memory. Proven differentially
+against the CPU over a real heap buffer: loads reproduce the CPU's value and
+stores leave interpreter memory byte-identical to what the CPU wrote
+(`vmguard-lift`: 12/12 tests).
+
+Next: **P22 increment 3** — control flow (Jcc via flags, JMP/CALL) and
+RIP-relative fixup.
 
 ## License
 

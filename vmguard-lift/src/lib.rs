@@ -169,6 +169,12 @@ pub enum Op {
     Unary { kind: UnKind, dst: Gpr },
     /// `dst = effective address of mem` (no flags, no memory access).
     Lea { dst: Gpr, mem: MemRef },
+    /// `dst = [mem]` — load `dst.width` bytes from memory (no flags).
+    Load { dst: Gpr, mem: MemRef },
+    /// `[mem] = src` — store `width` bytes to memory (no flags). `width`
+    /// comes from the memory operand's size (for an immediate source the
+    /// register side does not fix it).
+    Store { mem: MemRef, src: Operand, width: Width },
     /// Load SF/ZF/AF/PF/CF into AH (bit 1 reads 1), matching `lahf`.
     Lahf,
     /// Return — terminates a straight-line function here.
@@ -273,10 +279,7 @@ fn unsupported(instr: &Instruction) -> Op {
 
 fn lift_one(instr: &Instruction) -> Op {
     match instr.mnemonic() {
-        Mnemonic::Mov => match (dst_reg(instr), operand_of(instr, 1)) {
-            (Some(dst), Some(src)) => Op::Mov { dst, src },
-            _ => unsupported(instr),
-        },
+        Mnemonic::Mov => lift_mov(instr),
         Mnemonic::Add => lift_alu(instr, AluKind::Add, true),
         Mnemonic::Sub => lift_alu(instr, AluKind::Sub, true),
         Mnemonic::And => lift_alu(instr, AluKind::And, true),
@@ -288,23 +291,8 @@ fn lift_one(instr: &Instruction) -> Op {
         Mnemonic::Dec => lift_unary(instr, UnKind::Dec),
         Mnemonic::Neg => lift_unary(instr, UnKind::Neg),
         Mnemonic::Not => lift_unary(instr, UnKind::Not),
-        Mnemonic::Lea => match dst_reg(instr) {
-            Some(dst) if instr.op_kind(1) == OpKind::Memory => {
-                if instr.memory_base() == Register::RIP {
-                    return unsupported(instr); // RIP-relative: later increment
-                }
-                let base = map_reg_mem(instr.memory_base());
-                let index = map_reg_mem(instr.memory_index());
-                Op::Lea {
-                    dst,
-                    mem: MemRef {
-                        base,
-                        index,
-                        scale: instr.memory_index_scale() as u8,
-                        disp: instr.memory_displacement64() as i64,
-                    },
-                }
-            }
+        Mnemonic::Lea => match (dst_reg(instr), mem_ref(instr)) {
+            (Some(dst), Some(mem)) if instr.op_kind(1) == OpKind::Memory => Op::Lea { dst, mem },
             _ => unsupported(instr),
         },
         Mnemonic::Lahf => Op::Lahf,
@@ -313,12 +301,67 @@ fn lift_one(instr: &Instruction) -> Op {
     }
 }
 
-/// Map a register used only for its 64-bit value in an address (base/index).
-fn map_reg_mem(reg: Register) -> Option<u8> {
-    if reg == Register::None {
+/// Extract the memory operand as a [`MemRef`], or `None` for RIP-relative
+/// (deferred to a later increment) or an unmappable base/index register.
+fn mem_ref(instr: &Instruction) -> Option<MemRef> {
+    if instr.memory_base() == Register::RIP {
         return None;
     }
-    map_reg(reg).map(|g| g.idx)
+    // A base or index register that is present but unmappable (e.g. a
+    // high-byte or non-GPR, which cannot occur in a legal address anyway)
+    // makes the whole reference unsupported rather than silently wrong.
+    let base = match instr.memory_base() {
+        Register::None => None,
+        r => Some(map_reg(r)?.idx),
+    };
+    let index = match instr.memory_index() {
+        Register::None => None,
+        r => Some(map_reg(r)?.idx),
+    };
+    Some(MemRef {
+        base,
+        index,
+        scale: instr.memory_index_scale() as u8,
+        disp: instr.memory_displacement64() as i64,
+    })
+}
+
+/// The width of a memory operand, from iced's memory-size metadata.
+fn mem_width(instr: &Instruction) -> Option<Width> {
+    match instr.memory_size().size() {
+        1 => Some(Width::W8),
+        2 => Some(Width::W16),
+        4 => Some(Width::W32),
+        8 => Some(Width::W64),
+        _ => None,
+    }
+}
+
+/// Lift a MOV: register/immediate → register, memory → register (load),
+/// register/immediate → memory (store).
+fn lift_mov(instr: &Instruction) -> Op {
+    let k0 = instr.op_kind(0);
+    let k1 = instr.op_kind(1);
+    match (k0, k1) {
+        // reg <- reg/imm
+        (OpKind::Register, _) if k1 != OpKind::Memory => {
+            match (dst_reg(instr), operand_of(instr, 1)) {
+                (Some(dst), Some(src)) => Op::Mov { dst, src },
+                _ => unsupported(instr),
+            }
+        }
+        // reg <- [mem]  (load)
+        (OpKind::Register, OpKind::Memory) => match (dst_reg(instr), mem_ref(instr)) {
+            (Some(dst), Some(mem)) => Op::Load { dst, mem },
+            _ => unsupported(instr),
+        },
+        // [mem] <- reg/imm  (store)
+        (OpKind::Memory, _) => match (mem_ref(instr), operand_of(instr, 1), mem_width(instr)) {
+            (Some(mem), Some(src), Some(width)) => Op::Store { mem, src, width },
+            _ => unsupported(instr),
+        },
+        _ => unsupported(instr),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -335,6 +378,10 @@ pub struct Machine {
     pub zf: bool,
     pub sf: bool,
     pub of: bool,
+    /// Byte-addressable memory. Sparse: unseeded addresses read as 0. Absolute
+    /// addresses are used so the differential tests can share a real buffer's
+    /// address space with the native CPU.
+    pub mem: std::collections::HashMap<u64, u8>,
 }
 
 impl Machine {
@@ -362,6 +409,39 @@ impl Machine {
         match op {
             Operand::Reg(g) => self.read(g),
             Operand::Imm(v) => v & width.mask(),
+        }
+    }
+
+    /// Compute the effective address `base + index*scale + disp` (mod 2^64).
+    fn ea(&self, m: &MemRef) -> u64 {
+        let base = m.base.map(|i| self.gpr[i as usize]).unwrap_or(0);
+        let index = m.index.map(|i| self.gpr[i as usize]).unwrap_or(0);
+        base.wrapping_add(index.wrapping_mul(m.scale as u64))
+            .wrapping_add(m.disp as u64)
+    }
+
+    /// Read `width` little-endian bytes from `addr` (unseeded bytes = 0).
+    pub fn load(&self, addr: u64, width: Width) -> u64 {
+        let mut v = 0u64;
+        for i in 0..(width.bits() / 8) as u64 {
+            let b = *self.mem.get(&addr.wrapping_add(i)).unwrap_or(&0);
+            v |= (b as u64) << (8 * i);
+        }
+        v
+    }
+
+    /// Write `width` little-endian bytes of `val` to `addr`.
+    pub fn store(&mut self, addr: u64, width: Width, val: u64) {
+        for i in 0..(width.bits() / 8) as u64 {
+            let b = (val >> (8 * i)) as u8;
+            self.mem.insert(addr.wrapping_add(i), b);
+        }
+    }
+
+    /// Seed a contiguous memory region (used by tests to mirror a real buffer).
+    pub fn seed_mem(&mut self, addr: u64, bytes: &[u8]) {
+        for (i, &b) in bytes.iter().enumerate() {
+            self.mem.insert(addr.wrapping_add(i as u64), b);
         }
     }
 
@@ -405,12 +485,18 @@ impl Machine {
                     self.write(*dst, r);
                 }
                 Op::Lea { dst, mem } => {
-                    let base = mem.base.map(|i| self.gpr[i as usize]).unwrap_or(0);
-                    let index = mem.index.map(|i| self.gpr[i as usize]).unwrap_or(0);
-                    let addr = base
-                        .wrapping_add(index.wrapping_mul(mem.scale as u64))
-                        .wrapping_add(mem.disp as u64);
+                    let addr = self.ea(mem);
                     self.write(*dst, addr);
+                }
+                Op::Load { dst, mem } => {
+                    let addr = self.ea(mem);
+                    let v = self.load(addr, dst.width);
+                    self.write(*dst, v);
+                }
+                Op::Store { mem, src, width } => {
+                    let addr = self.ea(mem);
+                    let v = self.operand(*src, *width);
+                    self.store(addr, *width, v);
                 }
                 Op::Lahf => {
                     let byte = (self.sf as u64) << 7
