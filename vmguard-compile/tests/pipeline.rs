@@ -435,3 +435,19 @@ fn rotates() {
         run_case(c, 400, 0xC0FE ^ c.name.len() as u64);
     }
 }
+
+#[test]
+fn imul() {
+    // IMUL leaves SF/ZF/PF/AF undefined (unchanged); both Machine and compiler
+    // leave them from the seeded state, so run_case's full comparison is valid.
+    let cases = vec![
+        reg("imul2 r64", asm(|a| a.imul_2(rax, rbx))),
+        reg("imul2 r32", asm(|a| a.imul_2(eax, ecx))),
+        reg("imul3 r64,imm", asm(|a| a.imul_3(rax, rbx, 7i32))),
+        reg("imul3 r64,negimm", asm(|a| a.imul_3(rax, rbx, -5i32))),
+        reg("imul3 r32,imm", asm(|a| a.imul_3(eax, ecx, 1000i32))),
+    ];
+    for c in &cases {
+        run_case(c, 400, 0x1303 ^ c.name.len() as u64);
+    }
+}

@@ -242,6 +242,9 @@ pub enum Op {
     Shift { kind: ShiftKind, dst: Gpr, count: Operand },
     /// ROL/ROR of `dst` by `count` (an immediate or CL). W32/W64 only.
     Rotate { kind: RotKind, dst: Gpr, count: Operand },
+    /// `dst = a * b` (two-/three-operand IMUL; low `dst.width` bits). Sets
+    /// CF/OF on signed overflow; SF/ZF/PF/AF undefined. W32/W64 only.
+    Imul { dst: Gpr, a: Operand, b: Operand },
     /// `dst = effective address of mem` (no flags, no memory access).
     Lea { dst: Gpr, mem: MemRef },
     /// `dst = [mem]` — load `dst.width` bytes from memory (no flags).
@@ -511,6 +514,26 @@ fn lift_rotate(instr: &Instruction, kind: RotKind) -> Op {
     }
 }
 
+/// Lift 2-/3-operand IMUL (1-operand RDX:RAX form deferred). Destination must
+/// be a W32/W64 register; source operands must be register/immediate.
+fn lift_imul(instr: &Instruction) -> Op {
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let (a, b) = match instr.op_count() {
+        // imul dst, src   →   dst = dst * src
+        2 => (Some(Operand::Reg(dst)), operand_of(instr, 1)),
+        // imul dst, src, imm   →   dst = src * imm
+        3 => (operand_of(instr, 1), operand_of(instr, 2)),
+        _ => return unsupported(instr),
+    };
+    match (a, b) {
+        (Some(a), Some(b)) => Op::Imul { dst, a, b },
+        _ => unsupported(instr),
+    }
+}
+
 /// Lift XCHG when both operands are registers (reg/mem form is a later increment).
 fn lift_xchg(instr: &Instruction) -> Op {
     match (instr.op_kind(0), instr.op_kind(1)) {
@@ -579,6 +602,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Sar => lift_shift(instr, ShiftKind::Sar),
         Mnemonic::Rol => lift_rotate(instr, RotKind::Rol),
         Mnemonic::Ror => lift_rotate(instr, RotKind::Ror),
+        Mnemonic::Imul => lift_imul(instr),
         Mnemonic::Xchg => lift_xchg(instr),
         Mnemonic::Lea => match (dst_reg(instr), mem_ref(instr)) {
             (Some(dst), Some(mem)) if instr.op_kind(1) == OpKind::Memory => Op::Lea { dst, mem },
@@ -834,6 +858,13 @@ impl Machine {
                     let r = self.rotate(*kind, a, cnt, w);
                     self.write(*dst, r);
                 }
+                Op::Imul { dst, a, b } => {
+                    let w = dst.width;
+                    let av = self.operand(*a, w);
+                    let bv = self.operand(*b, w);
+                    let r = self.imul(av, bv, w);
+                    self.write(*dst, r);
+                }
                 Op::Lea { dst, mem } => {
                     let addr = self.ea(mem);
                     self.write(*dst, addr);
@@ -1069,6 +1100,23 @@ impl Machine {
                 RotKind::Ror => (((r >> (bits - 1)) & 1) ^ ((r >> (bits - 2)) & 1)) != 0,
             };
         }
+        // SF/ZF/PF/AF unchanged.
+        r
+    }
+
+    /// Two-/three-operand IMUL: `dst = a * b` (low `w` bits). CF=OF iff the
+    /// signed product does not fit in `w` bits; SF/ZF/PF/AF undefined (left
+    /// unchanged).
+    fn imul(&mut self, a: u64, b: u64, w: Width) -> u64 {
+        let m = w.mask();
+        let r = a.wrapping_mul(b) & m;
+        let pa = sign_extend(a & m, w) as i64 as i128;
+        let pb = sign_extend(b & m, w) as i64 as i128;
+        let p = pa * pb;
+        let lo_sext = sign_extend(r, w) as i64 as i128;
+        let overflow = p != lo_sext;
+        self.cf = overflow;
+        self.of = overflow;
         // SF/ZF/PF/AF unchanged.
         r
     }

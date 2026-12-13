@@ -428,3 +428,27 @@ fn rotates() {
         rot_check(|a| { a.mov(rax, rdi)?; a.rol(rax, cl) }, args, false);
     }
 }
+
+// --- P26 inc3: 2-/3-operand IMUL, verified against the CPU (value + CF + OF) ---
+
+#[test]
+fn imul() {
+    fn imul_check(build: impl Fn(&mut CodeAssembler) -> Result<(), IcedError>, args: [u64; 6]) {
+        let vbytes = asm(|a| { build(a)?; a.ret() });
+        let fbytes = asm(|a| { build(a)?; a.pushfq()?; a.pop(rax)?; a.ret() });
+        let nv = run_native(&vbytes, args);
+        let rf = run_native(&fbytes, args);
+        let (cf, of) = (rf & 1 != 0, rf >> 11 & 1 != 0);
+        let m = interp(&vbytes, args);
+        assert_eq!(m.gpr[RAX as usize], nv, "imul value");
+        assert_eq!(m.cf, cf, "imul CF (rflags={rf:#x})");
+        assert_eq!(m.of, of, "imul OF (rflags={rf:#x})");
+    }
+    for args in corpus() {
+        imul_check(|a| { a.mov(rax, rdi)?; a.imul_2(rax, rsi) }, args);
+        imul_check(|a| { a.mov(rax, rdi)?; a.imul_2(eax, esi) }, args);
+        imul_check(|a| a.imul_3(rax, rdi, 7i32), args);
+        imul_check(|a| a.imul_3(eax, esi, 1000i32), args);
+        imul_check(|a| a.imul_3(rax, rdi, -3i32), args);
+    }
+}

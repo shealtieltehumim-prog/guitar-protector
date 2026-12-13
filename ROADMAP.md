@@ -504,9 +504,28 @@ always, OF for count 1; ROL/ROR, 64/32-bit, immediate and CL counts);
 SF/ZF/PF/AF match because both leave them from the seeded state). clippy clean;
 Windows check passes.
 
+### P26 increment 3 — IMUL (2-/3-operand) ✅
+
+The common compiler multiplication form. Like rotates, it defines **only CF and
+OF** (set on signed overflow; SF/ZF/PF/AF undefined).
+
+* **x64vm:** `MUL_LO` (low `width` bits of the product — sign-agnostic) and
+  `IMUL_OVF` (1 iff the signed product doesn't fit in `width`, computed in
+  i128).
+* **lifter:** `Op::Imul { dst, a, b }`; `Machine::imul` (result + CF/OF via
+  i128 overflow check; SF/ZF/PF/AF left as-is). 2-operand (`imul dst,src`) and
+  3-operand (`imul dst,src,imm`); 1-operand RDX:RAX form deferred.
+* **compiler:** lowering via `MUL_LO` + `IMUL_OVF`, CF=OF=overflow.
+
+**Verified.** `vm-core` **194** (`imul_ops_match_reference`, 3000×2 widths, a
+mix of small/large operands so overflow both happens and doesn't);
+`vmguard-lift` **23** (`imul`: vs the real CPU, value + CF + OF; 2-/3-operand,
+64/32-bit, positive and negative immediates); `vmguard-compile` **12** (`imul`:
+compiled VM vs `Machine`, all six flags). clippy clean; Windows check passes.
+
 **Next P26 increments:** CL-count shift/rotate lowering in the compiler;
-RCL/RCR (carry-through rotates); MUL/IMUL/DIV/IDIV (RDX:RAX); PUSH/POP (needs
-the VM to use a stack separate from the runtime's — a real design item);
+RCL/RCR; 1-operand MUL/IMUL and DIV/IDIV (RDX:RAX + `#DE`); PUSH/POP (needs the
+VM to use a stack separate from the runtime's — a real design item);
 ALU-with-memory-operand; then indirect JMP/CALL and the VM-exit path for API
 calls (2I).
 

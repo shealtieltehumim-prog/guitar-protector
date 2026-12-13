@@ -432,6 +432,22 @@ impl Compiler {
         Ok(())
     }
 
+    /// Lower 2-/3-operand IMUL: `dst = a * b` with CF=OF on signed overflow.
+    fn lower_imul(&mut self, dst: Gpr, a: Operand, b: Operand) {
+        let width = dst.width;
+        let w = mem_width(width);
+        let av = self.operand(a, width);
+        let bv = self.operand(b, width);
+        let res = self.b.reg();
+        self.b.mul_lo(res, av, bv, w);
+        let ovf = self.b.reg();
+        self.b.imul_ovf(ovf, av, bv, w);
+        self.b.mov(CF, ovf);
+        self.b.mov(OF, ovf);
+        // SF/ZF/PF/AF undefined (left unchanged).
+        self.write_gpr(dst, width, res);
+    }
+
     fn lower_unary(&mut self, kind: UnKind, dst: Gpr) {
         let width = dst.width;
         let w = mem_width(width);
@@ -584,6 +600,7 @@ impl Compiler {
             Op::Unary { kind, dst } => self.lower_unary(*kind, *dst),
             Op::Shift { kind, dst, count } => self.lower_shift(*kind, *dst, *count)?,
             Op::Rotate { kind, dst, count } => self.lower_rotate(*kind, *dst, *count)?,
+            Op::Imul { dst, a, b } => self.lower_imul(*dst, *a, *b),
             Op::Lea { dst, mem } => {
                 let addr = self.effective_addr(mem);
                 self.write_gpr(*dst, dst.width, addr);

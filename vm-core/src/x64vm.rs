@@ -94,6 +94,12 @@ pub const SHL: u8 = 0x17;
 pub const SHR: u8 = 0x18;
 /// `dst = sign(reg[src], width) >> (reg[cnt] & cmask(width))` — arithmetic right.
 pub const SAR: u8 = 0x19;
+/// `dst = (reg[a] * reg[b]) & mask(width)` — low half of the product (the
+/// result is sign-agnostic, so one opcode serves both MUL and IMUL low parts).
+pub const MUL_LO: u8 = 0x1A;
+/// `dst = 1` iff the signed product `reg[a] * reg[b]` does not fit in a
+/// `width`-bit result (the CF/OF condition for 2-/3-operand IMUL).
+pub const IMUL_OVF: u8 = 0x1B;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +153,16 @@ fn cmask(bytes: u8) -> u64 {
         0x3F
     } else {
         0x1F
+    }
+}
+/// Sign-extend the low `bytes*8` bits of `v` to a 128-bit signed integer.
+fn sxt128(v: u64, bytes: u8) -> i128 {
+    let bits = wbits(bytes);
+    if bits == 64 {
+        (v as i64) as i128
+    } else {
+        let s = 64 - bits;
+        (((v << s) as i64) >> s) as i128
     }
 }
 
@@ -416,6 +432,14 @@ impl Builder {
     }
     pub fn sar(&mut self, dst: Reg, src: Reg, cnt: Reg, width: MemWidth) {
         self.shift(SAR, dst, src, cnt, width);
+    }
+    pub fn mul_lo(&mut self, dst: Reg, a: Reg, b: Reg, width: MemWidth) {
+        self.flag3(MUL_LO, dst, a, b);
+        self.u8(width as u8);
+    }
+    pub fn imul_ovf(&mut self, dst: Reg, a: Reg, b: Reg, width: MemWidth) {
+        self.flag3(IMUL_OVF, dst, a, b);
+        self.u8(width as u8);
     }
 
     // --- derived logic, built only from NAND (the VMProtect basis) ---
@@ -803,6 +827,20 @@ impl Vm {
                     let r = (sx >> n.min(63)) as u64;
                     self.set(d, r & wmask(w))?;
                 }
+                MUL_LO => {
+                    let (d, a, b, w) = (c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let p = self.get(a)?.wrapping_mul(self.get(b)?);
+                    self.set(d, p & wmask(w))?;
+                }
+                IMUL_OVF => {
+                    let (d, a, b, w) = (c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let pa = sxt128(self.get(a)?, w);
+                    let pb = sxt128(self.get(b)?, w);
+                    let p = pa * pb;
+                    let lo = (p as u64) & wmask(w);
+                    let fits = p == sxt128(lo, w);
+                    self.set(d, (!fits) as u64)?;
+                }
                 other => return Err(VmError::BadOpcode(other)),
             }
         }
@@ -1136,6 +1174,44 @@ mod tests {
                 assert_eq!(vm.regs[dr as usize], src.wrapping_shr(n), "SHR");
                 let sx = (((src << (64 - bits)) as i64) >> (64 - bits)) >> n.min(63);
                 assert_eq!(vm.regs[da as usize], (sx as u64) & mask, "SAR");
+            }
+        }
+    }
+
+    #[test]
+    fn imul_ops_match_reference() {
+        let mut rng = Rng(0x1357_2468_ACE0_1111);
+        for w in [MemWidth::B4, MemWidth::B8] {
+            let bytes = w as u8;
+            let mask = if bytes >= 8 { u64::MAX } else { (1u64 << (bytes * 8)) - 1 };
+            let bits = (bytes as u32) * 8;
+            let sxt = |v: u64| -> i128 {
+                if bits == 64 {
+                    (v as i64) as i128
+                } else {
+                    let s = 64 - bits;
+                    (((v << s) as i64) >> s) as i128
+                }
+            };
+            for _ in 0..3000 {
+                // mix random with small values so overflow sometimes does NOT happen
+                let a = if rng.next() & 3 == 0 { rng.next() & 0xFF } else { rng.next() } & mask;
+                let b = if rng.next() & 3 == 0 { rng.next() & 0xFF } else { rng.next() } & mask;
+                let mut bld = Builder::new();
+                let (ra, rb) = (bld.reg(), bld.reg());
+                let (lo, ov) = (bld.reg(), bld.reg());
+                bld.mul_lo(lo, ra, rb, w);
+                bld.imul_ovf(ov, ra, rb, w);
+                let prog = bld.finish();
+                let mut vm = Vm::new(prog.n_regs);
+                vm.regs[ra as usize] = a;
+                vm.regs[rb as usize] = b;
+                vm.run(&prog).unwrap();
+
+                assert_eq!(vm.regs[lo as usize], a.wrapping_mul(b) & mask, "MUL_LO");
+                let p = sxt(a) * sxt(b);
+                let losext = sxt((p as u64) & mask);
+                assert_eq!(vm.regs[ov as usize], (p != losext) as u64, "IMUL_OVF");
             }
         }
     }
