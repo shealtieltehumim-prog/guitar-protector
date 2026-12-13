@@ -142,6 +142,51 @@ pub enum UnKind {
     Not,
 }
 
+/// Branch condition, evaluated from the flags. Names follow the Intel `Jcc`
+/// conditions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cc {
+    E,   // ZF
+    Ne,  // !ZF
+    B,   // CF            (below / carry)
+    Ae,  // !CF           (above-or-equal)
+    Be,  // CF || ZF
+    A,   // !CF && !ZF
+    L,   // SF != OF
+    Ge,  // SF == OF
+    Le,  // ZF || SF != OF
+    G,   // !ZF && SF == OF
+    S,   // SF
+    Ns,  // !SF
+    O,   // OF
+    No,  // !OF
+    P,   // PF
+    Np,  // !PF
+}
+
+impl Cc {
+    fn eval(self, m: &Machine) -> bool {
+        match self {
+            Cc::E => m.zf,
+            Cc::Ne => !m.zf,
+            Cc::B => m.cf,
+            Cc::Ae => !m.cf,
+            Cc::Be => m.cf || m.zf,
+            Cc::A => !m.cf && !m.zf,
+            Cc::L => m.sf != m.of,
+            Cc::Ge => m.sf == m.of,
+            Cc::Le => m.zf || (m.sf != m.of),
+            Cc::G => !m.zf && (m.sf == m.of),
+            Cc::S => m.sf,
+            Cc::Ns => !m.sf,
+            Cc::O => m.of,
+            Cc::No => !m.of,
+            Cc::P => m.pf,
+            Cc::Np => !m.pf,
+        }
+    }
+}
+
 /// A memory reference `base + index*scale + disp` (address computation only;
 /// used by LEA in this slice).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,18 +222,24 @@ pub enum Op {
     Store { mem: MemRef, src: Operand, width: Width },
     /// Load SF/ZF/AF/PF/CF into AH (bit 1 reads 1), matching `lahf`.
     Lahf,
-    /// Return — terminates a straight-line function here.
+    /// Unconditional near jump to another op (by index into the op list).
+    Jmp { target: usize },
+    /// Conditional near jump: if `cc` holds, go to `target`, else fall through.
+    Jcc { cc: Cc, target: usize },
+    /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
     /// so coverage reporting is exact.
     Unsupported(String),
 }
 
-/// A lifted function: its ops plus a note on whether every instruction was
-/// understood.
+/// A lifted function: its ops (one per decoded instruction, so branch targets
+/// index directly into `ops`), the address of each op, and whether every
+/// instruction was understood.
 #[derive(Debug, Clone)]
 pub struct Lifted {
     pub ops: Vec<Op>,
+    pub addrs: Vec<u64>,
     pub fully_supported: bool,
 }
 
@@ -206,29 +257,64 @@ impl Lifted {
 // Lifter
 // ---------------------------------------------------------------------------
 
-/// Decode `code` (starting at virtual address `rip`) and lift it to IR,
-/// stopping after a RET or at end of buffer.
+/// Decode `code` (starting at virtual address `rip`) and lift it to IR.
+///
+/// The whole buffer is decoded (not stopped at the first RET) so that branch
+/// targets within the function resolve to op indices. One op is produced per
+/// instruction, so `Jmp`/`Jcc` targets index directly into `ops`.
 pub fn lift(code: &[u8], rip: u64) -> Lifted {
+    // Pass 1: decode every instruction, recording its address.
     let mut decoder = Decoder::with_ip(64, code, rip, DecoderOptions::NONE);
-    let mut ops = Vec::new();
-    let mut fully = true;
+    let mut raw: Vec<Instruction> = Vec::new();
     let mut instr = Instruction::default();
     while decoder.can_decode() {
         decoder.decode_out(&mut instr);
-        let op = lift_one(&instr);
-        let is_ret = matches!(op, Op::Ret);
+        raw.push(instr);
+    }
+    let mut idx_of: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::with_capacity(raw.len());
+    for (i, ins) in raw.iter().enumerate() {
+        idx_of.insert(ins.ip(), i);
+    }
+
+    // Pass 2: lift, resolving branch targets to indices.
+    let mut ops = Vec::with_capacity(raw.len());
+    let mut fully = true;
+    for ins in &raw {
+        let op = lift_one(ins, &idx_of);
         if matches!(op, Op::Unsupported(_)) {
             fully = false;
         }
         ops.push(op);
-        if is_ret {
-            break;
-        }
     }
     Lifted {
+        addrs: raw.iter().map(|i| i.ip()).collect(),
         ops,
         fully_supported: fully,
     }
+}
+
+/// Condition code for a `Jcc` mnemonic, if it is one we model.
+fn cc_of(m: Mnemonic) -> Option<Cc> {
+    Some(match m {
+        Mnemonic::Je => Cc::E,
+        Mnemonic::Jne => Cc::Ne,
+        Mnemonic::Jb => Cc::B,
+        Mnemonic::Jae => Cc::Ae,
+        Mnemonic::Jbe => Cc::Be,
+        Mnemonic::Ja => Cc::A,
+        Mnemonic::Jl => Cc::L,
+        Mnemonic::Jge => Cc::Ge,
+        Mnemonic::Jle => Cc::Le,
+        Mnemonic::Jg => Cc::G,
+        Mnemonic::Js => Cc::S,
+        Mnemonic::Jns => Cc::Ns,
+        Mnemonic::Jo => Cc::O,
+        Mnemonic::Jno => Cc::No,
+        Mnemonic::Jp => Cc::P,
+        Mnemonic::Jnp => Cc::Np,
+        _ => return None,
+    })
 }
 
 fn operand_of(instr: &Instruction, i: u32) -> Option<Operand> {
@@ -277,7 +363,20 @@ fn unsupported(instr: &Instruction) -> Op {
     Op::Unsupported(format!("{:?}", instr.mnemonic()))
 }
 
-fn lift_one(instr: &Instruction) -> Op {
+fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>) -> Op {
+    // Near branches (conditional and unconditional) resolve to op indices.
+    if let Some(cc) = cc_of(instr.mnemonic()) {
+        return match resolve_near_target(instr, idx_of) {
+            Some(target) => Op::Jcc { cc, target },
+            None => unsupported(instr),
+        };
+    }
+    if instr.mnemonic() == Mnemonic::Jmp {
+        return match resolve_near_target(instr, idx_of) {
+            Some(target) => Op::Jmp { target },
+            None => unsupported(instr), // indirect jmp reg/[mem]: later increment
+        };
+    }
     match instr.mnemonic() {
         Mnemonic::Mov => lift_mov(instr),
         Mnemonic::Add => lift_alu(instr, AluKind::Add, true),
@@ -324,6 +423,20 @@ fn mem_ref(instr: &Instruction) -> Option<MemRef> {
         scale: instr.memory_index_scale() as u8,
         disp: instr.memory_displacement64() as i64,
     })
+}
+
+/// Resolve a near-branch target to an op index within the lifted function.
+/// Returns `None` for indirect branches or a target outside this function.
+fn resolve_near_target(
+    instr: &Instruction,
+    idx_of: &std::collections::HashMap<u64, usize>,
+) -> Option<usize> {
+    match instr.op_kind(0) {
+        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+            idx_of.get(&instr.near_branch_target()).copied()
+        }
+        _ => None,
+    }
 }
 
 /// The width of a memory operand, from iced's memory-size metadata.
@@ -456,12 +569,45 @@ impl Machine {
         self.pf = Self::parity(result);
     }
 
-    /// Execute a lifted function to completion (until Ret or end).
-    /// Returns `false` if an unsupported op was hit (state is left as-is up
-    /// to that point).
+    /// Execute a lifted function to completion (until Ret, end of ops, an
+    /// unsupported op, or the step guard). Returns `false` if an unsupported
+    /// op was hit or the step guard tripped. Supports forward/backward
+    /// `Jmp`/`Jcc`, so loops and conditionals run correctly.
     pub fn run(&mut self, ops: &[Op]) -> bool {
-        for op in ops {
-            match op {
+        // Generous ceiling so a buggy lift of a loop cannot hang a test.
+        const MAX_STEPS: u64 = 50_000_000;
+        let mut pc: usize = 0;
+        let mut steps: u64 = 0;
+        while pc < ops.len() {
+            steps += 1;
+            if steps > MAX_STEPS {
+                return false;
+            }
+            match &ops[pc] {
+                Op::Jmp { target } => {
+                    pc = *target;
+                    continue;
+                }
+                Op::Jcc { cc, target } => {
+                    if cc.eval(self) {
+                        pc = *target;
+                    } else {
+                        pc += 1;
+                    }
+                    continue;
+                }
+                Op::Ret => return true,
+                Op::Unsupported(_) => return false,
+                op => self.exec_simple(op),
+            }
+            pc += 1;
+        }
+        true
+    }
+
+    /// Execute one non-control-flow op in place.
+    fn exec_simple(&mut self, op: &Op) {
+        match op {
                 Op::Mov { dst, src } => {
                     let v = self.operand(*src, dst.width);
                     self.write(*dst, v);
@@ -508,11 +654,11 @@ impl Machine {
                     self.gpr[RAX as usize] =
                         (self.gpr[RAX as usize] & !0xFF00) | (byte << 8);
                 }
-                Op::Ret => return true,
-                Op::Unsupported(_) => return false,
+                // Control-flow and terminators are handled by `run`.
+                Op::Jmp { .. } | Op::Jcc { .. } | Op::Ret | Op::Unsupported(_) => {
+                    unreachable!("control-flow op routed to exec_simple")
+                }
             }
-        }
-        true
     }
 
     fn alu(&mut self, kind: AluKind, a: u64, b: u64, w: Width) -> u64 {

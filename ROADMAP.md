@@ -132,9 +132,30 @@ slice, proven against a real CPU.
   checked to leave the interpreter's memory byte-identical to what the CPU
   wrote; a load-then-store copy round-trips. Total `vmguard-lift`: 12/12.
 
-**Next P22 increments:** control flow (Jcc decomposition via flags, JMP/CALL),
-RIP-relative fixup, memory as an ALU operand, and the differential harness
-extended to multi-block functions.
+### P22 increment 3 — control flow (Jcc / JMP) ✅
+
+* The lifter now decodes the whole function (one op per instruction) and
+  resolves near-branch targets to op indices. New IR: `Jmp { target }` and
+  `Jcc { cc, target }` with a `Cc` enum covering all 16 conditions, each
+  derived from the flags (E/NE, B/AE/BE/A, L/GE/LE/G, S/NS, O/NO, P/NP).
+* The interpreter became a PC-driven loop (forward and backward branches), so
+  conditionals and loops execute correctly, with a step guard so a bad lift
+  can never hang. Indirect JMP and CALL/RET-across-functions remain deferred
+  (`Op::Unsupported`).
+* **Verified:** `tests/controlflow.rs`, 3/3. All 16 `Jcc` conditions are
+  checked against the CPU via a `cmp`-then-branch "taken? 1 : 0" sequence over
+  the signed/unsigned boundary corpus; a signed `max()` exercises a forward
+  branch; a summation loop exercises a backward branch (n = 0…1000 and a
+  negative). Total `vmguard-lift`: **15/15**, clippy clean.
+
+**This completes P22's original target** (data-movement + arithmetic + logic +
+control flow), each piece proven differentially against a real x86-64 CPU.
+
+**Next P22 increments (deferred):** indirect JMP/CALL and the VM-exit/re-enter
+path for API calls (section 2I), RIP-relative fixup, memory as an ALU operand,
+MUL/DIV (RDX:RAX), ADC/SBB, shifts/rotates, and SETcc. Then **P23** extends the
+`vm-core` ISA (memory, full flags, NAND/NOR basis, conditional-jump
+decomposition) to receive this IR.
 
 ---
 

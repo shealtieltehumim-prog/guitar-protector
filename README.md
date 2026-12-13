@@ -106,8 +106,16 @@ against the CPU over a real heap buffer: loads reproduce the CPU's value and
 stores leave interpreter memory byte-identical to what the CPU wrote
 (`vmguard-lift`: 12/12 tests).
 
-Next: **P22 increment 3** — control flow (Jcc via flags, JMP/CALL) and
-RIP-relative fixup.
+**P22 increment 3 — control flow (Jcc / JMP) — done and verified.** The lifter
+resolves near-branch targets to op indices and the interpreter runs a PC loop,
+so conditionals and loops execute. All 16 `Jcc` conditions are validated
+against the CPU over the boundary corpus, plus a `max()` (forward branch) and a
+summation loop (backward branch). This **completes P22's original target**
+(data + arithmetic + logic + control flow); `vmguard-lift`: 15/15 tests.
+
+Next: **P22 (deferred)** indirect JMP/CALL + API VM-exit path, RIP-relative,
+MUL/DIV/shifts/ADC/SBB/SETcc — then **P23** extends the `vm-core` ISA to
+receive this IR.
 
 ## License
 
