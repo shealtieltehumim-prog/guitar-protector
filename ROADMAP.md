@@ -239,12 +239,36 @@ x86_64-pc-windows-msvc` passes.
 * `memory_roundtrip_all_widths`: store→load at every width, zero- and
   sign-extended, matches the expected truncation/extension.
 
-**Next P23 increments:** (2) full RFLAGS emulation as VM ops (compute each
-flag, extract a bit) and conditional-jump decomposition (no JCC handler —
-compute flags → extract bit → computed jump); (3) rolling-key operand
-encryption (2C.4) and wiring the route-B opcodes into the existing per-build
-randomization/metamorphism. Then **P24** compiles the `vmguard-lift` IR to this
-bytecode.
+### P23 increment 2 — RFLAGS emulation + conditional-jump decomposition ✅
+
+**Built.** The VM has **no flag register**: flags are ordinary 0/1 register
+values produced by dedicated opcodes, which is also what makes a computed
+branch possible.
+* **Flag opcodes** (each writes 0/1): `FZERO`, `FSIGN`, `FPARITY`,
+  `FCARRY_ADD`/`FCARRY_SUB`, `FOVF_ADD`/`FOVF_SUB`, `FAUX_ADD`/`FAUX_SUB`,
+  width-aware (1/2/4/8) — the exact set the lifter emits, so P24's compile is a
+  direct lowering.
+* **Jumps:** `JMP` (direct, to a label) and `JMP_REG` (computed/indirect). A
+  label+fixup pass in the `Builder` resolves forward/backward targets.
+* **Conditional branch with no conditional-jump opcode** (AGENT_MANDATE 2C.2):
+  `Builder::jcc(cond, taken)` emits
+  `target = fallthrough + (NEG(cond) & (taken − fallthrough))` then a computed
+  `JMP_REG` — built from the existing `NEG`/`AND`/`ADD` (so the only logic is
+  still the NAND basis). A branch is therefore indistinguishable from ordinary
+  arithmetic followed by an indirect jump.
+
+**Verified.** `cargo test -p vm-core` **191/191** (now 8 x64vm tests), clippy
+clean, Windows check passes.
+* `flag_ops_match_reference`: all nine flag ops across widths 1/2/4/8 over 1500
+  cases each, matching the reference RFLAGS formulas exactly.
+* `conditional_branch_decomposition`: `cond ? 10 : 20` via `jcc`, both arms.
+* `loop_via_jcc`: `sum(1..=n)` for n up to 1000 via a backward `jcc` on
+  `(n != 0)` computed as `XOR(FZERO(n), 1)` — the full
+  compute-flag → derive-condition → computed-jump path.
+
+**Next P23 increments:** (3) rolling-key operand encryption (2C.4) and wiring
+the route-B opcodes into the existing per-build randomization/metamorphism.
+Then **P24** compiles the `vmguard-lift` IR to this bytecode.
 
 ---
 

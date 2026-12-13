@@ -51,6 +51,35 @@ pub const NOR: u8 = 0x05;
 pub const LOAD: u8 = 0x06;
 /// `mem[reg[addr] .. +width] = reg[src]`.
 pub const STORE: u8 = 0x07;
+/// `ip = off32` — unconditional jump to a bytecode offset.
+pub const JMP: u8 = 0x08;
+/// `ip = reg[r]` — computed (indirect) jump. Conditional branches are built
+/// from this plus arithmetic; there is deliberately **no** conditional-jump
+/// opcode (AGENT_MANDATE 2C.2).
+pub const JMP_REG: u8 = 0x09;
+
+// Flag-producing opcodes. Each writes 0 or 1 into `dst`. Together they let the
+// compiler reproduce exact RFLAGS without any flag register in the VM: flags
+// are ordinary register values, which is also what makes a computed
+// conditional branch possible.
+/// `dst = (reg[v] & mask(width)) == 0`.
+pub const FZERO: u8 = 0x0A;
+/// `dst = top bit of (reg[v] & mask(width))`.
+pub const FSIGN: u8 = 0x0B;
+/// `dst = even parity of the low 8 bits of reg[v]`.
+pub const FPARITY: u8 = 0x0C;
+/// `dst = carry out of reg[a] + reg[b] at width`.
+pub const FCARRY_ADD: u8 = 0x0D;
+/// `dst = borrow of reg[a] - reg[b] at width`.
+pub const FCARRY_SUB: u8 = 0x0E;
+/// `dst = signed overflow of reg[a] + reg[b] = reg[res] at width`.
+pub const FOVF_ADD: u8 = 0x0F;
+/// `dst = signed overflow of reg[a] - reg[b] = reg[res] at width`.
+pub const FOVF_SUB: u8 = 0x10;
+/// `dst = nibble carry of reg[a] + reg[b]`.
+pub const FAUX_ADD: u8 = 0x11;
+/// `dst = nibble borrow of reg[a] - reg[b]`.
+pub const FAUX_SUB: u8 = 0x12;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +111,23 @@ impl MemWidth {
     }
 }
 
+/// Byte-count → bit-count for a flag-op width operand (1/2/4/8 only).
+fn wbits(bytes: u8) -> u32 {
+    bytes as u32 * 8
+}
+/// Low-`bytes*8`-bit mask.
+fn wmask(bytes: u8) -> u64 {
+    if bytes >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << wbits(bytes)) - 1
+    }
+}
+/// Sign bit for a `bytes`-wide value.
+fn wsign(bytes: u8) -> u64 {
+    1u64 << (wbits(bytes) - 1)
+}
+
 /// A register index. Registers are virtual and single-assignment-friendly:
 /// the builder hands out fresh indices, so a program never aliases a live
 /// value by accident. The real register allocator (P24) maps x64 GPRs and IR
@@ -100,11 +146,28 @@ pub struct Program {
     pub n_regs: usize,
 }
 
+/// A forward/backward jump destination, resolved to a bytecode offset by
+/// [`Builder::finish`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Label(usize);
+
+#[derive(Debug, Clone, Copy)]
+enum FixupKind {
+    /// A 4-byte offset (a direct `JMP`).
+    U32,
+    /// An 8-byte offset stored in a `MOV_IMM` immediate (a label address).
+    U64,
+}
+
 /// Emits [`Program`] bytecode and hands out fresh virtual registers.
 #[derive(Debug, Default)]
 pub struct Builder {
     code: Vec<u8>,
     next_reg: u16,
+    /// `labels[id]` is the bound offset, or `None` until [`Builder::bind`].
+    labels: Vec<Option<usize>>,
+    /// Pending patches: `(byte position, label id, width)`.
+    fixups: Vec<(usize, usize, FixupKind)>,
 }
 
 impl Builder {
@@ -176,6 +239,117 @@ impl Builder {
         self.u8(HALT);
     }
 
+    // --- labels + jumps ---
+
+    /// Create an unbound label.
+    pub fn new_label(&mut self) -> Label {
+        let id = self.labels.len();
+        self.labels.push(None);
+        Label(id)
+    }
+    /// Bind `label` to the current position.
+    pub fn bind(&mut self, label: Label) {
+        self.labels[label.0] = Some(self.code.len());
+    }
+    /// Emit `MOV_IMM dst, <offset of label>` (offset patched in `finish`).
+    pub fn mov_label(&mut self, dst: Reg, label: Label) {
+        self.u8(MOV_IMM);
+        self.r(dst);
+        let pos = self.code.len();
+        self.u64v(0);
+        self.fixups.push((pos, label.0, FixupKind::U64));
+    }
+    /// Unconditional direct jump to `label`.
+    pub fn jmp(&mut self, label: Label) {
+        self.u8(JMP);
+        let pos = self.code.len();
+        self.code.extend_from_slice(&0u32.to_le_bytes());
+        self.fixups.push((pos, label.0, FixupKind::U32));
+    }
+    /// Computed (indirect) jump: `ip = reg[target]`.
+    pub fn jmp_reg(&mut self, target: Reg) {
+        self.u8(JMP_REG);
+        self.r(target);
+    }
+
+    /// Conditional branch **without a conditional-jump opcode**: if the 0/1
+    /// value in `cond` is 1, jump to `taken`, else fall through. Built as
+    /// `target = fallthrough + (NEG(cond) & (taken - fallthrough))` followed by
+    /// a computed `JMP_REG` — the decomposition the mandate (2C.2) calls for.
+    pub fn jcc(&mut self, cond: Reg, taken: Label) {
+        let fallthrough = self.new_label();
+        let rft = self.reg();
+        let rlt = self.reg();
+        let rdelta = self.reg();
+        let rmask = self.reg();
+        let rsel = self.reg();
+        let rtarget = self.reg();
+        self.mov_label(rft, fallthrough);
+        self.mov_label(rlt, taken);
+        self.sub(rdelta, rlt, rft); // delta = taken - fallthrough
+        self.neg(rmask, cond); // cond 0 -> 0, 1 -> all-ones
+        self.and(rsel, rmask, rdelta); // delta if taken, else 0
+        self.add(rtarget, rft, rsel);
+        self.jmp_reg(rtarget);
+        self.bind(fallthrough);
+    }
+
+    // --- flag producers (write 0/1) ---
+
+    fn flag3(&mut self, op: u8, dst: Reg, a: Reg, b: Reg) {
+        self.u8(op);
+        self.r(dst);
+        self.r(a);
+        self.r(b);
+    }
+    pub fn fzero(&mut self, dst: Reg, v: Reg, width: MemWidth) {
+        self.u8(FZERO);
+        self.r(dst);
+        self.r(v);
+        self.u8(width as u8);
+    }
+    pub fn fsign(&mut self, dst: Reg, v: Reg, width: MemWidth) {
+        self.u8(FSIGN);
+        self.r(dst);
+        self.r(v);
+        self.u8(width as u8);
+    }
+    pub fn fparity(&mut self, dst: Reg, v: Reg) {
+        self.u8(FPARITY);
+        self.r(dst);
+        self.r(v);
+    }
+    pub fn fcarry_add(&mut self, dst: Reg, a: Reg, b: Reg, width: MemWidth) {
+        self.flag3(FCARRY_ADD, dst, a, b);
+        self.u8(width as u8);
+    }
+    pub fn fcarry_sub(&mut self, dst: Reg, a: Reg, b: Reg, width: MemWidth) {
+        self.flag3(FCARRY_SUB, dst, a, b);
+        self.u8(width as u8);
+    }
+    pub fn fovf_add(&mut self, dst: Reg, a: Reg, b: Reg, res: Reg, width: MemWidth) {
+        self.u8(FOVF_ADD);
+        self.r(dst);
+        self.r(a);
+        self.r(b);
+        self.r(res);
+        self.u8(width as u8);
+    }
+    pub fn fovf_sub(&mut self, dst: Reg, a: Reg, b: Reg, res: Reg, width: MemWidth) {
+        self.u8(FOVF_SUB);
+        self.r(dst);
+        self.r(a);
+        self.r(b);
+        self.r(res);
+        self.u8(width as u8);
+    }
+    pub fn faux_add(&mut self, dst: Reg, a: Reg, b: Reg) {
+        self.flag3(FAUX_ADD, dst, a, b);
+    }
+    pub fn faux_sub(&mut self, dst: Reg, a: Reg, b: Reg) {
+        self.flag3(FAUX_SUB, dst, a, b);
+    }
+
     // --- derived logic, built only from NAND (the VMProtect basis) ---
 
     /// `dst = !a`  — `NAND(a, a)`.
@@ -222,11 +396,26 @@ impl Builder {
         self.add(dst, a, nb);
     }
 
-    /// Finish, producing a [`Program`]. Appends a `HALT` if the last op was
-    /// not already one.
+    /// Finish, producing a [`Program`]. Resolves all label fixups and appends a
+    /// `HALT` if the last op was not already one.
+    ///
+    /// Panics if a referenced label was never bound — a construction bug, not a
+    /// runtime condition.
     pub fn finish(mut self) -> Program {
         if self.code.last() != Some(&HALT) {
             self.u8(HALT);
+        }
+        for (pos, label, kind) in &self.fixups {
+            let off = self.labels[*label]
+                .unwrap_or_else(|| panic!("label {label} referenced but never bound"));
+            match kind {
+                FixupKind::U32 => {
+                    self.code[*pos..*pos + 4].copy_from_slice(&(off as u32).to_le_bytes());
+                }
+                FixupKind::U64 => {
+                    self.code[*pos..*pos + 8].copy_from_slice(&(off as u64).to_le_bytes());
+                }
+            }
         }
         Program {
             code: self.code,
@@ -285,12 +474,27 @@ impl<'a> Cursor<'a> {
         let hi = self.u8()? as u16;
         Ok(lo | (hi << 8))
     }
+    fn u32(&mut self) -> Result<u32, VmError> {
+        let mut v = 0u32;
+        for i in 0..4 {
+            v |= (self.u8()? as u32) << (8 * i);
+        }
+        Ok(v)
+    }
     fn u64v(&mut self) -> Result<u64, VmError> {
         let mut v = 0u64;
         for i in 0..8 {
             v |= (self.u8()? as u64) << (8 * i);
         }
         Ok(v)
+    }
+    fn width(&mut self) -> Result<u8, VmError> {
+        let b = self.u8()?;
+        if matches!(b, 1 | 2 | 4 | 8) {
+            Ok(b)
+        } else {
+            Err(VmError::BadWidth(b))
+        }
     }
 }
 
@@ -389,6 +593,72 @@ impl Vm {
                     let (addr, src) = (c.reg()?, c.reg()?);
                     let w = MemWidth::from_u8(c.u8()?).ok_or(VmError::BadWidth(0))?;
                     self.store_mem(self.get(addr)?, w, self.get(src)?);
+                }
+                JMP => {
+                    let off = c.u32()? as usize;
+                    c.ip = off;
+                }
+                JMP_REG => {
+                    let r = c.reg()?;
+                    c.ip = self.get(r)? as usize;
+                }
+                FZERO => {
+                    let (d, v, w) = (c.reg()?, c.reg()?, c.width()?);
+                    let z = (self.get(v)? & wmask(w)) == 0;
+                    self.set(d, z as u64)?;
+                }
+                FSIGN => {
+                    let (d, v, w) = (c.reg()?, c.reg()?, c.width()?);
+                    let s = (self.get(v)? & wsign(w)) != 0;
+                    self.set(d, s as u64)?;
+                }
+                FPARITY => {
+                    let (d, v) = (c.reg()?, c.reg()?);
+                    let p = (self.get(v)? & 0xFF).count_ones().is_multiple_of(2);
+                    self.set(d, p as u64)?;
+                }
+                FCARRY_ADD => {
+                    let (d, a, b, w) = (c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let (a, b) = (self.get(a)? & wmask(w), self.get(b)? & wmask(w));
+                    let carry = ((a as u128 + b as u128) >> wbits(w)) & 1;
+                    self.set(d, carry as u64)?;
+                }
+                FCARRY_SUB => {
+                    let (d, a, b, w) = (c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let (a, b) = (self.get(a)? & wmask(w), self.get(b)? & wmask(w));
+                    self.set(d, (a < b) as u64)?;
+                }
+                FOVF_ADD => {
+                    let (d, a, b, res, w) =
+                        (c.reg()?, c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let s = wsign(w);
+                    let (sa, sb, sr) = (
+                        self.get(a)? & s != 0,
+                        self.get(b)? & s != 0,
+                        self.get(res)? & s != 0,
+                    );
+                    self.set(d, ((sa == sb) && (sr != sa)) as u64)?;
+                }
+                FOVF_SUB => {
+                    let (d, a, b, res, w) =
+                        (c.reg()?, c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let s = wsign(w);
+                    let (sa, sb, sr) = (
+                        self.get(a)? & s != 0,
+                        self.get(b)? & s != 0,
+                        self.get(res)? & s != 0,
+                    );
+                    self.set(d, ((sa != sb) && (sr != sa)) as u64)?;
+                }
+                FAUX_ADD => {
+                    let (d, a, b) = (c.reg()?, c.reg()?, c.reg()?);
+                    let (a, b) = (self.get(a)? & 0xF, self.get(b)? & 0xF);
+                    self.set(d, ((a + b) > 0xF) as u64)?;
+                }
+                FAUX_SUB => {
+                    let (d, a, b) = (c.reg()?, c.reg()?, c.reg()?);
+                    let (a, b) = (self.get(a)? & 0xF, self.get(b)? & 0xF);
+                    self.set(d, (a < b) as u64)?;
                 }
                 other => return Err(VmError::BadOpcode(other)),
             }
@@ -545,5 +815,116 @@ mod tests {
         b.mov_imm(r, 7);
         let prog = b.finish();
         assert_eq!(*prog.code.last().unwrap(), HALT);
+    }
+
+    #[test]
+    fn flag_ops_match_reference() {
+        let widths = [MemWidth::B1, MemWidth::B2, MemWidth::B4, MemWidth::B8];
+        let mut rng = Rng(0x5151_A7A7_3131_9090);
+        for w in widths {
+            let bytes = w as u8;
+            let mask = if bytes >= 8 { u64::MAX } else { (1u64 << (bytes * 8)) - 1 };
+            let sign = 1u64 << (bytes * 8 - 1);
+            for _ in 0..1500 {
+                let (a, b) = (rng.next() & mask, rng.next() & mask);
+                let add = a.wrapping_add(b) & mask;
+                let sub = a.wrapping_sub(b) & mask;
+
+                let mut bld = Builder::new();
+                let ra = bld.reg();
+                let rb = bld.reg();
+                let radd = bld.reg();
+                let rsub = bld.reg();
+                let (fz, fs, fp, fca, fcs, foa, fos, faa, fas) = (
+                    bld.reg(), bld.reg(), bld.reg(), bld.reg(), bld.reg(),
+                    bld.reg(), bld.reg(), bld.reg(), bld.reg(),
+                );
+                bld.mov_imm(radd, add);
+                bld.mov_imm(rsub, sub);
+                bld.fzero(fz, radd, w);
+                bld.fsign(fs, radd, w);
+                bld.fparity(fp, radd);
+                bld.fcarry_add(fca, ra, rb, w);
+                bld.fcarry_sub(fcs, ra, rb, w);
+                bld.fovf_add(foa, ra, rb, radd, w);
+                bld.fovf_sub(fos, ra, rb, rsub, w);
+                bld.faux_add(faa, ra, rb);
+                bld.faux_sub(fas, ra, rb);
+                let prog = bld.finish();
+                let mut vm = Vm::new(prog.n_regs);
+                vm.regs[ra as usize] = a;
+                vm.regs[rb as usize] = b;
+                vm.run(&prog).unwrap();
+
+                assert_eq!(vm.regs[fz as usize], (add == 0) as u64, "ZF");
+                assert_eq!(vm.regs[fs as usize], ((add & sign) != 0) as u64, "SF");
+                assert_eq!(vm.regs[fp as usize], ((add & 0xFF).count_ones() % 2 == 0) as u64, "PF");
+                assert_eq!(
+                    vm.regs[fca as usize],
+                    (((a as u128 + b as u128) >> (bytes * 8)) & 1) as u64,
+                    "CF add"
+                );
+                assert_eq!(vm.regs[fcs as usize], (a < b) as u64, "CF sub");
+                let (sa, sb, sadd, ssub) =
+                    (a & sign != 0, b & sign != 0, add & sign != 0, sub & sign != 0);
+                assert_eq!(vm.regs[foa as usize], ((sa == sb) && (sadd != sa)) as u64, "OF add");
+                assert_eq!(vm.regs[fos as usize], ((sa != sb) && (ssub != sa)) as u64, "OF sub");
+                assert_eq!(vm.regs[faa as usize], (((a & 0xF) + (b & 0xF)) > 0xF) as u64, "AF add");
+                assert_eq!(vm.regs[fas as usize], ((a & 0xF) < (b & 0xF)) as u64, "AF sub");
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_branch_decomposition() {
+        // r_out = cond ? 10 : 20, built with jcc (no conditional-jump opcode).
+        for cond_val in [0u64, 1] {
+            let mut b = Builder::new();
+            let cond = b.reg();
+            let out = b.reg();
+            b.mov_imm(out, 20);
+            let taken = b.new_label();
+            let end = b.new_label();
+            b.jcc(cond, taken);
+            b.jmp(end); // fall-through path keeps 20
+            b.bind(taken);
+            b.mov_imm(out, 10);
+            b.bind(end);
+            b.halt();
+            let prog = b.finish();
+            let mut vm = Vm::new(prog.n_regs);
+            vm.regs[cond as usize] = cond_val;
+            vm.run(&prog).unwrap();
+            assert_eq!(vm.regs[out as usize], if cond_val == 1 { 10 } else { 20 });
+        }
+    }
+
+    #[test]
+    fn loop_via_jcc() {
+        // acc = sum(1..=n), looping with a backward jcc on (n != 0).
+        for n in [1u64, 2, 5, 10, 50, 255, 1000] {
+            let mut b = Builder::new();
+            let rn = b.reg();
+            let acc = b.reg();
+            let one = b.reg();
+            let zf = b.reg();
+            let notzf = b.reg();
+            b.mov_imm(acc, 0);
+            b.mov_imm(one, 1);
+            let top = b.new_label();
+            b.bind(top);
+            b.add(acc, acc, rn);
+            b.sub(rn, rn, one);
+            b.fzero(zf, rn, MemWidth::B8);
+            b.xor(notzf, zf, one); // n != 0
+            b.jcc(notzf, top);
+            b.halt();
+            let prog = b.finish();
+            let mut vm = Vm::new(prog.n_regs);
+            vm.regs[rn as usize] = n;
+            vm.run(&prog).unwrap();
+            let expected: u64 = (1..=n).sum();
+            assert_eq!(vm.regs[acc as usize], expected, "sum 1..={n}");
+        }
     }
 }
