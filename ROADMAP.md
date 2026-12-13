@@ -311,11 +311,27 @@ vmguard-compile` — 5/5 suites (`alu_unary_mov`, `moves_extends_cc_xchg`,
 check passes. A real aliasing bug in `XCHG` (W64 reads alias the live register)
 was caught by the differential check and fixed by snapshotting operands.
 
-**Next P24 increments:** (2) control flow — lower `Jmp`/`Jcc` using the VM's
-`JMP`/computed-`jcc`, mapping lifter op-indices to VM labels; (3) `ADC/SBB`
-(carry-in) and `LAHF`. Then **P25** — the native stub generator and function
-replacement: the end-to-end milestone where `vmguard protect` virtualizes a
-function and the binary still runs.
+### P24 increment 2 — control flow ✅
+
+**Built.** `compile` now gives every lifted op its own VM label and lowers:
+* `Op::Jmp { target }` → VM `JMP` to that op's label,
+* `Op::Jcc { cc, target }` → `eval_cc` (NAND-basis boolean over the flag
+  registers) then the VM's branchless `jcc` (computed jump — no
+  conditional-jump opcode, per 2C.2),
+* `Op::Ret` → VM `HALT` (the VM run ends where `Machine` stops at the `Ret`).
+
+**Verified.** `cargo test -p vmguard-compile` — now 8/8 suites, clippy clean,
+Windows check passes. New control-flow suites, each comparing the compiled VM
+against the native-verified `Machine`:
+* `branch_signed_max`: `rax = max(rdi,rsi)` (signed) via a forward Jcc+Jmp, 400
+  randomized pairs incl. forced-equal operands.
+* `branch_loop_sum`: `sum(1..=rcx)` via a backward `jnz` loop, counts 1…1000.
+* `branch_all_conditions`: all 16 Jcc conditions (je…jnp), 200 randomized
+  operand pairs each — every condition code lowers correctly.
+
+**Next P24 increment:** (3) `ADC/SBB` (carry-in) and `LAHF`. Then **P25** — the
+native stub generator and function replacement: the end-to-end milestone where
+`vmguard protect` virtualizes a function and the binary still runs.
 
 ---
 

@@ -26,6 +26,7 @@
 //! currently return [`CompileError::Unsupported`].
 
 use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
+use vm_core::x64vm::Label;
 use vmguard_lift::{AluKind, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand, UnKind, Width};
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
@@ -469,9 +470,10 @@ impl Compiler {
                 self.write_gpr(*a, a.width, vb);
                 self.write_gpr(*b, b.width, va);
             }
-            Op::Ret => { /* straight-line terminator → VM HALT (appended by finish) */ }
-            Op::Jmp { .. } | Op::Jcc { .. } => {
-                return Err(CompileError::Unsupported("control flow (next increment)".into()));
+            // Control flow is handled in `compile`, where the per-op label
+            // table is in scope.
+            Op::Ret | Op::Jmp { .. } | Op::Jcc { .. } => {
+                unreachable!("control-flow op routed to lower()")
             }
             Op::Lahf => return Err(CompileError::Unsupported("LAHF".into())),
             Op::Unsupported(m) => return Err(CompileError::Unsupported(m.clone())),
@@ -480,16 +482,29 @@ impl Compiler {
     }
 }
 
-/// Compile a lifted function into x64vm bytecode (P24 increment 1: straight
-/// line only — stops at the first terminator/unsupported op and returns an
-/// error for control flow).
+/// Compile a lifted function into x64vm bytecode.
+///
+/// Control flow is supported (P24 increment 2): the lifter resolves branch
+/// targets to op indices, and the compiler gives every lifted op its own VM
+/// label, so `Jmp`/`Jcc` lower to the VM's `JMP`/computed-`jcc`. `RET` lowers
+/// to `HALT` (the VM's run ends there, as `Machine` ends at the matching
+/// `Ret`). `ADC/SBB` and `LAHF` are still `Unsupported`.
 pub fn compile(lifted: &Lifted) -> Result<Program, CompileError> {
     let mut c = Compiler::new();
-    for op in &lifted.ops {
-        if matches!(op, Op::Ret) {
-            break; // end of the straight-line region
+    // One label per lifted op, so a branch target (an op index) maps to the
+    // start of that op's compiled code.
+    let labels: Vec<Label> = (0..lifted.ops.len()).map(|_| c.b.new_label()).collect();
+    for (i, op) in lifted.ops.iter().enumerate() {
+        c.b.bind(labels[i]);
+        match op {
+            Op::Ret => c.b.halt(),
+            Op::Jmp { target } => c.b.jmp(labels[*target]),
+            Op::Jcc { cc, target } => {
+                let cond = c.eval_cc(*cc);
+                c.b.jcc(cond, labels[*target]);
+            }
+            other => c.lower(other)?,
         }
-        c.lower(op)?;
     }
     Ok(c.b.finish())
 }

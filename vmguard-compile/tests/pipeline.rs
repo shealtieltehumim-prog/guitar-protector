@@ -79,67 +79,79 @@ fn run_case(case: &Case, trials: usize, seed: u64) {
             gpr[PTR_GPR] = MEM_BASE + 64; // point into the middle of the region
         }
 
-        // --- reference: lifter Machine ---
-        let mut m = Machine::new();
-        m.gpr = gpr;
-        m.cf = flags[0];
-        m.pf = flags[1];
-        m.af = flags[2];
-        m.zf = flags[3];
-        m.sf = flags[4];
-        m.of = flags[5];
-        if case.uses_mem {
-            m.seed_mem(MEM_BASE, &seed_bytes);
-        }
-        assert!(m.run(&lifted.ops), "case `{}`: Machine hit unsupported op", case.name);
+        let seed = if case.uses_mem { Some(&seed_bytes[..]) } else { None };
+        compare_once(case.name, trial, &lifted, &prog, gpr, flags, seed);
+    }
+}
 
-        // --- compiled VM bytecode ---
-        let mut vm = Vm::new(prog.n_regs);
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..16 {
-            vm.regs[gpr_reg(i) as usize] = gpr[i];
-        }
-        let fr = flag_regs();
-        for (k, &reg) in fr.iter().enumerate() {
-            vm.regs[reg as usize] = flags[k] as u64;
-        }
-        if case.uses_mem {
-            for (i, &b) in seed_bytes.iter().enumerate() {
-                vm.mem.insert(MEM_BASE + i as u64, b);
-            }
-        }
-        vm.run(&prog)
-            .unwrap_or_else(|e| panic!("case `{}`: VM error: {e}", case.name));
+/// Run one `(gpr, flags, memory)` state through both the lifter `Machine` and
+/// the compiled VM bytecode and assert their final states agree.
+#[allow(clippy::needless_range_loop)]
+fn compare_once(
+    name: &str,
+    trial: usize,
+    lifted: &vmguard_lift::Lifted,
+    prog: &vm_core::x64vm::Program,
+    gpr: [u64; 16],
+    flags: [bool; 6],
+    seed: Option<&[u8]>,
+) {
+    // --- reference: lifter Machine ---
+    let mut m = Machine::new();
+    m.gpr = gpr;
+    m.cf = flags[0];
+    m.pf = flags[1];
+    m.af = flags[2];
+    m.zf = flags[3];
+    m.sf = flags[4];
+    m.of = flags[5];
+    if let Some(s) = seed {
+        m.seed_mem(MEM_BASE, s);
+    }
+    assert!(m.run(&lifted.ops), "case `{name}`: Machine hit unsupported op / step limit");
 
-        // --- compare ---
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..16 {
-            assert_eq!(
-                vm.regs[gpr_reg(i) as usize], m.gpr[i],
-                "case `{}` trial {trial}: GPR r{i} mismatch\n  vm    ={:#018x}\n  machine={:#018x}",
-                case.name, vm.regs[gpr_reg(i) as usize], m.gpr[i]
-            );
+    // --- compiled VM bytecode ---
+    let mut vm = Vm::new(prog.n_regs);
+    for i in 0..16 {
+        vm.regs[gpr_reg(i) as usize] = gpr[i];
+    }
+    let fr = flag_regs();
+    for (k, &reg) in fr.iter().enumerate() {
+        vm.regs[reg as usize] = flags[k] as u64;
+    }
+    if let Some(s) = seed {
+        for (i, &b) in s.iter().enumerate() {
+            vm.mem.insert(MEM_BASE + i as u64, b);
         }
-        let mref = [m.cf, m.pf, m.af, m.zf, m.sf, m.of];
-        let fnames = ["CF", "PF", "AF", "ZF", "SF", "OF"];
-        for k in 0..6 {
-            assert_eq!(
-                vm.regs[fr[k] as usize] != 0,
-                mref[k],
-                "case `{}` trial {trial}: flag {} mismatch (vm={}, machine={})",
-                case.name, fnames[k], vm.regs[fr[k] as usize], mref[k]
-            );
-        }
-        if case.uses_mem {
-            // Compare the seeded region plus anything either side stored.
-            let mut keys: Vec<u64> = m.mem.keys().chain(vm.mem.keys()).copied().collect();
-            keys.sort_unstable();
-            keys.dedup();
-            for k in keys {
-                let mv = m.mem.get(&k).copied().unwrap_or(0);
-                let vv = vm.mem.get(&k).copied().unwrap_or(0);
-                assert_eq!(mv, vv, "case `{}` trial {trial}: mem[{k:#x}]", case.name);
-            }
+    }
+    vm.run(prog).unwrap_or_else(|e| panic!("case `{name}`: VM error: {e}"));
+
+    // --- compare ---
+    for i in 0..16 {
+        assert_eq!(
+            vm.regs[gpr_reg(i) as usize], m.gpr[i],
+            "case `{name}` trial {trial}: GPR r{i} mismatch\n  vm     ={:#018x}\n  machine={:#018x}",
+            vm.regs[gpr_reg(i) as usize], m.gpr[i]
+        );
+    }
+    let mref = [m.cf, m.pf, m.af, m.zf, m.sf, m.of];
+    let fnames = ["CF", "PF", "AF", "ZF", "SF", "OF"];
+    for k in 0..6 {
+        assert_eq!(
+            vm.regs[fr[k] as usize] != 0,
+            mref[k],
+            "case `{name}` trial {trial}: flag {} mismatch (vm={}, machine={})",
+            fnames[k], vm.regs[fr[k] as usize], mref[k]
+        );
+    }
+    if seed.is_some() {
+        let mut keys: Vec<u64> = m.mem.keys().chain(vm.mem.keys()).copied().collect();
+        keys.sort_unstable();
+        keys.dedup();
+        for k in keys {
+            let mv = m.mem.get(&k).copied().unwrap_or(0);
+            let vv = vm.mem.get(&k).copied().unwrap_or(0);
+            assert_eq!(mv, vv, "case `{name}` trial {trial}: mem[{k:#x}]");
         }
     }
 }
@@ -237,4 +249,123 @@ fn straight_line_function() {
         a.xor(rax, rdi)
     });
     run_case(&reg("mixed chain", bytes), 500, 0xF00DF00D);
+}
+
+// --- P24 increment 2: control flow (Jmp / Jcc) ---
+
+/// Assemble without the auto-appended `ret` — the snippet manages its own
+/// terminators (needed for branch structures with explicit labels).
+fn asm_raw(build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
+    let mut a = CodeAssembler::new(64).unwrap();
+    build(&mut a).unwrap();
+    a.assemble(0x1000).unwrap()
+}
+
+#[test]
+fn branch_signed_max() {
+    // rax = max(rdi, rsi) (signed), via a forward Jcc + Jmp.
+    let bytes = asm_raw(|a| {
+        let mut l = a.create_label();
+        let mut e = a.create_label();
+        a.cmp(rdi, rsi)?;
+        a.jg(l)?;
+        a.mov(rax, rsi)?;
+        a.jmp(e)?;
+        a.set_label(&mut l)?;
+        a.mov(rax, rdi)?;
+        a.set_label(&mut e)?;
+        a.ret()
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "{:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap();
+    let mut rng = Rng(0x5A5A_1234);
+    for trial in 0..400 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        // occasionally force equal / boundary operands
+        if trial % 7 == 0 {
+            gpr[7] = gpr[6]; // rdi = rsi
+        }
+        compare_once("signed_max", trial, &lifted, &prog, gpr, [false; 6], None);
+    }
+}
+
+#[test]
+fn branch_loop_sum() {
+    // acc(rax) = sum(1..=rcx) via a backward Jcc loop:
+    //   xor eax,eax; L: add rax,rcx; dec rcx; jnz L; ret
+    let bytes = asm_raw(|a| {
+        let mut l = a.create_label();
+        a.xor(eax, eax)?;
+        a.set_label(&mut l)?;
+        a.add(rax, rcx)?;
+        a.dec(rcx)?;
+        a.jnz(l)?;
+        a.ret()
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "{:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap();
+    for (trial, count) in [1u64, 2, 5, 10, 37, 100, 1000].into_iter().enumerate() {
+        let mut gpr = [0u64; 16];
+        gpr[1] = count; // rcx
+        compare_once("loop_sum", trial, &lifted, &prog, gpr, [false; 6], None);
+    }
+}
+
+#[test]
+fn branch_all_conditions() {
+    // For each Jcc condition, cmp two varying operands then branch to set
+    // rax = 1 (taken) or 0 (not taken). Verifies every condition lowers right.
+    use iced_x86::code_asm::CodeAssembler;
+    type Build = fn(&mut CodeAssembler, CodeLabel) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("je", |a, l| a.je(l)),
+        ("jne", |a, l| a.jne(l)),
+        ("jb", |a, l| a.jb(l)),
+        ("jae", |a, l| a.jae(l)),
+        ("jbe", |a, l| a.jbe(l)),
+        ("ja", |a, l| a.ja(l)),
+        ("jl", |a, l| a.jl(l)),
+        ("jge", |a, l| a.jge(l)),
+        ("jle", |a, l| a.jle(l)),
+        ("jg", |a, l| a.jg(l)),
+        ("js", |a, l| a.js(l)),
+        ("jns", |a, l| a.jns(l)),
+        ("jo", |a, l| a.jo(l)),
+        ("jno", |a, l| a.jno(l)),
+        ("jp", |a, l| a.jp(l)),
+        ("jnp", |a, l| a.jnp(l)),
+    ];
+    for (name, jcc) in variants {
+        let bytes = asm_raw(|a| {
+            let mut taken = a.create_label();
+            let mut end = a.create_label();
+            a.cmp(rdi, rsi)?;
+            jcc(a, taken)?;
+            a.mov(eax, 0u32)?;
+            a.jmp(end)?;
+            a.set_label(&mut taken)?;
+            a.mov(eax, 1u32)?;
+            a.set_label(&mut end)?;
+            a.ret()
+        });
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name}: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap();
+        let mut rng = Rng(0x1111 ^ name.len() as u64);
+        for trial in 0..200 {
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = rng.next();
+            }
+            if trial % 5 == 0 {
+                gpr[7] = gpr[6];
+            }
+            compare_once(name, trial, &lifted, &prog, gpr, [false; 6], None);
+        }
+    }
 }
