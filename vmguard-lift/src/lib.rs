@@ -327,6 +327,10 @@ pub enum Op {
     /// Machine::run returns `false` with `call_ext_target` set to the resolved
     /// address; x64vm halts with `VmError::CallNative(addr)`.
     CallExt { target: AluSrc },
+    /// Indirect/external JMP — tail-call semantics: VM exits permanently.
+    /// Machine::run returns `false` with `jmp_ext_target` set;
+    /// x64vm halts with `VmError::JmpNative(addr)`.
+    JmpExt { target: AluSrc },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -687,6 +691,25 @@ fn lift_xchg(instr: &Instruction) -> Op {
     }
 }
 
+fn lift_jmp_ext(instr: &Instruction) -> Op {
+    match instr.op_kind(0) {
+        OpKind::Register => match map_reg(instr.op_register(0)) {
+            Some(g) if matches!(g.width, Width::W64) => {
+                Op::JmpExt { target: AluSrc::Reg(g) }
+            }
+            _ => unsupported(instr),
+        },
+        OpKind::Memory => match mem_ref(instr) {
+            Some(m) => Op::JmpExt { target: AluSrc::Mem(m) },
+            None => unsupported(instr),
+        },
+        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+            Op::JmpExt { target: AluSrc::Imm(instr.near_branch_target()) }
+        }
+        _ => unsupported(instr),
+    }
+}
+
 fn lift_call(instr: &Instruction) -> Op {
     match instr.op_kind(0) {
         OpKind::Register => match map_reg(instr.op_register(0)) {
@@ -717,7 +740,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
     if instr.mnemonic() == Mnemonic::Jmp {
         return match resolve_near_target(instr, idx_of) {
             Some(target) => Op::Jmp { target },
-            None => unsupported(instr), // indirect jmp reg/[mem]: later increment
+            None => lift_jmp_ext(instr),
         };
     }
     if instr.mnemonic() == Mnemonic::Call {
@@ -884,6 +907,8 @@ pub struct Machine {
     pub mem: std::collections::HashMap<u64, u8>,
     /// Set by `CallExt` before halting: the resolved native target address.
     pub call_ext_target: Option<u64>,
+    /// Set by `JmpExt` before halting: the resolved native target address.
+    pub jmp_ext_target: Option<u64>,
 }
 
 impl Machine {
@@ -1015,6 +1040,11 @@ impl Machine {
                 Op::CallExt { target } => {
                     let addr = self.read_alusrc(*target, Width::W64);
                     self.call_ext_target = Some(addr);
+                    return false;
+                }
+                Op::JmpExt { target } => {
+                    let addr = self.read_alusrc(*target, Width::W64);
+                    self.jmp_ext_target = Some(addr);
                     return false;
                 }
                 op => self.exec_simple(op),
@@ -1177,7 +1207,7 @@ impl Machine {
                 }
                 // Control-flow and terminators are handled by `run`.
                 Op::Jmp { .. } | Op::Jcc { .. } | Op::Ret | Op::Unsupported(_)
-                | Op::DivRem { .. } | Op::CallExt { .. } => {
+                | Op::DivRem { .. } | Op::CallExt { .. } | Op::JmpExt { .. } => {
                     unreachable!("control-flow op routed to exec_simple")
                 }
             }

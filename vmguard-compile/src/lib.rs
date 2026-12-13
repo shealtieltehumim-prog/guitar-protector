@@ -1260,7 +1260,8 @@ impl Compiler {
             }
             // Control flow is handled in `compile`, where the per-op label
             // table is in scope.
-            Op::Ret | Op::Jmp { .. } | Op::Jcc { .. } | Op::CallExt { .. } => {
+            Op::Ret | Op::Jmp { .. } | Op::Jcc { .. } | Op::CallExt { .. }
+            | Op::JmpExt { .. } => {
                 unreachable!("control-flow op routed to lower()")
             }
             Op::Lahf => return Err(CompileError::Unsupported("LAHF".into())),
@@ -1291,7 +1292,7 @@ pub fn compile(lifted: &Lifted) -> Result<Program, CompileError> {
                 let cond = c.eval_cc(*cc);
                 c.b.jcc(cond, labels[*target]);
             }
-            Op::CallExt { target } => {
+            Op::CallExt { target } | Op::JmpExt { target } => {
                 let addr = match target {
                     AluSrc::Reg(g) => c.read_gpr(*g, Width::W64),
                     AluSrc::Imm(v) => c.imm(*v),
@@ -1302,7 +1303,11 @@ pub fn compile(lifted: &Lifted) -> Result<Program, CompileError> {
                         loaded
                     }
                 };
-                c.b.call_native(addr);
+                if matches!(op, Op::CallExt { .. }) {
+                    c.b.call_native(addr);
+                } else {
+                    c.b.jmp_native(addr);
+                }
             }
             other => c.lower(other)?,
         }

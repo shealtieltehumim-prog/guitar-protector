@@ -927,3 +927,94 @@ fn call_direct_near() {
     let res = vm.run(&prog);
     assert_eq!(res, Err(VmError::CallNative(target)), "VM CallNative");
 }
+
+// ---------------------------------------------------------------------------
+// Indirect JMP (VM-exit via JmpExt / JMP_NATIVE)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn jmp_indirect_rip() {
+    // `jmp [rip+disp]` — tail-call through IAT-style slot.
+    let base: u64 = 0x1000;
+    let mut a = CodeAssembler::new(64).unwrap();
+    let mut iat_label = a.create_label();
+    a.jmp(qword_ptr(iat_label)).unwrap(); // FF 25 xx xx xx xx — 6 bytes
+    a.set_label(&mut iat_label).unwrap();
+    a.db(&[0u8; 8]).unwrap();
+    let bytes = a.assemble(base).unwrap();
+
+    let iat_addr = base + 6; // 6-byte jmp instruction
+    let jmp_bytes = &bytes[..6];
+    let lifted = lift(jmp_bytes, base);
+
+    let prog = compile(&lifted).expect("compile jmp [rip+disp]");
+
+    let mut rng = Rng(0xDEAD_0001);
+    for trial in 0..100 {
+        let fn_ptr = rng.next() | 1;
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+
+        // --- Machine ---
+        let mut m = Machine::new();
+        m.gpr = gpr;
+        for (i, b) in fn_ptr.to_le_bytes().iter().enumerate() {
+            m.mem.insert(iat_addr + i as u64, *b);
+        }
+        let finished = m.run(&lifted.ops);
+        assert!(!finished, "trial {trial}: Machine should halt on JmpExt");
+        assert_eq!(m.jmp_ext_target, Some(fn_ptr), "trial {trial}: Machine.jmp_ext_target");
+
+        // --- VM ---
+        let mut vm = Vm::new(prog.n_regs);
+        for i in 0..16 {
+            vm.regs[gpr_reg(i) as usize] = gpr[i];
+        }
+        for (i, b) in fn_ptr.to_le_bytes().iter().enumerate() {
+            vm.mem.insert(iat_addr + i as u64, *b);
+        }
+        let res = vm.run(&prog);
+        assert_eq!(res, Err(VmError::JmpNative(fn_ptr)), "trial {trial}: VM JmpNative");
+    }
+}
+
+#[test]
+fn jmp_indirect_reg() {
+    // `jmp rax` — register-indirect jump.
+    let base: u64 = 0x1000;
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.jmp(rax).unwrap(); // FF E0 — 2 bytes
+    let bytes = a.assemble(base).unwrap();
+
+    let jmp_bytes = &bytes[..2];
+    let lifted = lift(jmp_bytes, base);
+
+    let prog = compile(&lifted).expect("compile jmp rax");
+
+    let mut rng = Rng(0xDEAD_0002);
+    for trial in 0..100 {
+        let fn_ptr = rng.next() | 1;
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[0] = fn_ptr; // RAX
+
+        // --- Machine ---
+        let mut m = Machine::new();
+        m.gpr = gpr;
+        let finished = m.run(&lifted.ops);
+        assert!(!finished, "trial {trial}: Machine should halt on JmpExt");
+        assert_eq!(m.jmp_ext_target, Some(fn_ptr), "trial {trial}: Machine.jmp_ext_target");
+
+        // --- VM ---
+        let mut vm = Vm::new(prog.n_regs);
+        for i in 0..16 {
+            vm.regs[gpr_reg(i) as usize] = gpr[i];
+        }
+        let res = vm.run(&prog);
+        assert_eq!(res, Err(VmError::JmpNative(fn_ptr)), "trial {trial}: VM JmpNative");
+    }
+}

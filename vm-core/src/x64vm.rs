@@ -124,6 +124,9 @@ pub const IDIV_R: u8 = 0x21;
 /// `CALL_NATIVE reg` — halt execution with `VmError::CallNative(reg[r])`.
 /// The outer stub reads the address and performs the native call.
 pub const CALL_NATIVE: u8 = 0x22;
+/// `JMP_NATIVE reg` — halt execution with `VmError::JmpNative(reg[r])`.
+/// Tail-call / indirect jump to external code; the VM does not resume.
+pub const JMP_NATIVE: u8 = 0x23;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,6 +356,10 @@ impl Builder {
     }
     pub fn call_native(&mut self, addr_reg: Reg) {
         self.u8(CALL_NATIVE);
+        self.r(addr_reg);
+    }
+    pub fn jmp_native(&mut self, addr_reg: Reg) {
+        self.u8(JMP_NATIVE);
         self.r(addr_reg);
     }
 
@@ -657,6 +664,9 @@ pub enum VmError {
     /// The bytecode executed a `CALL_NATIVE` instruction. The outer stub
     /// should perform a native call to the given address and re-enter the VM.
     CallNative(u64),
+    /// The bytecode executed a `JMP_NATIVE` instruction — tail-call /
+    /// indirect jump to external code. The VM does not resume.
+    JmpNative(u64),
 }
 
 impl std::fmt::Display for VmError {
@@ -669,6 +679,7 @@ impl std::fmt::Display for VmError {
             VmError::StepLimit => write!(f, "exceeded step limit"),
             VmError::DivideFault => write!(f, "divide fault (#DE): divisor 0 or quotient overflow"),
             VmError::CallNative(a) => write!(f, "call native 0x{a:016X}"),
+            VmError::JmpNative(a) => write!(f, "jmp native 0x{a:016X}"),
         }
     }
 }
@@ -1015,6 +1026,10 @@ impl Vm {
                 CALL_NATIVE => {
                     let addr = self.get(c.reg()?)?;
                     return Err(VmError::CallNative(addr));
+                }
+                JMP_NATIVE => {
+                    let addr = self.get(c.reg()?)?;
+                    return Err(VmError::JmpNative(addr));
                 }
                 other => return Err(VmError::BadOpcode(other)),
             }

@@ -779,8 +779,28 @@ Both Machine and VM must agree on the target address.
 **Counts.** vmguard-lift 30 · vmguard-compile 26 · vm-core 196 ·
 protect 7.  clippy clean; Windows check passes.
 
-**Next P26 increments:** indirect JMP, LOOP/LOOPcc, remaining control-flow
-instructions.
+### Increment 12 — Indirect JMP (JmpExt / JMP_NATIVE)
+
+Tail-call / indirect jump exit across all three layers — the complement of
+CallExt for cases where the VM exits permanently without expecting to resume.
+
+**Lifter:** New `Op::JmpExt { target: AluSrc }` + `lift_jmp_ext()`.
+Handles: `jmp [rip+disp]` (IAT tail-call), `jmp reg`, `jmp [reg+disp]`,
+`jmp rel32` (external). Intra-function JMPs still resolve via `idx_of`
+to `Op::Jmp { target }`.  Machine halts with `jmp_ext_target = Some(addr)`.
+
+**VM:** New `JMP_NATIVE` opcode (0x23) + `VmError::JmpNative(u64)`.
+
+**Compiler:** `JmpExt` and `CallExt` share the address-resolution path;
+the compiler emits `jmp_native` or `call_native` based on the op variant.
+
+**Tests:** 2 new pipeline tests (jmp_indirect_rip, jmp_indirect_reg), each
+100 randomized trials.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 28 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next P26 increments:** LOOP/LOOPcc, XADD, CMPXCHG, remaining ISA gaps.
 
 ---
 
