@@ -329,9 +329,32 @@ against the native-verified `Machine`:
 * `branch_all_conditions`: all 16 Jcc conditions (je…jnp), 200 randomized
   operand pairs each — every condition code lowers correctly.
 
-**Next P24 increment:** (3) `ADC/SBB` (carry-in) and `LAHF`. Then **P25** — the
-native stub generator and function replacement: the end-to-end milestone where
-`vmguard protect` virtualizes a function and the binary still runs.
+### P24 increment 3 — ADC / SBB (carry-in) ✅
+
+**Built.**
+* **x64vm ISA extension:** four carry-in flag opcodes — `FCARRY_ADDC`,
+  `FCARRY_SUBC`, `FAUX_ADDC`, `FAUX_SUBC` — computing the carry/borrow and
+  nibble-carry of `a ± b ± cin` at width (OF/ZF/SF/PF reuse the existing
+  result-based ops).
+* **Compiler:** `ADC`/`SBB` lowered as `res = a ± b ± cin` (cin snapshotted
+  from CF before CF is recomputed), with exact flags via the new opcodes.
+
+**Verified.** `cargo test -p vm-core` **192/192** (new
+`carry_in_flag_ops_match_reference`: all four carry-in flag ops across widths
+1/2/4/8, 1500 cases each). `cargo test -p vmguard-compile` **9/9**: `adc_sbb`
+covers ADC/SBB at 64/32/8-bit and immediate forms, plus **128-bit
+multi-precision `add`+`adc` and `sub`+`sbb` chains**, all matching the
+native-verified `Machine` (carry-in exercised 0 and 1 via a randomly seeded
+CF). clippy clean; Windows check passes.
+
+`LAHF` remains deferred (needs byte assembly from flags; rare in modern x64).
+
+**The compiler now covers every op the lifter emits except `LAHF`.** Next:
+**P25** — the native stub generator and function replacement: the end-to-end
+milestone where `vmguard protect` virtualizes a function and the binary still
+runs. This is the hardest phase (embedding the VM runtime into the target PE,
+building the enter/exit stub, patching call sites) and is expected to span
+several increments.
 
 ---
 

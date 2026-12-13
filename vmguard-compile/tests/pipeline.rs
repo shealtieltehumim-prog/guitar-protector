@@ -369,3 +369,25 @@ fn branch_all_conditions() {
         }
     }
 }
+
+// --- P24 increment 3: ADC / SBB (carry-in) ---
+
+#[test]
+fn adc_sbb() {
+    // The incoming CF is seeded randomly into both Machine and VM, so each
+    // trial exercises carry-in 0 and 1.
+    let cases = vec![
+        reg("adc r64", asm(|a| a.adc(rax, rbx))),
+        reg("adc r32", asm(|a| a.adc(eax, ecx))),
+        reg("adc r8", asm(|a| a.adc(al, bl))),
+        reg("sbb r64", asm(|a| a.sbb(rcx, rdx))),
+        reg("sbb r32", asm(|a| a.sbb(ecx, edx))),
+        reg("sbb imm", asm(|a| a.sbb(rax, 0x100i32))),
+        // multi-precision: add low then adc high (classic 128-bit add)
+        reg("add+adc chain", asm(|a| { a.add(rax, rcx)?; a.adc(rbx, rdx) })),
+        reg("sub+sbb chain", asm(|a| { a.sub(rax, rcx)?; a.sbb(rbx, rdx) })),
+    ];
+    for c in &cases {
+        run_case(c, 400, 0xAD0B ^ c.name.len() as u64);
+    }
+}

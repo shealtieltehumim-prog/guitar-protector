@@ -243,8 +243,28 @@ impl Compiler {
                 self.clear_flag(AF);
                 self.set_szp(res, width);
             }
-            AluKind::Adc | AluKind::Sbb => {
-                return Err(CompileError::Unsupported(format!("{kind:?} (carry-in)")));
+            AluKind::Adc => {
+                // Snapshot the incoming carry before we recompute CF.
+                let cin = self.b.reg();
+                self.b.mov(cin, CF);
+                let t = self.b.reg();
+                self.b.add(t, a, b);
+                self.b.add(res, t, cin); // res = a + b + cin
+                self.b.fcarry_addc(CF, a, b, cin, w);
+                self.b.fovf_add(OF, a, b, res, w);
+                self.b.faux_addc(AF, a, b, cin);
+                self.set_szp(res, width);
+            }
+            AluKind::Sbb => {
+                let cin = self.b.reg();
+                self.b.mov(cin, CF);
+                let t = self.b.reg();
+                self.b.sub(t, a, b);
+                self.b.sub(res, t, cin); // res = a - b - cin
+                self.b.fcarry_subc(CF, a, b, cin, w);
+                self.b.fovf_sub(OF, a, b, res, w);
+                self.b.faux_subc(AF, a, b, cin);
+                self.set_szp(res, width);
             }
         }
         if writeback {

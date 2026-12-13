@@ -80,6 +80,14 @@ pub const FOVF_SUB: u8 = 0x10;
 pub const FAUX_ADD: u8 = 0x11;
 /// `dst = nibble borrow of reg[a] - reg[b]`.
 pub const FAUX_SUB: u8 = 0x12;
+/// `dst = carry out of reg[a] + reg[b] + reg[cin] at width` (ADC).
+pub const FCARRY_ADDC: u8 = 0x13;
+/// `dst = borrow of reg[a] - reg[b] - reg[cin] at width` (SBB).
+pub const FCARRY_SUBC: u8 = 0x14;
+/// `dst = nibble carry of reg[a] + reg[b] + reg[cin]` (ADC).
+pub const FAUX_ADDC: u8 = 0x15;
+/// `dst = nibble borrow of reg[a] - reg[b] - reg[cin]` (SBB).
+pub const FAUX_SUBC: u8 = 0x16;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +356,36 @@ impl Builder {
     }
     pub fn faux_sub(&mut self, dst: Reg, a: Reg, b: Reg) {
         self.flag3(FAUX_SUB, dst, a, b);
+    }
+    pub fn fcarry_addc(&mut self, dst: Reg, a: Reg, b: Reg, cin: Reg, width: MemWidth) {
+        self.u8(FCARRY_ADDC);
+        self.r(dst);
+        self.r(a);
+        self.r(b);
+        self.r(cin);
+        self.u8(width as u8);
+    }
+    pub fn fcarry_subc(&mut self, dst: Reg, a: Reg, b: Reg, cin: Reg, width: MemWidth) {
+        self.u8(FCARRY_SUBC);
+        self.r(dst);
+        self.r(a);
+        self.r(b);
+        self.r(cin);
+        self.u8(width as u8);
+    }
+    pub fn faux_addc(&mut self, dst: Reg, a: Reg, b: Reg, cin: Reg) {
+        self.u8(FAUX_ADDC);
+        self.r(dst);
+        self.r(a);
+        self.r(b);
+        self.r(cin);
+    }
+    pub fn faux_subc(&mut self, dst: Reg, a: Reg, b: Reg, cin: Reg) {
+        self.u8(FAUX_SUBC);
+        self.r(dst);
+        self.r(a);
+        self.r(b);
+        self.r(cin);
     }
 
     // --- derived logic, built only from NAND (the VMProtect basis) ---
@@ -660,6 +698,31 @@ impl Vm {
                     let (a, b) = (self.get(a)? & 0xF, self.get(b)? & 0xF);
                     self.set(d, (a < b) as u64)?;
                 }
+                FCARRY_ADDC => {
+                    let (d, a, b, cin, w) = (c.reg()?, c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let (a, b) = (self.get(a)? & wmask(w), self.get(b)? & wmask(w));
+                    let cin = self.get(cin)? & 1;
+                    let carry = ((a as u128 + b as u128 + cin as u128) >> wbits(w)) & 1;
+                    self.set(d, carry as u64)?;
+                }
+                FCARRY_SUBC => {
+                    let (d, a, b, cin, w) = (c.reg()?, c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let (a, b) = (self.get(a)? & wmask(w), self.get(b)? & wmask(w));
+                    let cin = self.get(cin)? & 1;
+                    self.set(d, ((a as u128) < (b as u128 + cin as u128)) as u64)?;
+                }
+                FAUX_ADDC => {
+                    let (d, a, b, cin) = (c.reg()?, c.reg()?, c.reg()?, c.reg()?);
+                    let (a, b) = (self.get(a)? & 0xF, self.get(b)? & 0xF);
+                    let cin = self.get(cin)? & 1;
+                    self.set(d, ((a + b + cin) > 0xF) as u64)?;
+                }
+                FAUX_SUBC => {
+                    let (d, a, b, cin) = (c.reg()?, c.reg()?, c.reg()?, c.reg()?);
+                    let (a, b) = (self.get(a)? & 0xF, self.get(b)? & 0xF);
+                    let cin = self.get(cin)? & 1;
+                    self.set(d, (a < (b + cin)) as u64)?;
+                }
                 other => return Err(VmError::BadOpcode(other)),
             }
         }
@@ -925,6 +988,42 @@ mod tests {
             vm.run(&prog).unwrap();
             let expected: u64 = (1..=n).sum();
             assert_eq!(vm.regs[acc as usize], expected, "sum 1..={n}");
+        }
+    }
+
+    #[test]
+    fn carry_in_flag_ops_match_reference() {
+        let widths = [MemWidth::B1, MemWidth::B2, MemWidth::B4, MemWidth::B8];
+        let mut rng = Rng(0x7A7A_3C3C_1D1D_8888);
+        for w in widths {
+            let bytes = w as u8;
+            let mask = if bytes >= 8 { u64::MAX } else { (1u64 << (bytes * 8)) - 1 };
+            for _ in 0..1500 {
+                let (a, b) = (rng.next() & mask, rng.next() & mask);
+                let cin = rng.next() & 1;
+                let mut bld = Builder::new();
+                let (ra, rb, rc) = (bld.reg(), bld.reg(), bld.reg());
+                let (fca, fcs, faa, fas) = (bld.reg(), bld.reg(), bld.reg(), bld.reg());
+                bld.fcarry_addc(fca, ra, rb, rc, w);
+                bld.fcarry_subc(fcs, ra, rb, rc, w);
+                bld.faux_addc(faa, ra, rb, rc);
+                bld.faux_subc(fas, ra, rb, rc);
+                let prog = bld.finish();
+                let mut vm = Vm::new(prog.n_regs);
+                vm.regs[ra as usize] = a;
+                vm.regs[rb as usize] = b;
+                vm.regs[rc as usize] = cin;
+                vm.run(&prog).unwrap();
+                let exp_ca = (((a as u128 + b as u128 + cin as u128) >> (bytes * 8)) & 1) as u64;
+                assert_eq!(vm.regs[fca as usize], exp_ca, "CF adc");
+                assert_eq!(
+                    vm.regs[fcs as usize],
+                    ((a as u128) < (b as u128 + cin as u128)) as u64,
+                    "CF sbb"
+                );
+                assert_eq!(vm.regs[faa as usize], (((a & 0xF) + (b & 0xF) + cin) > 0xF) as u64, "AF adc");
+                assert_eq!(vm.regs[fas as usize], ((a & 0xF) < ((b & 0xF) + cin)) as u64, "AF sbb");
+            }
         }
     }
 }
