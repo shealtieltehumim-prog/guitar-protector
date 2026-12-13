@@ -27,7 +27,7 @@
 
 use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
-use vmguard_lift::{AluKind, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand, UnKind, Width};
+use vmguard_lift::{AluKind, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand, ShiftKind, UnKind, Width};
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
 const CF: Reg = 16;
@@ -273,6 +273,78 @@ impl Compiler {
         Ok(())
     }
 
+    /// Lower an immediate-count SHL/SHR/SAR with exact flags. CL-count shifts
+    /// (runtime count) are not lowered yet.
+    fn lower_shift(&mut self, kind: ShiftKind, dst: Gpr, count: Operand)
+        -> Result<(), CompileError> {
+        let width = dst.width;
+        let w = mem_width(width);
+        let bits = width.bits() as u64;
+        let cmask = if width == Width::W64 { 0x3F } else { 0x1F };
+        let n = match count {
+            Operand::Imm(v) => v & cmask,
+            Operand::Reg(_) => {
+                return Err(CompileError::Unsupported("CL-count shift".into()))
+            }
+        };
+        if n == 0 {
+            return Ok(()); // no operand or flag change
+        }
+        let a = self.read_gpr(dst, width);
+        let ncode = self.imm(n);
+        let res = self.b.reg();
+        match kind {
+            ShiftKind::Shl => self.b.shl(res, a, ncode, w),
+            ShiftKind::Shr => self.b.shr(res, a, ncode, w),
+            ShiftKind::Sar => self.b.sar(res, a, ncode, w),
+        }
+        // CF = last bit shifted out.
+        let one = self.one;
+        let cf = {
+            let shamt = match kind {
+                ShiftKind::Shl => self.imm(bits - n), // bit (bits-n) of a
+                ShiftKind::Shr | ShiftKind::Sar => self.imm(n - 1), // bit (n-1) of a
+            };
+            let t = self.b.reg();
+            self.b.shr(t, a, shamt, w);
+            let d = self.b.reg();
+            self.b.and(d, t, one);
+            d
+        };
+        self.b.mov(CF, cf);
+        // OF defined only for a count of 1 (left unchanged otherwise).
+        if n == 1 {
+            let of = match kind {
+                ShiftKind::Shl => {
+                    // MSB(result) XOR CF
+                    let shamt = self.imm(bits - 1);
+                    let m = self.b.reg();
+                    self.b.shr(m, res, shamt, w);
+                    let msb = self.b.reg();
+                    self.b.and(msb, m, one);
+                    let x = self.b.reg();
+                    self.b.xor(x, msb, cf);
+                    x
+                }
+                ShiftKind::Shr => {
+                    // MSB of the original operand
+                    let shamt = self.imm(bits - 1);
+                    let m = self.b.reg();
+                    self.b.shr(m, a, shamt, w);
+                    let msb = self.b.reg();
+                    self.b.and(msb, m, one);
+                    msb
+                }
+                ShiftKind::Sar => self.zero,
+            };
+            self.b.mov(OF, of);
+        }
+        self.set_szp(res, width);
+        // AF left undefined (unchanged).
+        self.write_gpr(dst, width, res);
+        Ok(())
+    }
+
     fn lower_unary(&mut self, kind: UnKind, dst: Gpr) {
         let width = dst.width;
         let w = mem_width(width);
@@ -423,6 +495,7 @@ impl Compiler {
                 self.lower_alu(*kind, *dst, *src, *writeback)?;
             }
             Op::Unary { kind, dst } => self.lower_unary(*kind, *dst),
+            Op::Shift { kind, dst, count } => self.lower_shift(*kind, *dst, *count)?,
             Op::Lea { dst, mem } => {
                 let addr = self.effective_addr(mem);
                 self.write_gpr(*dst, dst.width, addr);

@@ -88,6 +88,12 @@ pub const FCARRY_SUBC: u8 = 0x14;
 pub const FAUX_ADDC: u8 = 0x15;
 /// `dst = nibble borrow of reg[a] - reg[b] - reg[cin]` (SBB).
 pub const FAUX_SUBC: u8 = 0x16;
+/// `dst = (reg[src] << (reg[cnt] & cmask(width))) & mask(width)` — logical left.
+pub const SHL: u8 = 0x17;
+/// `dst = (reg[src] & mask(width)) >> (reg[cnt] & cmask(width))` — logical right.
+pub const SHR: u8 = 0x18;
+/// `dst = sign(reg[src], width) >> (reg[cnt] & cmask(width))` — arithmetic right.
+pub const SAR: u8 = 0x19;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +140,14 @@ fn wmask(bytes: u8) -> u64 {
 /// Sign bit for a `bytes`-wide value.
 fn wsign(bytes: u8) -> u64 {
     1u64 << (wbits(bytes) - 1)
+}
+/// x86 shift-count mask: 6 bits for 64-bit operands, 5 bits otherwise.
+fn cmask(bytes: u8) -> u64 {
+    if bytes >= 8 {
+        0x3F
+    } else {
+        0x1F
+    }
 }
 
 /// A register index. Registers are virtual and single-assignment-friendly:
@@ -386,6 +400,22 @@ impl Builder {
         self.r(a);
         self.r(b);
         self.r(cin);
+    }
+    fn shift(&mut self, op: u8, dst: Reg, src: Reg, cnt: Reg, width: MemWidth) {
+        self.u8(op);
+        self.r(dst);
+        self.r(src);
+        self.r(cnt);
+        self.u8(width as u8);
+    }
+    pub fn shl(&mut self, dst: Reg, src: Reg, cnt: Reg, width: MemWidth) {
+        self.shift(SHL, dst, src, cnt, width);
+    }
+    pub fn shr(&mut self, dst: Reg, src: Reg, cnt: Reg, width: MemWidth) {
+        self.shift(SHR, dst, src, cnt, width);
+    }
+    pub fn sar(&mut self, dst: Reg, src: Reg, cnt: Reg, width: MemWidth) {
+        self.shift(SAR, dst, src, cnt, width);
     }
 
     // --- derived logic, built only from NAND (the VMProtect basis) ---
@@ -751,6 +781,28 @@ impl Vm {
                     let cin = self.get(cin)? & 1;
                     self.set(d, (a < (b + cin)) as u64)?;
                 }
+                SHL => {
+                    let (d, s, cnt, w) = (c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let n = (self.get(cnt)? & cmask(w)) as u32;
+                    let sm = self.get(s)? & wmask(w);
+                    self.set(d, sm.wrapping_shl(n) & wmask(w))?;
+                }
+                SHR => {
+                    let (d, s, cnt, w) = (c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let n = (self.get(cnt)? & cmask(w)) as u32;
+                    let sm = self.get(s)? & wmask(w);
+                    self.set(d, sm.wrapping_shr(n))?;
+                }
+                SAR => {
+                    let (d, s, cnt, w) = (c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let n = (self.get(cnt)? & cmask(w)) as u32;
+                    // sign-extend the width-bit value, arithmetic-shift, re-mask.
+                    let bits = wbits(w);
+                    let sm = self.get(s)? & wmask(w);
+                    let sx = ((sm << (64 - bits)) as i64) >> (64 - bits);
+                    let r = (sx >> n.min(63)) as u64;
+                    self.set(d, r & wmask(w))?;
+                }
                 other => return Err(VmError::BadOpcode(other)),
             }
         }
@@ -1051,6 +1103,39 @@ mod tests {
                 );
                 assert_eq!(vm.regs[faa as usize], (((a & 0xF) + (b & 0xF) + cin) > 0xF) as u64, "AF adc");
                 assert_eq!(vm.regs[fas as usize], ((a & 0xF) < ((b & 0xF) + cin)) as u64, "AF sbb");
+            }
+        }
+    }
+
+    #[test]
+    fn shift_ops_match_reference() {
+        let mut rng = Rng(0x5A1F_7777_1234_5678);
+        for w in [MemWidth::B4, MemWidth::B8] {
+            let bytes = w as u8;
+            let mask = if bytes >= 8 { u64::MAX } else { (1u64 << (bytes * 8)) - 1 };
+            let cm = if bytes >= 8 { 0x3Fu64 } else { 0x1F };
+            let bits = (bytes as u32) * 8;
+            for _ in 0..2000 {
+                let src = rng.next() & mask;
+                let cnt = rng.next();
+                let n = (cnt & cm) as u32;
+
+                let mut b = Builder::new();
+                let (rs, rc) = (b.reg(), b.reg());
+                let (dl, dr, da) = (b.reg(), b.reg(), b.reg());
+                b.shl(dl, rs, rc, w);
+                b.shr(dr, rs, rc, w);
+                b.sar(da, rs, rc, w);
+                let prog = b.finish();
+                let mut vm = Vm::new(prog.n_regs);
+                vm.regs[rs as usize] = src;
+                vm.regs[rc as usize] = cnt;
+                vm.run(&prog).unwrap();
+
+                assert_eq!(vm.regs[dl as usize], src.wrapping_shl(n) & mask, "SHL");
+                assert_eq!(vm.regs[dr as usize], src.wrapping_shr(n), "SHR");
+                let sx = (((src << (64 - bits)) as i64) >> (64 - bits)) >> n.min(63);
+                assert_eq!(vm.regs[da as usize], (sx as u64) & mask, "SAR");
             }
         }
     }

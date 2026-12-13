@@ -323,3 +323,63 @@ fn cmovcc_values() {
         check_value(|a| { a.mov(rax, rdi)?; a.cmp(edi, esi)?; a.cmovl(eax, esi) }, args);
     }
 }
+
+// --- P26 inc1: SHL/SHR/SAR, verified against the CPU ---
+
+#[test]
+fn shifts() {
+    // Compare RAX + CF + SF/ZF/PF always; OF only for a count of 1 (undefined
+    // otherwise on the CPU); AF never (undefined for shifts).
+    fn shift_check(
+        build: impl Fn(&mut CodeAssembler) -> Result<(), IcedError>,
+        args: [u64; 6],
+        cmp_of: bool,
+    ) {
+        let vbytes = asm(|a| {
+            build(a)?;
+            a.ret()
+        });
+        let fbytes = asm(|a| {
+            build(a)?;
+            a.pushfq()?;
+            a.pop(rax)?;
+            a.ret()
+        });
+        let nv = run_native(&vbytes, args);
+        let rf = run_native(&fbytes, args);
+        let (cf, pf, zf, sf, of) = (
+            rf & 1 != 0,
+            rf >> 2 & 1 != 0,
+            rf >> 6 & 1 != 0,
+            rf >> 7 & 1 != 0,
+            rf >> 11 & 1 != 0,
+        );
+        let m = interp(&vbytes, args);
+        assert_eq!(m.gpr[RAX as usize], nv, "shift value");
+        assert_eq!(m.cf, cf, "shift CF (rflags={rf:#x})");
+        assert_eq!(m.pf, pf, "shift PF");
+        assert_eq!(m.zf, zf, "shift ZF");
+        assert_eq!(m.sf, sf, "shift SF");
+        if cmp_of {
+            assert_eq!(m.of, of, "shift OF (count 1)");
+        }
+    }
+    for args in corpus() {
+        // 64-bit, immediate counts (1 → OF checked; others → not).
+        shift_check(|a| { a.mov(rax, rdi)?; a.shl(rax, 1i32) }, args, true);
+        shift_check(|a| { a.mov(rax, rdi)?; a.shl(rax, 5i32) }, args, false);
+        shift_check(|a| { a.mov(rax, rdi)?; a.shl(rax, 31i32) }, args, false);
+        shift_check(|a| { a.mov(rax, rdi)?; a.shr(rax, 1i32) }, args, true);
+        shift_check(|a| { a.mov(rax, rdi)?; a.shr(rax, 9i32) }, args, false);
+        shift_check(|a| { a.mov(rax, rdi)?; a.sar(rax, 1i32) }, args, true);
+        shift_check(|a| { a.mov(rax, rdi)?; a.sar(rax, 13i32) }, args, false);
+        shift_check(|a| { a.mov(rax, rdi)?; a.sar(rax, 63i32) }, args, false);
+        // 32-bit (zero-extension of the result too).
+        shift_check(|a| { a.mov(rax, rdi)?; a.shl(eax, 1i32) }, args, true);
+        shift_check(|a| { a.mov(rax, rdi)?; a.shr(eax, 7i32) }, args, false);
+        shift_check(|a| { a.mov(rax, rdi)?; a.sar(eax, 3i32) }, args, false);
+        // CL count (cl = 4 from the corpus) — count > 1, OF not compared.
+        shift_check(|a| { a.mov(rax, rdi)?; a.shl(rax, cl) }, args, false);
+        shift_check(|a| { a.mov(rax, rdi)?; a.sar(eax, cl) }, args, false);
+    }
+}

@@ -454,6 +454,42 @@ rotates, MUL/DIV, PUSH/POP, indirect/`CALL` (the VM-exit path, 2I), and LAHF.
 
 ---
 
+## P26 — full ISA coverage 🔄 IN PROGRESS
+
+Broadening the lifter/compiler so the protector handles real functions, each
+new instruction class verified against the CPU (lifter) and against `Machine`
+(compiler), running the full `lift → compile → VM` pipeline.
+
+### P26 increment 1 — SHL / SHR / SAR ✅
+
+Shifts are where flag precision bites — the mandate's "where a good protector
+wins". Built across every layer, W32/W64, immediate counts (incl. the
+shift-by-1 form); CL (register) counts lift and run in `Machine` but the
+compiler lowering of CL counts is deferred.
+
+* **x64vm:** `SHL`/`SHR`/`SAR` value opcodes (count masked 5/6 bits by width;
+  SAR sign-extends within the width).
+* **lifter:** `ShiftKind` + `Op::Shift`; `Machine::shift` with **exact x86 flag
+  rules** — count masked to 5/6 bits; a zero count changes nothing; CF = last
+  bit shifted out; OF defined only for a count of 1 (SHL: MSB(result)^CF; SHR:
+  MSB of the original; SAR: 0); SF/ZF/PF from the result; AF undefined.
+* **compiler:** immediate-count lowering reproducing those flags exactly on the
+  VM substrate (CF via a VM right-shift + mask; OF for count 1; SZP from the
+  result; OF/AF left untouched for counts > 1, mirroring `Machine`).
+
+**Verified.** `vm-core` **193** (new `shift_ops_match_reference`, 2000×2
+widths); `vmguard-lift` **21** (`shifts`: vs the **real CPU**, value + CF +
+SF/ZF/PF always, OF for count 1, AF never, over the signed/unsigned corpus,
+64/32-bit, immediate and CL counts); `vmguard-compile` **10** (`shifts`: the
+compiled VM vs `Machine`, all six flags, 400 inputs/case). clippy clean;
+Windows check passes.
+
+**Next P26 increments:** CL-count shift lowering in the compiler; ROL/ROR/RCL/
+RCR; MUL/IMUL/DIV/IDIV (RDX:RAX); PUSH/POP; ALU-with-memory-operand; then
+indirect JMP/CALL and the VM-exit path for API calls (2I).
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

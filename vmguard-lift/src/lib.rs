@@ -153,6 +153,14 @@ pub enum UnKind {
     Not,
 }
 
+/// Shift kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShiftKind {
+    Shl,
+    Shr,
+    Sar,
+}
+
 /// Branch condition, evaluated from the flags. Names follow the Intel `Jcc`
 /// conditions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +231,8 @@ pub enum Op {
     },
     /// INC/DEC/NEG/NOT on `dst`.
     Unary { kind: UnKind, dst: Gpr },
+    /// SHL/SHR/SAR of `dst` by `count` (an immediate or CL). W32/W64 only.
+    Shift { kind: ShiftKind, dst: Gpr, count: Operand },
     /// `dst = effective address of mem` (no flags, no memory access).
     Lea { dst: Gpr, mem: MemRef },
     /// `dst = [mem]` — load `dst.width` bytes from memory (no flags).
@@ -442,6 +452,39 @@ fn lift_ext(instr: &Instruction, signed: bool) -> Op {
     }
 }
 
+/// x86 shift-count mask (6 bits for 64-bit operands, 5 bits otherwise).
+fn shift_count_mask(w: Width) -> u64 {
+    if w == Width::W64 {
+        0x3F
+    } else {
+        0x1F
+    }
+}
+
+/// Lift SHL/SHR/SAR. Destination must be a W32/W64 register (8/16-bit and
+/// memory destinations are deferred). Count is an immediate, the implicit 1, or
+/// CL.
+fn lift_shift(instr: &Instruction, kind: ShiftKind) -> Op {
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let count = if instr.op_count() >= 2 {
+        match instr.op_kind(1) {
+            OpKind::Register => match map_reg(instr.op_register(1)) {
+                // Only CL is a legal shift-count register.
+                Some(g) if g.idx == RCX && g.width == Width::W8 => Operand::Reg(g),
+                _ => return unsupported(instr),
+            },
+            OpKind::Immediate8 => Operand::Imm(instr.immediate(1) & 0xFF),
+            _ => return unsupported(instr),
+        }
+    } else {
+        Operand::Imm(1) // the shift-by-1 encoding
+    };
+    Op::Shift { kind, dst, count }
+}
+
 /// Lift XCHG when both operands are registers (reg/mem form is a later increment).
 fn lift_xchg(instr: &Instruction) -> Op {
     match (instr.op_kind(0), instr.op_kind(1)) {
@@ -505,6 +548,9 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Not => lift_unary(instr, UnKind::Not),
         Mnemonic::Movzx => lift_ext(instr, false),
         Mnemonic::Movsx | Mnemonic::Movsxd => lift_ext(instr, true),
+        Mnemonic::Shl => lift_shift(instr, ShiftKind::Shl),
+        Mnemonic::Shr => lift_shift(instr, ShiftKind::Shr),
+        Mnemonic::Sar => lift_shift(instr, ShiftKind::Sar),
         Mnemonic::Xchg => lift_xchg(instr),
         Mnemonic::Lea => match (dst_reg(instr), mem_ref(instr)) {
             (Some(dst), Some(mem)) if instr.op_kind(1) == OpKind::Memory => Op::Lea { dst, mem },
@@ -746,6 +792,13 @@ impl Machine {
                     let r = self.unary(*kind, a, dst.width);
                     self.write(*dst, r);
                 }
+                Op::Shift { kind, dst, count } => {
+                    let w = dst.width;
+                    let a = self.read(*dst);
+                    let cnt = self.operand(*count, w);
+                    let r = self.shift(*kind, a, cnt, w);
+                    self.write(*dst, r);
+                }
                 Op::Lea { dst, mem } => {
                     let addr = self.ea(mem);
                     self.write(*dst, addr);
@@ -915,6 +968,42 @@ impl Machine {
             // NOT affects no flags.
             UnKind::Not => (!a) & mask,
         }
+    }
+
+    /// SHL/SHR/SAR with exact x86 flag semantics. `cnt` is the raw count value
+    /// (immediate or CL); it is masked to 5/6 bits. A zero masked count leaves
+    /// the operand and **all flags** unchanged. OF is defined only for a count
+    /// of 1 (left unchanged otherwise); AF is always left undefined (unchanged).
+    fn shift(&mut self, kind: ShiftKind, a: u64, cnt: u64, w: Width) -> u64 {
+        let bits = w.bits();
+        let m = w.mask();
+        let a = a & m;
+        let n = cnt & shift_count_mask(w);
+        if n == 0 {
+            return a; // no operand change, no flag change
+        }
+        let n = n as u32;
+        let (r, cf) = match kind {
+            ShiftKind::Shl => {
+                let r = a.wrapping_shl(n) & m;
+                (r, (a >> (bits - n)) & 1) // last bit shifted out of the top
+            }
+            ShiftKind::Shr => (a >> n, (a >> (n - 1)) & 1),
+            ShiftKind::Sar => {
+                let sx = sign_extend(a, w) as i64;
+                ((sx >> n) as u64 & m, (a >> (n - 1)) & 1)
+            }
+        };
+        self.cf = cf != 0;
+        if n == 1 {
+            self.of = match kind {
+                ShiftKind::Shl => (((r >> (bits - 1)) & 1) ^ cf) != 0,
+                ShiftKind::Shr => (a >> (bits - 1)) & 1 != 0,
+                ShiftKind::Sar => false,
+            };
+        }
+        self.set_szp(r, w);
+        r
     }
 }
 

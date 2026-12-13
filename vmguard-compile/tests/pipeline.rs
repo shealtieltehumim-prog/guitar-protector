@@ -391,3 +391,27 @@ fn adc_sbb() {
         run_case(c, 400, 0xAD0B ^ c.name.len() as u64);
     }
 }
+
+#[test]
+fn shifts() {
+    // run_case compares all six flags against Machine; the compiler mirrors
+    // Machine exactly (incl. leaving OF/AF unchanged when a shift count != 1),
+    // and both start from the same seeded flags, so full comparison is valid.
+    let cases = vec![
+        reg("shl r64,1", asm(|a| a.shl(rax, 1i32))),
+        reg("shl r64,5", asm(|a| a.shl(rax, 5i32))),
+        reg("shl r64,31", asm(|a| a.shl(rax, 31i32))),
+        reg("shr r64,1", asm(|a| a.shr(rbx, 1i32))),
+        reg("shr r64,9", asm(|a| a.shr(rbx, 9i32))),
+        reg("sar r64,1", asm(|a| a.sar(rcx, 1i32))),
+        reg("sar r64,13", asm(|a| a.sar(rcx, 13i32))),
+        reg("sar r64,63", asm(|a| a.sar(rcx, 63i32))),
+        reg("shl r32,1", asm(|a| a.shl(eax, 1i32))),
+        reg("shr r32,7", asm(|a| a.shr(eax, 7i32))),
+        reg("sar r32,3", asm(|a| a.sar(edx, 3i32))),
+        reg("shl r32,31", asm(|a| a.shl(eax, 31i32))),
+    ];
+    for c in &cases {
+        run_case(c, 400, 0x5417 ^ c.name.len() as u64);
+    }
+}
