@@ -390,12 +390,45 @@ clippy clean, Windows check passes:
   `lld-link` leaf `_start` embeds its 59-byte VM bytecode as `.vmp0` at RVA
   `0x2000`; `vmguard info` shows both sections; the output re-parses.
 
-**Next P25 increments:** (2) the native **enter/exit stub** (context
-save/restore across the VM call), verifiable in-sandbox by executing the
-generated stub bytes natively (as the lifter's differential harness does); (3)
-embedding the VM **runtime** and **patching the entry** to redirect the
-function into the VM — the point at which the run-under-Windows debt becomes
-testable on a real host.
+### P25 increment 2 — native enter/exit stub + `vm_run` runtime ✅ (milestone, proven natively)
+
+**Built.**
+* **`runtime` module:** `Ctx` (16 GPRs + packed RFLAGS, `#[repr(C)]`), the
+  `vm_run(ctx, code, code_len, n_regs)` C-ABI runtime entry (moves `Ctx` into a
+  VM, runs the bytecode, writes results back), and `pack_rflags`/`unpack_rflags`
+  bridging packed RFLAGS ↔ the VM's six individual flag registers.
+* **`stub` module:** `make_stub(ctx, code, code_len, n_regs, vm_run)` emits the
+  injectable native enter/exit stub — it snapshots every GPR + RFLAGS into the
+  `Ctx` (the RAX-free problem solved with the `mov [moffs], rax` form), calls
+  `vm_run`, and restores the result state, so a function the VM leaves
+  unchanged keeps its callee-saved registers automatically.
+
+**Verified — the whole pipeline running as real machine code.** Because the
+host is x86-64, the test *executes* the stub: it loads a function's inputs into
+the real registers, runs `stub → vm_run → VM bytecode`, and checks the final
+registers and flags against the native-verified `Machine`.
+`cargo test -p vmguard-protect` **6/6** (3 protect + 1 runtime + 2 stub-exec),
+clippy clean, Windows check passes:
+* `virtualized_leaf_runs_natively`, `virtualized_arith_flags_run_natively`:
+  several functions (`(rdi+rsi-7)^rdi`, add/sub with flags, `cmp`+`setcc`, a
+  neg/and chain) run **fully virtualized, natively, 300 random inputs each**,
+  matching `Machine` on all GPRs (except RSP, which is the real hardware stack
+  here) and all six flags; the stub's restored RAX is checked too.
+* `flag_pack_unpack_roundtrips`: exhaustive over all 64 flag combinations.
+* A real harness bug — the stub, as the function, overwrites callee-saved
+  registers and so must be `call`ed between saving/restoring the host's — was
+  caught by a SIGSEGV and fixed.
+
+This is `lift → compile → embed → VM-execute` proven end to end as machine
+code. What remains for the full Windows milestone: mapping the VM's memory to
+the process (stack/data-accessing functions), and the PE-side **entry patch +
+relocated addresses + embedded runtime** so an actual `.exe` runs the VM. The
+"loads and runs under Windows" check stays the documented P21/P25 debt (Wine
+cannot initialise in the sandbox).
+
+**Next P25 increments:** (3) VM memory ↔ process memory so stack/data-accessing
+functions virtualize; (4) PE entry-patch + address relocation + embedded
+runtime, then the run-under-Windows validation on a real host.
 
 ---
 

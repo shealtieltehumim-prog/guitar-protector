@@ -1,0 +1,231 @@
+//! P25 increment 2 — the end-to-end milestone, proven natively.
+//!
+//! We assemble a leaf function, lift+compile it to VM bytecode, generate the
+//! enter/exit stub, and then **execute the stub natively** (the host is
+//! x86-64). The stub snapshots the CPU into a `Ctx`, calls the real `vm_run`
+//! runtime (which runs the bytecode on the VM), and restores the CPU. We call
+//! the stub as if it were the function and check its return value (RAX) and
+//! final register/flag state against the native-verified lifter `Machine`.
+//!
+//! This is the whole virtualization pipeline running as real machine code,
+//! `lift → compile → embed → VM-execute`, minus only the Windows-PE packaging
+//! (the documented P21/P25 debt: Wine cannot initialise in the sandbox).
+//! Linux x86-64 only.
+
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use iced_x86::code_asm::*;
+use vmguard_compile::compile;
+use vmguard_lift::{lift, Lifted, Machine, Op};
+use vmguard_protect::runtime::{vm_run, Ctx};
+use vmguard_protect::stub::make_stub;
+
+/// Assemble a function body (without a trailing ret) at `ip`; we add the ret.
+fn asm_func(build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
+    let mut a = CodeAssembler::new(64).unwrap();
+    build(&mut a).unwrap();
+    a.ret().unwrap();
+    a.assemble(0x1000).unwrap()
+}
+
+/// Compile a function's bytes to a program (truncated at the first RET).
+fn compile_func(bytes: &[u8]) -> (Lifted, vm_core::x64vm::Program) {
+    let lifted = lift(bytes, 0x1000);
+    let ret_idx = lifted.ops.iter().position(|o| matches!(o, Op::Ret)).unwrap();
+    let func = Lifted {
+        ops: lifted.ops[..=ret_idx].to_vec(),
+        addrs: lifted.addrs[..=ret_idx].to_vec(),
+        fully_supported: true,
+    };
+    assert!(func.ops.iter().all(|o| !matches!(o, Op::Unsupported(_))), "{:?}", func.ops);
+    let prog = compile(&func).unwrap();
+    (func, prog)
+}
+
+/// Execute machine code at a fresh RWX mapping, returning RAX (so the caller
+/// can check the stub's register-restore path, not just the ctx).
+fn exec(code: &[u8]) -> u64 {
+    #[allow(unsafe_code)]
+    unsafe {
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let len = code.len().div_ceil(page) * page;
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(p, libc::MAP_FAILED, "mmap");
+        std::ptr::copy_nonoverlapping(code.as_ptr(), p as *mut u8, code.len());
+        assert_eq!(libc::mprotect(p, len, libc::PROT_READ | libc::PROT_EXEC), 0, "mprotect");
+        let f: extern "C" fn() -> u64 = std::mem::transmute(p);
+        let ret_rax = f();
+        libc::munmap(p, len);
+        ret_rax
+    }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+/// Run one virtualized function natively (via the stub) and compare the full
+/// final register+flag state against the lifter Machine.
+fn check(name: &str, bytes: &[u8], trials: usize, seed: u64) {
+    let (func, prog) = compile_func(bytes);
+    let code = prog.code.clone();
+    let n_regs = prog.n_regs;
+
+    let mut rng = Rng(seed);
+    for trial in 0..trials {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        let in_rflags = 0x202u64; // standard user-mode flags, no arithmetic flags set
+
+        // Reference: lifter Machine.
+        let mut m = Machine::new();
+        m.gpr = gpr;
+        assert!(m.run(&func.ops), "{name}: Machine");
+
+        // Native: stub -> vm_run -> VM bytecode.
+        let mut ctx = Ctx { gpr, rflags: in_rflags };
+        // The stub reads the CURRENT registers, not ctx.gpr — so we load the
+        // inputs into real registers via a loader prologue, then run the stub.
+        let vm_run_ptr: unsafe extern "C" fn(*mut Ctx, *const u8, usize, usize) = vm_run;
+        let stub = make_stub(
+            (&mut ctx as *mut Ctx) as u64,
+            code.as_ptr() as u64,
+            code.len(),
+            n_regs,
+            vm_run_ptr as usize as u64,
+        );
+        let routine = build_loaded_call(&gpr, in_rflags, &stub);
+        let returned_rax = exec(&routine);
+        assert_eq!(returned_rax, ctx.gpr[0], "{name} trial {trial}: restored RAX != ctx RAX");
+
+        // Compare GPRs, except RSP (r4): the native run uses the real hardware
+        // stack pointer while Machine uses the random seeded value, and these
+        // leaf functions neither read nor write RSP. (Stack-using functions are
+        // a later increment that maps the VM's memory to the process stack.)
+        for i in 0..16 {
+            if i == 4 {
+                continue;
+            }
+            assert_eq!(
+                ctx.gpr[i], m.gpr[i],
+                "{name} trial {trial}: GPR r{i}  native={:#018x} machine={:#018x}",
+                ctx.gpr[i], m.gpr[i]
+            );
+        }
+        // Compare the six arithmetic flags.
+        let f = vmguard_protect::runtime::unpack_rflags(ctx.rflags);
+        let mref = [m.cf, m.pf, m.af, m.zf, m.sf, m.of];
+        let names = ["CF", "PF", "AF", "ZF", "SF", "OF"];
+        for k in 0..6 {
+            assert_eq!(
+                f[k] != 0,
+                mref[k],
+                "{name} trial {trial}: flag {} native={} machine={}",
+                names[k], f[k], mref[k]
+            );
+        }
+    }
+}
+
+/// Build a self-contained `extern "C" fn() -> u64` routine that:
+///  1. saves the host (Rust) callee-saved registers,
+///  2. loads `gpr`+`rflags` into the real registers (the simulated
+///     function-entry state), leaving RSP alone,
+///  3. `call`s the stub as a subroutine,
+///  4. restores the host callee-saved registers and returns.
+///
+/// Step 1/4 are essential: the stub, acting as the virtualized function,
+/// writes the function's *result* into every GPR — including RBX/RBP/R12–R15 —
+/// so without save/restore it would corrupt the Rust caller's callee-saved
+/// registers. The `call`/`ret` framing also gives the stub a clean return
+/// frame (its saved RSP points at the return address `call` pushed).
+fn build_loaded_call(gpr: &[u64; 16], rflags: u64, stub: &[u8]) -> Vec<u8> {
+    fn movabs(out: &mut Vec<u8>, reg: u8, imm: u64) {
+        out.push(0x48 | ((reg >> 3) & 1));
+        out.push(0xB8 + (reg & 7));
+        out.extend_from_slice(&imm.to_le_bytes());
+    }
+    let mut e: Vec<u8> = Vec::new();
+    // 1. save host callee-saved: push rbx,rbp,r12,r13,r14,r15
+    e.extend_from_slice(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
+    // 2. set flags (movabs rax,rflags; push rax; popfq) then GPRs (rax last).
+    movabs(&mut e, 0, rflags);
+    e.extend_from_slice(&[0x50, 0x9D]); // push rax; popfq
+    let order: [u8; 15] = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0];
+    for &r in &order {
+        movabs(&mut e, r, gpr[r as usize]);
+    }
+    // 3. align (sub rsp,8) so the stub's entry rsp ≡ 8 mod 16, then call it.
+    //    The tail after the call is 15 bytes, so the call's rel32 = 15.
+    e.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+    e.push(0xE8);
+    e.extend_from_slice(&15i32.to_le_bytes()); // call stub (skip the 15-byte tail)
+    // --- tail (15 bytes): unwind + restore host callee-saved + ret ---
+    e.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
+    e.extend_from_slice(&[0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B]); // pop r15..rbx
+    e.push(0xC3); // ret
+    // --- the stub (call target) ---
+    e.extend_from_slice(stub);
+    e
+}
+
+#[test]
+fn virtualized_leaf_runs_natively() {
+    // rax = ((rdi + rsi) - 7) ^ rdi
+    check(
+        "mix",
+        &asm_func(|a| {
+            a.mov(rax, rdi)?;
+            a.add(rax, rsi)?;
+            a.sub(rax, 7i32)?;
+            a.xor(rax, rdi)
+        }),
+        300,
+        0xC0FFEE11,
+    );
+}
+
+#[test]
+fn virtualized_arith_flags_run_natively() {
+    // Functions whose observable effect includes flags (cmp/setcc).
+    check("add_flags", &asm_func(|a| { a.mov(rax, rdi)?; a.add(rax, rsi) }), 300, 0x1234);
+    check("sub_flags", &asm_func(|a| { a.mov(rax, rdi)?; a.sub(rax, rsi) }), 300, 0x5678);
+    check(
+        "cmp_setcc",
+        &asm_func(|a| {
+            a.mov(rax, rdi)?;
+            a.cmp(rdi, rsi)?;
+            a.setl(al)
+        }),
+        300,
+        0x9abc,
+    );
+    check(
+        "multi",
+        &asm_func(|a| {
+            a.mov(rax, rdi)?;
+            a.add(rax, rsi)?;
+            a.neg(rax)?;
+            a.and(rax, rdi)
+        }),
+        300,
+        0xdef0,
+    );
+}

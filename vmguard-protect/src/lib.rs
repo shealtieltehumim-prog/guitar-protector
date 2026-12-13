@@ -18,6 +18,9 @@
 //! `code_len: u32 LE` · `code`. Self-describing so a future runtime can size
 //! its register file and locate the bytecode without external metadata.
 
+pub mod runtime;
+pub mod stub;
+
 use vm_core::x64vm::Program;
 use vmguard_compile::{compile, CompileError};
 use vmguard_lift::{lift, Lifted, Op};

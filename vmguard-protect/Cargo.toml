@@ -13,3 +13,4 @@ vm-core = { path = "../vm-core" }
 
 [dev-dependencies]
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "code_asm"] }
+libc = "0.2"
