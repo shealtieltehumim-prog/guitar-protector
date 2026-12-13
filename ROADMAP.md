@@ -657,8 +657,72 @@ that never touches the actual operand or count register); `vmguard-compile`
 CF entry randomized by `run_case`, 11 forms incl. CL-count, 500 trials/case).
 `vm-core` 194, protect 7. clippy clean; Windows check passes.
 
-**Next P26 increments:** DIV/IDIV (RDX:RAX + `#DE`); then indirect JMP/CALL
-and the VM-exit path for API calls (2I).
+### P26 increment 9 — 1-operand DIV/IDIV (RDX:RAX + `#DE`) ✅
+
+DIV/IDIV: `RDX:RAX / src` → quotient to RAX, remainder to RDX — the first op
+with no way to build it from the existing primitives. Multiplication
+(`MUL_LO`/`MUL_HI`/`IMUL_HI`) is one native opcode each (Rust's `*` under
+the hood); division has no equivalent bit-trick shortcut — a real
+long-division bytecode loop would need up to 64 iterations per divide — so
+this adds native `DIV_Q`/`DIV_R`/`IDIV_Q`/`IDIV_R` opcodes to `x64vm`
+itself, the same way `MUL_LO` etc. are native rather than NAND-derived.
+
+* **x64vm:** the four new opcodes take `(dst, hi, lo, divisor, width)`.
+  Divisor 0 or a quotient that doesn't fit back in `width` bits — the real
+  CPU's `#DE` — makes the opcode's own interpreter arm return a new
+  `VmError::DivideFault` directly, **aborting the whole `Vm::run`**: the
+  closest bytecode-level equivalent to a CPU fault aborting the
+  instruction, and simpler than a conditional-trap bytecode sequence, since
+  it needs no VM-level branching machinery at all. The signed divide
+  reconstructs the full `2*width`-bit dividend and divides in `i128`,
+  guarding the `i128::MIN / -1` case explicitly first (that specific divide
+  would itself panic Rust's `/` — never hit on real code, since it only
+  arises from a `width`-level overflow condition already excluded by the
+  same guard that catches ordinary overflow, but a **fault path still has
+  to not crash the host process**, so it is checked directly, not assumed).
+* **lifter:** `Op::DivRem { signed, src, width }` (W32/W64, register or
+  memory source, sharing a new `alusrc_w32w64` helper with `MulWide`'s
+  identical operand parsing); `Machine::divrem` is an **independent**
+  from-scratch implementation of the same fault conditions (not calling
+  into `x64vm`'s logic at all), so the two sides corroborate each other
+  rather than sharing a single bug. Also added `Op::ExtendRdx` for
+  CDQ/CQO — the sign-extend-RAX-into-RDX the compiler always needs right
+  before a signed divide, and that real compiled code always uses too.
+* **compiler:** `lower_divrem` just reads RAX/RDX/the source and emits the
+  two VM opcodes (quotient, remainder) — no fault handling of its own to
+  write, since the VM opcodes already do it. `lower_extend_rdx` computes the
+  sign bit and turns it into an all-0s/all-1s mask via the existing `NEG`
+  trick (the same 0/1→mask idiom already used for branchless flag-selects).
+* **Verification had to work around a hard safety constraint:** an actual
+  `#DE` on this Linux host would SIGFPE-crash the test process, so neither
+  the real-CPU differential test nor the pipeline test can use fully random
+  inputs — both are honest about this: `vmguard-lift`'s test **probes each
+  case with the interpreter first** and only executes it natively once the
+  interpreter itself reports success (confirmed non-vacuous: 361/392 probed
+  combinations actually ran the native comparison); `vmguard-compile`'s
+  test builds dividend/divisor pairs that are **provably** safe by
+  construction (a zero- or sign-extended dividend from a nonzero divisor,
+  excluding the one `width-minimum / -1` overflow case) rather than
+  reusing the generic random-trial harness. The fault paths themselves
+  (divide-by-zero, overflow, `i128::MIN / -1`) are verified as direct,
+  deliberately-constructed unit tests against `Machine` and `x64vm`
+  instead — the only way to check a real CPU fault without one.
+* **Known gap:** memory-operand DIV/IDIV is accepted by the lifter (same
+  `read_alusrc`/`effective_addr` path already proven for `MulWide` and
+  ALU-with-memory) but has no dedicated test case of its own yet.
+
+**Verified.** `vmguard-lift` **22** (`divrem`: `div`/`idiv` r64/r32 vs the
+**real CPU**, probed for safety first; `divrem_faults`: 4 direct fault-path
+checks against `Machine`, incl. `i128::MIN / -1` without a panic);
+`vmguard-compile` **19** (`divrem`: compiled VM vs `Machine`, all 16 GPRs +
+6 flags, 64-/32-bit × signed/unsigned, 300 safely-constructed trials/case);
+`vm-core` **196** (`divrem_ops_match_reference`: the 4 new opcodes vs native
+Rust division; `divrem_faults_not_bad_opcode`: divisor-0/overflow/
+`i128::MIN / -1` all return `DivideFault`, not a panic or `BadOpcode`).
+protect 7. clippy clean; Windows check passes.
+
+**Next P26 increments:** indirect JMP/CALL and the VM-exit path for API
+calls (2I).
 
 ---
 

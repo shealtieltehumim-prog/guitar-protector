@@ -12,7 +12,7 @@ use iced_x86::code_asm::*;
 
 use vm_core::x64vm::Vm;
 use vmguard_compile::{compile, flag_regs, gpr_reg};
-use vmguard_lift::{lift, Machine};
+use vmguard_lift::{lift, Machine, RBX, RDI};
 
 /// Deterministic xorshift so any failure reproduces.
 struct Rng(u64);
@@ -488,6 +488,69 @@ fn mulwide() {
     ];
     for c in &cases {
         run_case(c, 400, 0x4D55 ^ c.name.len() as u64);
+    }
+}
+
+#[test]
+fn divrem() {
+    // DIV/IDIV requires carefully constructed (dividend, divisor) inputs
+    // that provably cannot fault — a genuine #DE aborts the VM run with an
+    // error, which `compare_once`'s `unwrap_or_else(panic)` would turn into
+    // a spurious test failure — so this test builds its own safe trials
+    // instead of reusing `run_case`'s fully-random GPRs.
+    let mut seed: u64 = 0x5EED_1234;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    struct Case {
+        name: &'static str,
+        bytes: Vec<u8>,
+        mask: u64,
+        signed: bool,
+    }
+    let cases = vec![
+        Case { name: "div r64", bytes: asm(|a| { a.mov(rax, rdi)?; a.xor(edx, edx)?; a.div(rbx) }), mask: u64::MAX, signed: false },
+        Case { name: "div r32", bytes: asm(|a| { a.mov(eax, edi)?; a.xor(edx, edx)?; a.div(ebx) }), mask: 0xFFFF_FFFF, signed: false },
+        Case { name: "idiv r64", bytes: asm(|a| { a.mov(rax, rdi)?; a.cqo()?; a.idiv(rbx) }), mask: u64::MAX, signed: true },
+        Case { name: "idiv r32", bytes: asm(|a| { a.mov(eax, edi)?; a.cdq()?; a.idiv(ebx) }), mask: 0xFFFF_FFFF, signed: true },
+    ];
+    for c in &cases {
+        let lifted = lift(&c.bytes, 0x1000);
+        assert!(lifted.fully_supported, "case `{}`: an instruction did not lift: {:?}", c.name, lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("case `{}`: compile failed: {e}", c.name));
+        for trial in 0..300 {
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = next();
+            }
+            let lo = next() & c.mask;
+            let mut divisor = next() & c.mask;
+            if divisor == 0 {
+                divisor = 1;
+            }
+            if c.signed {
+                // The only overflow case this zero/sign-extended setup can
+                // hit: dividend == width-minimum and divisor == -1.
+                let sign_bit = (c.mask >> 1) + 1;
+                if lo == sign_bit && divisor == c.mask {
+                    divisor ^= 2; // no longer -1, still nonzero
+                }
+            }
+            gpr[RDI as usize] = lo;
+            gpr[RBX as usize] = divisor;
+            let flags = [
+                next() & 1 != 0,
+                next() & 1 != 0,
+                next() & 1 != 0,
+                next() & 1 != 0,
+                next() & 1 != 0,
+                next() & 1 != 0,
+            ];
+            compare_once(c.name, trial, &lifted, &prog, gpr, flags, None);
+        }
     }
 }
 

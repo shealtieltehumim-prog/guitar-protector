@@ -532,6 +532,118 @@ fn mulwide() {
     }
 }
 
+// --- P26 inc9: 1-operand DIV/IDIV (RDX:RAX), verified against the CPU ---
+
+#[test]
+fn divrem() {
+    // A faulting DIV/IDIV (#DE) would SIGFPE-crash this process if run
+    // natively, so each case is first probed with the interpreter — which
+    // implements the exact same divide-by-zero/overflow check — and only
+    // executed on the real CPU once the interpreter itself reports success.
+    fn drcheck(build: impl Fn(&mut CodeAssembler) -> Result<(), IcedError>, args: [u64; 6]) {
+        let vbytes = asm(|a| { build(a)?; a.ret() });
+        let hbytes = asm(|a| { build(a)?; a.mov(rax, rdx)?; a.ret() });
+        let lifted = lift(&vbytes, 0x1000);
+        assert!(lifted.fully_supported, "div/idiv case must lift; got {:?}", lifted.ops);
+        let mut probe = Machine::new();
+        for (slot, &v) in ARG_IDX.iter().zip(args.iter()) {
+            probe.gpr[*slot] = v;
+        }
+        if !probe.run(&lifted.ops) {
+            return; // the interpreter predicts #DE — unsafe to run natively
+        }
+        let nv = run_native(&vbytes, args);
+        let nh = run_native(&hbytes, args);
+        let m = interp(&vbytes, args);
+        assert_eq!(m.gpr[RAX as usize], nv, "div/idiv RAX (quotient)");
+        assert_eq!(m.gpr[RDX as usize], nh, "div/idiv RDX (remainder)");
+    }
+    for args in corpus() {
+        // Unsigned DIV: zero-extend the dividend into RDX:RAX first.
+        drcheck(|a| { a.mov(rax, rdi)?; a.xor(edx, edx)?; a.mov(rbx, rsi)?; a.div(rbx) }, args);
+        drcheck(|a| { a.mov(eax, edi)?; a.xor(edx, edx)?; a.mov(ebx, esi)?; a.div(ebx) }, args);
+        drcheck(|a| { a.mov(eax, edi)?; a.xor(edx, edx)?; a.mov(ebx, 1000i32)?; a.div(ebx) }, args);
+        // Signed IDIV: sign-extend the dividend into RDX:RAX via CQO/CDQ.
+        drcheck(|a| { a.mov(rax, rdi)?; a.cqo()?; a.mov(rbx, rsi)?; a.idiv(rbx) }, args);
+        drcheck(|a| { a.mov(eax, edi)?; a.cdq()?; a.mov(ebx, esi)?; a.idiv(ebx) }, args);
+        drcheck(|a| { a.mov(eax, edi)?; a.cdq()?; a.mov(ebx, 7i32)?; a.idiv(ebx) }, args);
+        drcheck(|a| { a.mov(eax, edi)?; a.cdq()?; a.mov(ebx, -5i32)?; a.idiv(ebx) }, args);
+        drcheck(|a| { a.mov(eax, edi)?; a.cdq()?; a.mov(ebx, 1000i32)?; a.idiv(ebx) }, args);
+    }
+}
+
+#[test]
+fn divrem_faults() {
+    // The fault paths (#DE) cannot be exercised on the real CPU — an actual
+    // divide-by-zero or overflow would SIGFPE-crash this process — so these
+    // are checked directly against the interpreter: it must report failure
+    // (never panic) and leave RAX/RDX untouched, matching the real CPU
+    // aborting the instruction before any write.
+    fn check(ops: &[Op], gpr: [u64; 16], msg: &str) {
+        let mut m = Machine::new();
+        m.gpr = gpr;
+        assert!(!m.run(ops), "{msg}");
+        assert_eq!(m.gpr, gpr, "{msg}: RAX/RDX (or other GPRs) were written on fault");
+    }
+    let src = |idx: u8, w: Width| AluSrc::Reg(Gpr { idx, width: w });
+
+    // Unsigned divide-by-zero.
+    let mut gpr = [0u64; 16];
+    gpr[RAX as usize] = 100;
+    check(
+        &[Op::DivRem { signed: false, src: src(RCX, Width::W64), width: Width::W64 }],
+        gpr,
+        "unsigned divide-by-zero must fault",
+    );
+
+    // Unsigned quotient overflow (W32): a nonzero high half with divisor 1
+    // always makes the quotient >= 2^32, which cannot fit back in EAX.
+    let mut gpr = [0u64; 16];
+    gpr[RDX as usize] = 1;
+    gpr[RCX as usize] = 1;
+    check(
+        &[Op::DivRem { signed: false, src: src(RCX, Width::W32), width: Width::W32 }],
+        gpr,
+        "unsigned quotient overflow must fault",
+    );
+
+    // Signed divide-by-zero.
+    let mut gpr = [0u64; 16];
+    gpr[RAX as usize] = 42;
+    check(
+        &[Op::DivRem { signed: true, src: src(RCX, Width::W32), width: Width::W32 }],
+        gpr,
+        "signed divide-by-zero must fault",
+    );
+
+    // Signed quotient overflow: dividend = -2^63, divisor = -1 → quotient
+    // 2^63 does not fit in a 64-bit signed result. The 128-bit division
+    // itself (i128::MIN is not reached) must not panic along the way.
+    let mut gpr = [0u64; 16];
+    gpr[RDX as usize] = 0xFFFF_FFFF_FFFF_FFFF; // sign-extends RAX's -2^63
+    gpr[RAX as usize] = 0x8000_0000_0000_0000;
+    gpr[RCX as usize] = 0xFFFF_FFFF_FFFF_FFFF; // -1
+    check(
+        &[Op::DivRem { signed: true, src: src(RCX, Width::W64), width: Width::W64 }],
+        gpr,
+        "signed quotient overflow (-2^63 / -1) must fault, not panic",
+    );
+
+    // The genuine `i128::MIN / -1` case: RDX:RAX forms the most negative
+    // possible 128-bit dividend. Dividing it would overflow even a 128-bit
+    // result, which Rust's `/` panics on — this must be caught before ever
+    // reaching the division.
+    let mut gpr = [0u64; 16];
+    gpr[RDX as usize] = 0x8000_0000_0000_0000;
+    gpr[RAX as usize] = 0;
+    gpr[RCX as usize] = 0xFFFF_FFFF_FFFF_FFFF; // -1
+    check(
+        &[Op::DivRem { signed: true, src: src(RCX, Width::W64), width: Width::W64 }],
+        gpr,
+        "i128::MIN / -1 must fault, not panic",
+    );
+}
+
 // --- P26 inc4: PUSH/POP — stack-neutral round-trips verified against the CPU ---
 
 #[test]

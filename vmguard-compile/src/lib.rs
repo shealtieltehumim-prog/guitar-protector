@@ -959,6 +959,48 @@ impl Compiler {
         self.write_gpr(Gpr { idx: RDX, width }, width, high);
     }
 
+    /// Lower 1-operand DIV/IDIV: `RDX:RAX / src`, quotient → RAX, remainder
+    /// → RDX. All flags undefined (left unchanged). `DIV_Q`/`DIV_R` (or
+    /// `IDIV_Q`/`IDIV_R`) do the actual division in the VM itself — there is
+    /// no bytecode-level divide primitive to build this from, unlike every
+    /// other op so far — and raise `VmError::DivideFault` on divisor 0 or a
+    /// quotient overflow, aborting the run exactly as the real CPU's `#DE`
+    /// aborts the instruction: no RAX/RDX write happens either way.
+    fn lower_divrem(&mut self, signed: bool, src: AluSrc, width: Width) {
+        let w = mem_width(width);
+        let rax = Gpr { idx: RAX, width };
+        let rdx = Gpr { idx: RDX, width };
+        let lo = self.read_gpr(rax, width);
+        let hi = self.read_gpr(rdx, width);
+        let divisor = self.read_alusrc(src, width);
+        let q = self.b.reg();
+        let r = self.b.reg();
+        if signed {
+            self.b.idiv_q(q, hi, lo, divisor, w);
+            self.b.idiv_r(r, hi, lo, divisor, w);
+        } else {
+            self.b.div_q(q, hi, lo, divisor, w);
+            self.b.div_r(r, hi, lo, divisor, w);
+        }
+        self.write_gpr(rax, width, q);
+        self.write_gpr(rdx, width, r);
+    }
+
+    /// Lower CDQ/CQO: `RDX = RAX's sign bit ? width.mask() : 0`.
+    fn lower_extend_rdx(&mut self, width: Width) {
+        let w = mem_width(width);
+        let bits = width.bits() as u64;
+        let a = self.read_gpr(Gpr { idx: RAX, width }, width);
+        let shamt = self.imm(bits - 1);
+        let sb = self.b.reg();
+        self.b.shr(sb, a, shamt, w);
+        let bit = self.b.reg();
+        self.b.and(bit, sb, self.one);
+        let res = self.b.reg();
+        self.b.neg(res, bit);
+        self.write_gpr(Gpr { idx: RDX, width }, width, res);
+    }
+
     /// `rsp -= 8; [rsp] = src`. (RSP is GPR index 4.)
     fn lower_push(&mut self, src: Operand) {
         // Snapshot the value first: read_gpr returns the live RSP register for
@@ -1145,6 +1187,8 @@ impl Compiler {
             Op::RotateCarry { kind, dst, count } => self.lower_rotate_carry(*kind, *dst, *count)?,
             Op::Imul { dst, a, b } => self.lower_imul(*dst, *a, *b),
             Op::MulWide { signed, src, width } => self.lower_mulwide(*signed, *src, *width),
+            Op::DivRem { signed, src, width } => self.lower_divrem(*signed, *src, *width),
+            Op::ExtendRdx { width } => self.lower_extend_rdx(*width),
             Op::Push { src } => self.lower_push(*src),
             Op::Pop { dst } => self.lower_pop(*dst),
             Op::Lea { dst, mem } => {

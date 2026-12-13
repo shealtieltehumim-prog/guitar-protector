@@ -278,6 +278,15 @@ pub enum Op {
     /// half → RAX, high half → RDX; CF=OF when the high half is significant;
     /// SF/ZF/PF/AF undefined. W32/W64 only.
     MulWide { signed: bool, src: AluSrc, width: Width },
+    /// 1-operand DIV/IDIV: `RDX:RAX = RDX:RAX / src` (`signed` picks IDIV).
+    /// Quotient → RAX, remainder → RDX; all flags undefined. W32/W64 only.
+    /// On divide-by-zero or a quotient that does not fit back into `width`
+    /// bits (the real CPU's `#DE`), `Machine::run` returns `false` without
+    /// writing RAX/RDX — see `Machine::divrem`.
+    DivRem { signed: bool, src: AluSrc, width: Width },
+    /// CDQ/CQO: `RDX = RAX's sign bit ? width.mask() : 0` — the usual DIV/IDIV
+    /// setup that sign-extends RAX into RDX:RAX. No flags. W32/W64 only.
+    ExtendRdx { width: Width },
     /// `rsp -= 8; [rsp] = src` — 64-bit PUSH (no flags).
     Push { src: Operand },
     /// `dst = [rsp]; rsp += 8` — 64-bit POP (no flags).
@@ -608,21 +617,38 @@ fn lift_imul(instr: &Instruction) -> Op {
     }
 }
 
+/// The single W32/W64 register-or-memory operand shared by the 1-operand
+/// MUL/IMUL/DIV/IDIV forms. `None` for anything else (8/16-bit, immediate).
+fn alusrc_w32w64(instr: &Instruction) -> Option<(AluSrc, Width)> {
+    match instr.op_kind(0) {
+        OpKind::Register => match map_reg(instr.op_register(0)) {
+            Some(g) if matches!(g.width, Width::W32 | Width::W64) => Some((AluSrc::Reg(g), g.width)),
+            _ => None,
+        },
+        OpKind::Memory => match (mem_ref(instr), mem_width(instr)) {
+            (Some(m), Some(wd)) if matches!(wd, Width::W32 | Width::W64) => Some((AluSrc::Mem(m), wd)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Lift 1-operand MUL/IMUL (`RDX:RAX = RAX * r/m`). W32/W64 register or memory
 /// source.
 fn lift_mulwide(instr: &Instruction, signed: bool) -> Op {
-    let (src, width) = match instr.op_kind(0) {
-        OpKind::Register => match map_reg(instr.op_register(0)) {
-            Some(g) if matches!(g.width, Width::W32 | Width::W64) => (AluSrc::Reg(g), g.width),
-            _ => return unsupported(instr),
-        },
-        OpKind::Memory => match (mem_ref(instr), mem_width(instr)) {
-            (Some(m), Some(wd)) if matches!(wd, Width::W32 | Width::W64) => (AluSrc::Mem(m), wd),
-            _ => return unsupported(instr),
-        },
-        _ => return unsupported(instr),
-    };
-    Op::MulWide { signed, src, width }
+    match alusrc_w32w64(instr) {
+        Some((src, width)) => Op::MulWide { signed, src, width },
+        None => unsupported(instr),
+    }
+}
+
+/// Lift 1-operand DIV/IDIV (`RDX:RAX / r/m`). W32/W64 register or memory
+/// source.
+fn lift_divrem(instr: &Instruction, signed: bool) -> Op {
+    match alusrc_w32w64(instr) {
+        Some((src, width)) => Op::DivRem { signed, src, width },
+        None => unsupported(instr),
+    }
 }
 
 /// Lift PUSH (64-bit register or immediate source; memory source deferred).
@@ -720,6 +746,10 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
             }
         }
         Mnemonic::Mul => lift_mulwide(instr, false),
+        Mnemonic::Div => lift_divrem(instr, false),
+        Mnemonic::Idiv => lift_divrem(instr, true),
+        Mnemonic::Cdq => Op::ExtendRdx { width: Width::W32 },
+        Mnemonic::Cqo => Op::ExtendRdx { width: Width::W64 },
         Mnemonic::Push => lift_push(instr),
         Mnemonic::Pop => lift_pop(instr),
         Mnemonic::Xchg => lift_xchg(instr),
@@ -951,6 +981,11 @@ impl Machine {
                 }
                 Op::Ret => return true,
                 Op::Unsupported(_) => return false,
+                Op::DivRem { signed, src, width } => {
+                    if !self.divrem(*signed, *src, *width) {
+                        return false; // #DE: divide-by-zero or quotient overflow
+                    }
+                }
                 op => self.exec_simple(op),
             }
             pc += 1;
@@ -1028,6 +1063,12 @@ impl Machine {
                     self.write(rax, low);
                     self.write(Gpr { idx: RDX, width: w }, high);
                 }
+                Op::ExtendRdx { width } => {
+                    let w = *width;
+                    let a = self.read(Gpr { idx: RAX, width: w });
+                    let v = if a & w.sign_bit() != 0 { w.mask() } else { 0 };
+                    self.write(Gpr { idx: RDX, width: w }, v);
+                }
                 Op::Push { src } => {
                     let v = self.operand(*src, Width::W64);
                     let sp = self.gpr[RSP as usize].wrapping_sub(8);
@@ -1104,7 +1145,8 @@ impl Machine {
                         (self.gpr[RAX as usize] & !0xFF00) | (byte << 8);
                 }
                 // Control-flow and terminators are handled by `run`.
-                Op::Jmp { .. } | Op::Jcc { .. } | Op::Ret | Op::Unsupported(_) => {
+                Op::Jmp { .. } | Op::Jcc { .. } | Op::Ret | Op::Unsupported(_)
+                | Op::DivRem { .. } => {
                     unreachable!("control-flow op routed to exec_simple")
                 }
             }
@@ -1355,6 +1397,66 @@ impl Machine {
         self.of = overflow;
         (low, high)
     }
+
+    /// 1-operand DIV/IDIV: `RDX:RAX / src`, quotient → RAX, remainder → RDX.
+    /// All flags are undefined (left unchanged) on success. Returns `false`
+    /// — like an unsupported op — on divide-by-zero or a quotient that does
+    /// not fit back into `width` bits: the real CPU's `#DE` fault, which
+    /// this interpreter does not model as a catchable exception (documented
+    /// debt, like SEH generally — legitimate compiler-generated code checks
+    /// the divisor first, so this path is not expected to be hit in
+    /// practice). RAX/RDX are left untouched when it returns `false`,
+    /// matching the real CPU aborting the instruction before any write.
+    fn divrem(&mut self, signed: bool, src: AluSrc, width: Width) -> bool {
+        let bits = width.bits();
+        let m = width.mask();
+        let hi = self.read(Gpr { idx: RDX, width }) & m;
+        let lo = self.read(Gpr { idx: RAX, width }) & m;
+        let divisor = self.read_alusrc(src, width);
+        let combined: u128 = ((hi as u128) << bits) | (lo as u128);
+        let (q, r) = if signed {
+            if divisor == 0 {
+                return false;
+            }
+            let dividend = sign_extend_128(combined, bits * 2);
+            let divisor_s = sign_extend(divisor, width) as i64 as i128;
+            if dividend == i128::MIN && divisor_s == -1 {
+                return false; // overflows even a 128-bit result
+            }
+            let q = dividend / divisor_s;
+            let r = dividend % divisor_s;
+            let qmin = -(1i128 << (bits - 1));
+            let qmax = (1i128 << (bits - 1)) - 1;
+            if q < qmin || q > qmax {
+                return false;
+            }
+            (q as u64 & m, r as u64 & m)
+        } else {
+            if divisor == 0 {
+                return false;
+            }
+            let divisor_u = divisor as u128;
+            let q = combined / divisor_u;
+            let r = combined % divisor_u;
+            if q > m as u128 {
+                return false;
+            }
+            (q as u64, r as u64)
+        };
+        self.write(Gpr { idx: RAX, width }, q);
+        self.write(Gpr { idx: RDX, width }, r);
+        true
+    }
+}
+
+/// Reinterpret the low `bits` bits of `v` as a signed two's-complement value,
+/// sign-extended to a full `i128`.
+fn sign_extend_128(v: u128, bits: u32) -> i128 {
+    if bits == 128 {
+        return v as i128;
+    }
+    let shift = 128 - bits;
+    ((v << shift) as i128) >> shift
 }
 
 /// Sign-extend the low `from.bits()` bits of `v` to a full 64 bits.

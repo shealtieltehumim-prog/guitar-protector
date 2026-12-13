@@ -106,6 +106,21 @@ pub const MUL_HI: u8 = 0x1C;
 /// `dst = high `width` bits of the SIGNED product `reg[a] * reg[b]` (the RDX
 /// half of a 1-operand IMUL).
 pub const IMUL_HI: u8 = 0x1D;
+/// `dst = UNSIGNED quotient of (reg[hi]:reg[lo]) / reg[divisor]` at `width`
+/// (the RAX half of a 1-operand DIV). Errors — aborting the whole run, like
+/// the real CPU's `#DE` — on divisor 0 or a quotient that does not fit back
+/// in `width` bits.
+pub const DIV_Q: u8 = 0x1E;
+/// `dst = UNSIGNED remainder of (reg[hi]:reg[lo]) / reg[divisor]` at `width`
+/// (the RDX half of a 1-operand DIV). Same error condition as [`DIV_Q`].
+pub const DIV_R: u8 = 0x1F;
+/// `dst = SIGNED quotient of (reg[hi]:reg[lo]) / reg[divisor]` at `width`
+/// (the RAX half of a 1-operand IDIV). Errors on divisor 0 or a quotient
+/// that does not fit back in `width` bits (`#DE`, as [`DIV_Q`]).
+pub const IDIV_Q: u8 = 0x20;
+/// `dst = SIGNED remainder of (reg[hi]:reg[lo]) / reg[divisor]` at `width`
+/// (the RDX half of a 1-operand IDIV). Same error condition as [`IDIV_Q`].
+pub const IDIV_R: u8 = 0x21;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +185,57 @@ fn sxt128(v: u64, bytes: u8) -> i128 {
         let s = 64 - bits;
         (((v << s) as i64) >> s) as i128
     }
+}
+/// Reinterpret the low `bits` bits of a `u128` as signed two's complement,
+/// sign-extended to a full `i128` (for the `2*width`-bit DIV/IDIV dividend,
+/// which can span the full 128 bits at `width` = 8 bytes).
+fn sxt128_wide(v: u128, bits: u32) -> i128 {
+    if bits >= 128 {
+        v as i128
+    } else {
+        let s = 128 - bits;
+        ((v << s) as i128) >> s
+    }
+}
+/// Unsigned `(hi:lo) / divisor` at `width` bytes: `(quotient, remainder)`, or
+/// `None` on divisor 0 or a quotient that does not fit back in `width` bits
+/// (`#DE`).
+fn udivrem(hi: u64, lo: u64, divisor: u64, w: u8) -> Option<(u64, u64)> {
+    if divisor == 0 {
+        return None;
+    }
+    let combined = ((hi as u128) << wbits(w)) | (lo as u128);
+    let d = divisor as u128;
+    let q = combined / d;
+    let r = combined % d;
+    if q > wmask(w) as u128 {
+        return None;
+    }
+    Some((q as u64, r as u64))
+}
+/// Signed `(hi:lo) / divisor` at `width` bytes: `(quotient, remainder)`, or
+/// `None` on divisor 0, the `i128::MIN / -1` degenerate case (which would
+/// overflow even a 128-bit division), or a quotient that does not fit back
+/// in `width` bits (`#DE`).
+fn sdivrem(hi: u64, lo: u64, divisor: u64, w: u8) -> Option<(u64, u64)> {
+    if divisor == 0 {
+        return None;
+    }
+    let combined = ((hi as u128) << wbits(w)) | (lo as u128);
+    let dividend = sxt128_wide(combined, wbits(w) * 2);
+    let divisor_s = sxt128(divisor, w);
+    if dividend == i128::MIN && divisor_s == -1 {
+        return None;
+    }
+    let q = dividend / divisor_s;
+    let r = dividend % divisor_s;
+    let bits = wbits(w);
+    let qmin = -(1i128 << (bits - 1));
+    let qmax = (1i128 << (bits - 1)) - 1;
+    if q < qmin || q > qmax {
+        return None;
+    }
+    Some((q as u64 & wmask(w), r as u64 & wmask(w)))
 }
 
 /// A register index. Registers are virtual and single-assignment-friendly:
@@ -455,6 +521,26 @@ impl Builder {
         self.flag3(IMUL_HI, dst, a, b);
         self.u8(width as u8);
     }
+    fn divop(&mut self, op: u8, dst: Reg, hi: Reg, lo: Reg, divisor: Reg, width: MemWidth) {
+        self.u8(op);
+        self.r(dst);
+        self.r(hi);
+        self.r(lo);
+        self.r(divisor);
+        self.u8(width as u8);
+    }
+    pub fn div_q(&mut self, dst: Reg, hi: Reg, lo: Reg, divisor: Reg, width: MemWidth) {
+        self.divop(DIV_Q, dst, hi, lo, divisor, width);
+    }
+    pub fn div_r(&mut self, dst: Reg, hi: Reg, lo: Reg, divisor: Reg, width: MemWidth) {
+        self.divop(DIV_R, dst, hi, lo, divisor, width);
+    }
+    pub fn idiv_q(&mut self, dst: Reg, hi: Reg, lo: Reg, divisor: Reg, width: MemWidth) {
+        self.divop(IDIV_Q, dst, hi, lo, divisor, width);
+    }
+    pub fn idiv_r(&mut self, dst: Reg, hi: Reg, lo: Reg, divisor: Reg, width: MemWidth) {
+        self.divop(IDIV_R, dst, hi, lo, divisor, width);
+    }
 
     // --- derived logic, built only from NAND (the VMProtect basis) ---
 
@@ -556,6 +642,11 @@ pub enum VmError {
     Truncated,
     BadRegister(Reg),
     StepLimit,
+    /// `DIV_Q`/`DIV_R`/`IDIV_Q`/`IDIV_R` hit divisor 0 or a quotient that
+    /// does not fit back in the operand width — the real CPU's `#DE` fault,
+    /// which aborts the run the same way a real divide-by-zero or overflow
+    /// aborts execution.
+    DivideFault,
 }
 
 impl std::fmt::Display for VmError {
@@ -566,6 +657,7 @@ impl std::fmt::Display for VmError {
             VmError::Truncated => write!(f, "bytecode truncated mid-instruction"),
             VmError::BadRegister(r) => write!(f, "register {r} out of range"),
             VmError::StepLimit => write!(f, "exceeded step limit"),
+            VmError::DivideFault => write!(f, "divide fault (#DE): divisor 0 or quotient overflow"),
         }
     }
 }
@@ -868,6 +960,46 @@ impl Vm {
                     let b = sxt128(self.get(b)?, w);
                     let hi = ((a * b) >> wbits(w)) as u64 & wmask(w);
                     self.set(d, hi)?;
+                }
+                DIV_Q => {
+                    let (d, hi, lo, dv, w) = (c.reg()?, c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let hi = self.get(hi)? & wmask(w);
+                    let lo = self.get(lo)? & wmask(w);
+                    let dv = self.get(dv)? & wmask(w);
+                    match udivrem(hi, lo, dv, w) {
+                        Some((q, _)) => self.set(d, q)?,
+                        None => return Err(VmError::DivideFault),
+                    }
+                }
+                DIV_R => {
+                    let (d, hi, lo, dv, w) = (c.reg()?, c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let hi = self.get(hi)? & wmask(w);
+                    let lo = self.get(lo)? & wmask(w);
+                    let dv = self.get(dv)? & wmask(w);
+                    match udivrem(hi, lo, dv, w) {
+                        Some((_, r)) => self.set(d, r)?,
+                        None => return Err(VmError::DivideFault),
+                    }
+                }
+                IDIV_Q => {
+                    let (d, hi, lo, dv, w) = (c.reg()?, c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let hi = self.get(hi)? & wmask(w);
+                    let lo = self.get(lo)? & wmask(w);
+                    let dv = self.get(dv)? & wmask(w);
+                    match sdivrem(hi, lo, dv, w) {
+                        Some((q, _)) => self.set(d, q)?,
+                        None => return Err(VmError::DivideFault),
+                    }
+                }
+                IDIV_R => {
+                    let (d, hi, lo, dv, w) = (c.reg()?, c.reg()?, c.reg()?, c.reg()?, c.width()?);
+                    let hi = self.get(hi)? & wmask(w);
+                    let lo = self.get(lo)? & wmask(w);
+                    let dv = self.get(dv)? & wmask(w);
+                    match sdivrem(hi, lo, dv, w) {
+                        Some((_, r)) => self.set(d, r)?,
+                        None => return Err(VmError::DivideFault),
+                    }
                 }
                 other => return Err(VmError::BadOpcode(other)),
             }
@@ -1245,6 +1377,118 @@ mod tests {
                 let up = (a as u128) * (b as u128);
                 assert_eq!(vm.regs[mhi as usize], ((up >> bits) as u64) & mask, "MUL_HI");
                 assert_eq!(vm.regs[ihi as usize], ((p >> bits) as u64) & mask, "IMUL_HI");
+            }
+        }
+    }
+
+    #[test]
+    fn divrem_ops_match_reference() {
+        let mut rng = Rng(0x0ff1_ce0f_f1ce_0001);
+        for w in [MemWidth::B4, MemWidth::B8] {
+            let bytes = w as u8;
+            let mask = wmask(bytes);
+            for _ in 0..3000 {
+                // Unsigned: zero-extend a width-bit dividend into (hi=0, lo)
+                // — the DIV/IDIV setup `xor edx,edx` produces — divided by a
+                // nonzero divisor. A zero-extended dividend divided by any
+                // nonzero divisor always fits back in `width` bits, so this
+                // can never fault.
+                let lo = rng.next() & mask;
+                let mut divisor = rng.next() & mask;
+                if divisor == 0 {
+                    divisor = 1;
+                }
+                let mut bld = Builder::new();
+                let (rhi, rlo, rdv) = (bld.reg(), bld.reg(), bld.reg());
+                let (q, r) = (bld.reg(), bld.reg());
+                bld.div_q(q, rhi, rlo, rdv, w);
+                bld.div_r(r, rhi, rlo, rdv, w);
+                let prog = bld.finish();
+                let mut vm = Vm::new(prog.n_regs);
+                vm.regs[rhi as usize] = 0;
+                vm.regs[rlo as usize] = lo;
+                vm.regs[rdv as usize] = divisor;
+                vm.run(&prog).unwrap();
+                assert_eq!(vm.regs[q as usize], lo / divisor, "DIV_Q");
+                assert_eq!(vm.regs[r as usize], lo % divisor, "DIV_R");
+
+                // Signed: sign-extend a width-bit dividend into (hi, lo) —
+                // the CQO/CDQ setup — divided by a nonzero divisor that is
+                // not -1 when the dividend is the width-minimum (the only
+                // way this setup can overflow).
+                let slo = rng.next() & mask;
+                let shi = if slo & wsign(bytes) != 0 { mask } else { 0 };
+                let dividend_is_min = slo == wsign(bytes);
+                let mut sdv = sxt128(rng.next() & mask, bytes);
+                while sdv == 0 || (dividend_is_min && sdv == -1) {
+                    sdv = sxt128(rng.next() & mask, bytes);
+                }
+                let sdv_raw = (sdv as u64) & mask;
+                let mut bld = Builder::new();
+                let (rhi, rlo, rdv) = (bld.reg(), bld.reg(), bld.reg());
+                let (q, r) = (bld.reg(), bld.reg());
+                bld.idiv_q(q, rhi, rlo, rdv, w);
+                bld.idiv_r(r, rhi, rlo, rdv, w);
+                let prog = bld.finish();
+                let mut vm = Vm::new(prog.n_regs);
+                vm.regs[rhi as usize] = shi;
+                vm.regs[rlo as usize] = slo;
+                vm.regs[rdv as usize] = sdv_raw;
+                vm.run(&prog).unwrap();
+                let dividend = sxt128(slo, bytes);
+                assert_eq!(vm.regs[q as usize], (dividend / sdv) as u64 & mask, "IDIV_Q");
+                assert_eq!(vm.regs[r as usize], (dividend % sdv) as u64 & mask, "IDIV_R");
+            }
+        }
+    }
+
+    #[test]
+    fn divrem_faults_not_bad_opcode() {
+        // Divisor 0 and quotient overflow must abort the run with
+        // `VmError::DivideFault`, not panic and not fall through to
+        // `BadOpcode` or any other error.
+        for w in [MemWidth::B4, MemWidth::B8] {
+            let mut bld = Builder::new();
+            let (rhi, rlo, rdv) = (bld.reg(), bld.reg(), bld.reg());
+            let q = bld.reg();
+            bld.div_q(q, rhi, rlo, rdv, w);
+            let prog = bld.finish();
+            let mut vm = Vm::new(prog.n_regs);
+            vm.regs[rdv as usize] = 0; // divisor 0
+            assert_eq!(vm.run(&prog), Err(VmError::DivideFault), "unsigned /0");
+
+            let mut bld = Builder::new();
+            let (rhi, rlo, rdv) = (bld.reg(), bld.reg(), bld.reg());
+            let q = bld.reg();
+            bld.div_q(q, rhi, rlo, rdv, w);
+            let prog = bld.finish();
+            let mut vm = Vm::new(prog.n_regs);
+            vm.regs[rhi as usize] = 1; // nonzero high half
+            vm.regs[rdv as usize] = 1; // quotient >= 2^bits, overflows
+            assert_eq!(vm.run(&prog), Err(VmError::DivideFault), "unsigned overflow");
+
+            let mut bld = Builder::new();
+            let (rhi, rlo, rdv) = (bld.reg(), bld.reg(), bld.reg());
+            let q = bld.reg();
+            bld.idiv_q(q, rhi, rlo, rdv, w);
+            let prog = bld.finish();
+            let mut vm = Vm::new(prog.n_regs);
+            vm.regs[rdv as usize] = 0; // divisor 0
+            assert_eq!(vm.run(&prog), Err(VmError::DivideFault), "signed /0");
+
+            // The i128::MIN / -1 degenerate case (bytes=8 only; the real
+            // regression this guards: it must not panic inside the division).
+            if w == MemWidth::B8 {
+                let mut bld = Builder::new();
+                let (rhi, rlo, rdv) = (bld.reg(), bld.reg(), bld.reg());
+                let q = bld.reg();
+                bld.idiv_q(q, rhi, rlo, rdv, w);
+                let prog = bld.finish();
+                let mut vm = Vm::new(prog.n_regs);
+                vm.regs[rhi as usize] = 0x8000_0000_0000_0000;
+                vm.regs[rlo as usize] = 0;
+                vm.regs[rdv as usize] = u64::MAX; // -1
+                assert_eq!(vm.run(&prog), Err(VmError::DivideFault), "i128::MIN / -1");
             }
         }
     }
