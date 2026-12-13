@@ -151,11 +151,50 @@ slice, proven against a real CPU.
 **This completes P22's original target** (data-movement + arithmetic + logic +
 control flow), each piece proven differentially against a real x86-64 CPU.
 
-**Next P22 increments (deferred):** indirect JMP/CALL and the VM-exit/re-enter
-path for API calls (section 2I), RIP-relative fixup, memory as an ALU operand,
-MUL/DIV (RDX:RAX), ADC/SBB, shifts/rotates, and SETcc. Then **P23** extends the
-`vm-core` ISA (memory, full flags, NAND/NOR basis, conditional-jump
-decomposition) to receive this IR.
+### P22 increment 4 — ADC/SBB, MOVZX/MOVSX/MOVSXD, XCHG, SETcc, CMOVcc ✅
+
+Rounds out the mandate's P22 data-movement and arithmetic categories (2B.4
+cat. 1, 2) on top of increments 1–3.
+
+* **New IR + semantics:**
+  * `AluKind::Adc`/`Sbb` — add/subtract with the incoming carry flag. CF is
+    computed exactly in 128-bit arithmetic; AF via the `(a^b^r)&0x10` carry-chain
+    identity (valid with carry-in); OF from the actual result sign. All six
+    flags defined.
+  * `Op::Ext { dst, src, src_width, signed }` — MOVZX / MOVSX / MOVSXD, from a
+    narrower register **or memory**, zero- or sign-extended to the destination
+    width (a 32-bit destination then zero-extends to 64, matching the CPU).
+  * `Op::Setcc { cc, dst }` — writes 0/1 into an 8-bit register from the flags.
+  * `Op::Cmov { cc, dst, src }` — conditional move; the destination is **always**
+    written, so a 32-bit CMOV zero-extends even when the condition is false.
+  * `Op::Xchg { a, b }` — register/register exchange.
+  * SETcc/CMOVcc conditions are taken from iced's `ConditionCode` (shared with
+    Jcc) and mapped to the existing `Cc` enum.
+* **CLI:** new `vmguard lift <exe> [maxbytes]` — carves the entry-point code out
+  of a PE (`vmguard-pe`), lifts it, and prints a per-instruction
+  supported/unsupported coverage report, truncating INT3 alignment padding.
+* **Verified (differentially, vs the real CPU):** `tests/differential.rs` grows
+  to **13/13** (total `vmguard-lift` **20/20**). New cases:
+  * `adc_sbb_flags` — ADC/SBB at 64/32-bit with a carry-in produced by a
+    preceding ADD/SUB (so CF is exercised both 0 and 1) over the
+    signed/unsigned boundary corpus, all six flags incl. AF.
+  * `movzx_movsx_values` — 8→64, 16→64, 8→32 zero- and sign-extension, plus
+    MOVSXD 32→64.
+  * `xchg_values`, `setcc_values` (8 conditions over the boundary corpus),
+    `cmovcc_values` (incl. the 32-bit zero-extend-when-not-taken case, which the
+    CPU **confirms**).
+  * **Real PE:** `vmguard lift` on a `clang --target x86_64-pc-windows-msvc` +
+    `lld-link` `main` lifts 9/10 of the body (sub/store/mov×3/store/load/add/ret);
+    only the external `call` is `Unsupported` (that is the VM-exit path, a later
+    phase). INT3 padding correctly flagged.
+* `cargo clippy --workspace --all-targets` clean; `cargo check --target
+  x86_64-pc-windows-msvc` passes for the binary-level crates.
+
+**Still deferred to later P22 increments / phases:** indirect JMP/CALL and the
+VM-exit/re-enter path for API calls (section 2I), RIP-relative fixup, memory as
+an ALU operand, MUL/DIV (RDX:RAX), shifts/rotates, high-byte registers
+(AH/BH/CH/DH), PUSH/POP. Then **P23** extends the `vm-core` ISA (memory, full
+flags, NAND/NOR basis, conditional-jump decomposition) to receive this IR.
 
 ---
 

@@ -23,7 +23,7 @@
 
 #![deny(unsafe_code)]
 
-use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{ConditionCode, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
 // ---------------------------------------------------------------------------
 // Register model
@@ -123,11 +123,22 @@ pub enum Operand {
     Imm(u64),
 }
 
-/// Binary ALU operation kind (all set flags).
+/// The source of a zero/sign extension (MOVZX/MOVSX/MOVSXD): a narrower
+/// register or a memory location, read at `src_width`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtSrc {
+    Reg(Gpr),
+    Mem(MemRef),
+}
+
+/// Binary ALU operation kind (all set flags). `Adc`/`Sbb` additionally read
+/// the incoming carry flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AluKind {
     Add,
     Sub,
+    Adc,
+    Sbb,
     And,
     Or,
     Xor,
@@ -220,6 +231,22 @@ pub enum Op {
     /// comes from the memory operand's size (for an immediate source the
     /// register side does not fix it).
     Store { mem: MemRef, src: Operand, width: Width },
+    /// `dst = zero/sign-extend(src)` — MOVZX/MOVSX/MOVSXD (no flags). `src` is
+    /// read at `src_width`; the result is written at `dst.width`.
+    Ext {
+        dst: Gpr,
+        src: ExtSrc,
+        src_width: Width,
+        signed: bool,
+    },
+    /// `dst = cc ? 1 : 0` — SETcc into an 8-bit register (no flags).
+    Setcc { cc: Cc, dst: Gpr },
+    /// `dst = cc ? src : dst` — CMOVcc (no flags). The destination is always
+    /// written (so a 32-bit CMOV zero-extends even when not taken, matching
+    /// the CPU — the differential test confirms this).
+    Cmov { cc: Cc, dst: Gpr, src: Operand },
+    /// Exchange two registers (no flags).
+    Xchg { a: Gpr, b: Gpr },
     /// Load SF/ZF/AF/PF/CF into AH (bit 1 reads 1), matching `lahf`.
     Lahf,
     /// Unconditional near jump to another op (by index into the op list).
@@ -317,6 +344,29 @@ fn cc_of(m: Mnemonic) -> Option<Cc> {
     })
 }
 
+/// Map an iced `ConditionCode` (shared by Jcc/SETcc/CMOVcc) to our [`Cc`].
+fn cc_from_condition(code: ConditionCode) -> Option<Cc> {
+    Some(match code {
+        ConditionCode::o => Cc::O,
+        ConditionCode::no => Cc::No,
+        ConditionCode::b => Cc::B,
+        ConditionCode::ae => Cc::Ae,
+        ConditionCode::e => Cc::E,
+        ConditionCode::ne => Cc::Ne,
+        ConditionCode::be => Cc::Be,
+        ConditionCode::a => Cc::A,
+        ConditionCode::s => Cc::S,
+        ConditionCode::ns => Cc::Ns,
+        ConditionCode::p => Cc::P,
+        ConditionCode::np => Cc::Np,
+        ConditionCode::l => Cc::L,
+        ConditionCode::ge => Cc::Ge,
+        ConditionCode::le => Cc::Le,
+        ConditionCode::g => Cc::G,
+        ConditionCode::None => return None,
+    })
+}
+
 fn operand_of(instr: &Instruction, i: u32) -> Option<Operand> {
     match instr.op_kind(i) {
         OpKind::Register => map_reg(instr.op_register(i)).map(Operand::Reg),
@@ -363,6 +413,48 @@ fn unsupported(instr: &Instruction) -> Op {
     Op::Unsupported(format!("{:?}", instr.mnemonic()))
 }
 
+/// Lift MOVZX/MOVSX/MOVSXD: `dst` (reg) ← zero/sign-extended reg or memory.
+fn lift_ext(instr: &Instruction, signed: bool) -> Op {
+    let dst = match dst_reg(instr) {
+        Some(d) => d,
+        None => return unsupported(instr),
+    };
+    match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) => Op::Ext {
+                dst,
+                src: ExtSrc::Reg(g),
+                src_width: g.width,
+                signed,
+            },
+            None => unsupported(instr),
+        },
+        OpKind::Memory => match (mem_ref(instr), mem_width(instr)) {
+            (Some(mem), Some(w)) => Op::Ext {
+                dst,
+                src: ExtSrc::Mem(mem),
+                src_width: w,
+                signed,
+            },
+            _ => unsupported(instr),
+        },
+        _ => unsupported(instr),
+    }
+}
+
+/// Lift XCHG when both operands are registers (reg/mem form is a later increment).
+fn lift_xchg(instr: &Instruction) -> Op {
+    match (instr.op_kind(0), instr.op_kind(1)) {
+        (OpKind::Register, OpKind::Register) => {
+            match (map_reg(instr.op_register(0)), map_reg(instr.op_register(1))) {
+                (Some(a), Some(b)) => Op::Xchg { a, b },
+                _ => unsupported(instr),
+            }
+        }
+        _ => unsupported(instr),
+    }
+}
+
 fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>) -> Op {
     // Near branches (conditional and unconditional) resolve to op indices.
     if let Some(cc) = cc_of(instr.mnemonic()) {
@@ -377,10 +469,31 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
             None => unsupported(instr), // indirect jmp reg/[mem]: later increment
         };
     }
+    // SETcc / CMOVcc share iced's condition_code() with Jcc (handled above).
+    let cc_code = instr.condition_code();
+    if cc_code != ConditionCode::None {
+        if let Some(cc) = cc_from_condition(cc_code) {
+            // SETcc: single 8-bit destination. CMOVcc: two operands, reg dst.
+            if instr.op_count() == 1 {
+                return match dst_reg(instr) {
+                    Some(dst) => Op::Setcc { cc, dst },
+                    None => unsupported(instr),
+                };
+            }
+            if instr.op_count() == 2 {
+                return match (dst_reg(instr), operand_of(instr, 1)) {
+                    (Some(dst), Some(src)) => Op::Cmov { cc, dst, src },
+                    _ => unsupported(instr),
+                };
+            }
+        }
+    }
     match instr.mnemonic() {
         Mnemonic::Mov => lift_mov(instr),
         Mnemonic::Add => lift_alu(instr, AluKind::Add, true),
         Mnemonic::Sub => lift_alu(instr, AluKind::Sub, true),
+        Mnemonic::Adc => lift_alu(instr, AluKind::Adc, true),
+        Mnemonic::Sbb => lift_alu(instr, AluKind::Sbb, true),
         Mnemonic::And => lift_alu(instr, AluKind::And, true),
         Mnemonic::Or => lift_alu(instr, AluKind::Or, true),
         Mnemonic::Xor => lift_alu(instr, AluKind::Xor, true),
@@ -390,6 +503,9 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Dec => lift_unary(instr, UnKind::Dec),
         Mnemonic::Neg => lift_unary(instr, UnKind::Neg),
         Mnemonic::Not => lift_unary(instr, UnKind::Not),
+        Mnemonic::Movzx => lift_ext(instr, false),
+        Mnemonic::Movsx | Mnemonic::Movsxd => lift_ext(instr, true),
+        Mnemonic::Xchg => lift_xchg(instr),
         Mnemonic::Lea => match (dst_reg(instr), mem_ref(instr)) {
             (Some(dst), Some(mem)) if instr.op_kind(1) == OpKind::Memory => Op::Lea { dst, mem },
             _ => unsupported(instr),
@@ -644,6 +760,45 @@ impl Machine {
                     let v = self.operand(*src, *width);
                     self.store(addr, *width, v);
                 }
+                Op::Ext {
+                    dst,
+                    src,
+                    src_width,
+                    signed,
+                } => {
+                    let raw = match src {
+                        ExtSrc::Reg(g) => self.gpr[g.idx as usize] & src_width.mask(),
+                        ExtSrc::Mem(m) => {
+                            let addr = self.ea(m);
+                            self.load(addr, *src_width)
+                        }
+                    };
+                    let v = if *signed {
+                        sign_extend(raw, *src_width)
+                    } else {
+                        raw & src_width.mask()
+                    };
+                    self.write(*dst, v);
+                }
+                Op::Setcc { cc, dst } => {
+                    let v = cc.eval(self) as u64;
+                    self.write(*dst, v);
+                }
+                Op::Cmov { cc, dst, src } => {
+                    // Always write: a 32-bit CMOV zero-extends even when the
+                    // condition is false (verified against the CPU).
+                    let v = if cc.eval(self) {
+                        self.operand(*src, dst.width)
+                    } else {
+                        self.read(*dst)
+                    };
+                    self.write(*dst, v);
+                }
+                Op::Xchg { a, b } => {
+                    let (va, vb) = (self.read(*a), self.read(*b));
+                    self.write(*a, vb);
+                    self.write(*b, va);
+                }
                 Op::Lahf => {
                     let byte = (self.sf as u64) << 7
                         | (self.zf as u64) << 6
@@ -678,6 +833,28 @@ impl Machine {
                 self.cf = (a & mask) < (b & mask);
                 self.af = ((a ^ b ^ r) & 0x10) != 0;
                 self.of = sub_overflow(a & mask, b & mask, r, w);
+                self.set_szp(r, w);
+                r
+            }
+            AluKind::Adc => {
+                let (a, b) = (a & mask, b & mask);
+                let cin = self.cf as u64;
+                let r = a.wrapping_add(b).wrapping_add(cin) & mask;
+                // Carry out of a + b + cin, computed in 128 bits to be exact
+                // at every width including 64.
+                self.cf = (a as u128 + b as u128 + cin as u128) > mask as u128;
+                self.af = ((a ^ b ^ r) & 0x10) != 0;
+                self.of = add_overflow(a, b, r, w);
+                self.set_szp(r, w);
+                r
+            }
+            AluKind::Sbb => {
+                let (a, b) = (a & mask, b & mask);
+                let cin = self.cf as u64;
+                let r = a.wrapping_sub(b).wrapping_sub(cin) & mask;
+                self.cf = (a as u128) < (b as u128 + cin as u128);
+                self.af = ((a ^ b ^ r) & 0x10) != 0;
+                self.of = sub_overflow(a, b, r, w);
                 self.set_szp(r, w);
                 r
             }
@@ -739,6 +916,16 @@ impl Machine {
             UnKind::Not => (!a) & mask,
         }
     }
+}
+
+/// Sign-extend the low `from.bits()` bits of `v` to a full 64 bits.
+fn sign_extend(v: u64, from: Width) -> u64 {
+    let bits = from.bits();
+    if bits == 64 {
+        return v;
+    }
+    let shift = 64 - bits;
+    (((v << shift) as i64) >> shift) as u64
 }
 
 fn full_carry_add(a: u64, b: u64, w: Width) -> bool {

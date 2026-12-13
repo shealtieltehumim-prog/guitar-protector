@@ -20,7 +20,7 @@ fn run_native(bytes: &[u8], args: [u64; 6]) -> u64 {
     unsafe {
         let len = bytes.len();
         let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
-        let map_len = ((len + page - 1) / page) * page;
+        let map_len = len.div_ceil(page) * page;
         let p = libc::mmap(
             std::ptr::null_mut(),
             map_len,

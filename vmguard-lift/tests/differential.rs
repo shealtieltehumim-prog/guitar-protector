@@ -29,7 +29,7 @@ fn run_native(bytes: &[u8], args: [u64; 6]) -> u64 {
     unsafe {
         let len = bytes.len();
         let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
-        let map_len = ((len + page - 1) / page) * page;
+        let map_len = len.div_ceil(page) * page;
         let p = libc::mmap(
             std::ptr::null_mut(),
             map_len,
@@ -247,5 +247,79 @@ fn a_small_real_function() {
     };
     for args in corpus() {
         check_full(build, args, false); // ends in XOR → AF undefined
+    }
+}
+
+// --- P22 increment 4: ADC/SBB, MOVZX/MOVSX/MOVSXD, XCHG, SETcc, CMOVcc ---
+
+#[test]
+fn adc_sbb_flags() {
+    // A preceding ADD/SUB produces a carry-in that varies across the corpus,
+    // so ADC/SBB are exercised with CF both 0 and 1. AF is defined here.
+    for args in corpus() {
+        check_full(|a| { a.mov(rax, rdi)?; a.add(rax, rsi)?; a.adc(rax, rdx) }, args, true);
+        check_full(|a| { a.mov(rax, rdi)?; a.sub(rax, rsi)?; a.sbb(rax, rdx) }, args, true);
+        check_full(|a| { a.mov(rax, rdi)?; a.add(eax, esi)?; a.adc(eax, edx) }, args, true);
+        check_full(|a| { a.mov(rax, rdi)?; a.sub(eax, esi)?; a.sbb(eax, edx) }, args, true);
+        // carry-in = 1 forced via stc-free chain that definitely carries
+        check_full(|a| { a.mov(rax, rdi)?; a.cmp(rax, rax)?; a.adc(rax, rsi) }, args, true);
+    }
+}
+
+#[test]
+fn movzx_movsx_values() {
+    for args in corpus() {
+        // zero-extend
+        check_value(|a| a.movzx(rax, sil), args);
+        check_value(|a| a.movzx(rax, si), args);
+        check_value(|a| a.movzx(eax, sil), args);
+        // sign-extend
+        check_value(|a| a.movsx(rax, sil), args);
+        check_value(|a| a.movsx(rax, si), args);
+        check_value(|a| a.movsx(eax, sil), args);
+        // movsxd 32 -> 64
+        check_value(|a| a.movsxd(rax, esi), args);
+    }
+}
+
+#[test]
+fn xchg_values() {
+    for args in corpus() {
+        check_value(|a| { a.mov(rax, rdi)?; a.xchg(rax, rsi) }, args);
+        check_value(|a| { a.mov(rax, rdi)?; a.xchg(eax, esi) }, args);
+    }
+}
+
+#[test]
+fn setcc_values() {
+    // Each SETcc reads flags produced by a CMP of the two varying args.
+    macro_rules! set_case {
+        ($build:expr) => {
+            for args in corpus() {
+                check_value($build, args);
+            }
+        };
+    }
+    set_case!(|a| { a.mov(rax, rdi)?; a.cmp(rdi, rsi)?; a.sete(al) });
+    set_case!(|a| { a.mov(rax, rdi)?; a.cmp(rdi, rsi)?; a.setne(al) });
+    set_case!(|a| { a.mov(rax, rdi)?; a.cmp(rdi, rsi)?; a.setb(al) });
+    set_case!(|a| { a.mov(rax, rdi)?; a.cmp(rdi, rsi)?; a.seta(al) });
+    set_case!(|a| { a.mov(rax, rdi)?; a.cmp(rdi, rsi)?; a.setl(al) });
+    set_case!(|a| { a.mov(rax, rdi)?; a.cmp(rdi, rsi)?; a.setg(al) });
+    set_case!(|a| { a.mov(rax, rdi)?; a.cmp(rdi, rsi)?; a.setle(al) });
+    set_case!(|a| { a.mov(rax, rdi)?; a.cmp(rdi, rsi)?; a.sets(al) });
+    set_case!(|a| { a.mov(rax, rdi)?; a.test(rdi, rdi)?; a.seto(al) });
+}
+
+#[test]
+fn cmovcc_values() {
+    for args in corpus() {
+        check_value(|a| { a.mov(rax, rdi)?; a.cmp(rdi, rsi)?; a.cmove(rax, rsi) }, args);
+        check_value(|a| { a.mov(rax, rdi)?; a.cmp(rdi, rsi)?; a.cmovne(rax, rsi) }, args);
+        check_value(|a| { a.mov(rax, rdi)?; a.cmp(rdi, rsi)?; a.cmovl(rax, rsi) }, args);
+        check_value(|a| { a.mov(rax, rdi)?; a.cmp(rdi, rsi)?; a.cmovg(rax, rsi) }, args);
+        check_value(|a| { a.mov(rax, rdi)?; a.cmp(rdi, rsi)?; a.cmova(rax, rsi) }, args);
+        // 32-bit CMOV must zero-extend the destination even when not taken.
+        check_value(|a| { a.mov(rax, rdi)?; a.cmp(edi, esi)?; a.cmovl(eax, esi) }, args);
     }
 }

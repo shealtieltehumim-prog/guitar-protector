@@ -494,6 +494,7 @@ dependencies = [
 name = "vmguard-cli"
 version = "0.1.0"
 dependencies = [
+ "vmguard-lift",
  "vmguard-pe",
 ]
 

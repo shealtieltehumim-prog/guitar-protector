@@ -6,6 +6,7 @@
 
 use std::process::ExitCode;
 
+use vmguard_lift::{lift, Op};
 use vmguard_pe::{Pe, SCN_CNT_INITIALIZED_DATA, SCN_MEM_READ};
 
 fn usage() -> &'static str {
@@ -15,9 +16,11 @@ fn usage() -> &'static str {
      \x20 vmguard info       <in.exe>\n\
      \x20 vmguard roundtrip  <in.exe> <out.exe>\n\
      \x20 vmguard addsection <in.exe> <out.exe> <name> <nbytes>\n\
+     \x20 vmguard lift       <in.exe> [maxbytes]\n\
      \n\
      `roundtrip` must reproduce the input byte-for-byte; `addsection` appends\n\
-     a zero-filled section and rewrites the headers.\n"
+     a zero-filled section and rewrites the headers; `lift` decodes the code\n\
+     at the entry point into IR and reports P22 instruction coverage.\n"
 }
 
 fn main() -> ExitCode {
@@ -78,6 +81,43 @@ fn run(args: &[String]) -> Result<(), String> {
                 "added section #{idx} '{}' ({} bytes), re-parse OK",
                 name, nbytes
             );
+            Ok(())
+        }
+        "lift" => {
+            let path = args.get(2).ok_or_else(|| usage().to_string())?;
+            let maxbytes: usize = args
+                .get(3)
+                .map(|s| s.parse().map_err(|_| "maxbytes must be an integer".to_string()))
+                .transpose()?
+                .unwrap_or(4096);
+            let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            let pe = Pe::parse(&bytes).map_err(|e| e.to_string())?;
+            let entry = pe.entry_point();
+            let off = pe
+                .rva_to_offset(entry)
+                .ok_or_else(|| format!("entry RVA 0x{entry:08X} has no file offset"))?;
+            let end = (off + maxbytes).min(bytes.len());
+            let ip = pe.opt.image_base + entry as u64;
+            let lifted = lift(&bytes[off..end], ip);
+            let total = lifted.ops.len();
+            let supported = total - lifted.unsupported_count();
+            println!(
+                "lifted {total} instructions from entry 0x{ip:016X} ({supported}/{total} supported by P22)"
+            );
+            // Stop at the first long run of INT3 alignment padding (not code).
+            let mut int3_run = 0u32;
+            for (op, &addr) in lifted.ops.iter().zip(lifted.addrs.iter()) {
+                let is_int3 = matches!(op, Op::Unsupported(m) if m == "Int3");
+                int3_run = if is_int3 { int3_run + 1 } else { 0 };
+                if int3_run > 3 {
+                    println!("  .. (INT3 padding, stopped)");
+                    break;
+                }
+                match op {
+                    Op::Unsupported(m) => println!("  ?? {addr:#010x}  unsupported: {m}"),
+                    other => println!("  ok {addr:#010x}  {other:?}"),
+                }
+            }
             Ok(())
         }
         "" | "-h" | "--help" | "help" => {
