@@ -10,5 +10,6 @@ members = [
     # --- new: binary-level protector (route B) ---
     "vmguard-pe",   # P21: PE32+ parser/rewriter
     "vmguard-lift", # P22: x86-64 decoder + semantic lifter
+    "vmguard-compile", # P24: IR -> x64vm bytecode compiler
     "vmguard-cli",  # the user-facing `vmguard` tool
 ]

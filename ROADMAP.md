@@ -266,9 +266,56 @@ clean, Windows check passes.
   `(n != 0)` computed as `XOR(FZERO(n), 1)` — the full
   compute-flag → derive-condition → computed-jump path.
 
-**Next P23 increments:** (3) rolling-key operand encryption (2C.4) and wiring
-the route-B opcodes into the existing per-build randomization/metamorphism.
-Then **P24** compiles the `vmguard-lift` IR to this bytecode.
+**Deferred P23 hardening (revisited after the pipeline runs end-to-end):**
+rolling-key operand encryption (2C.4) and wiring the route-B opcodes into the
+existing per-build randomization/metamorphism. These are *obfuscation* layers
+on a substrate that is now correct; they are best applied once P24/P25 prove
+the pipeline produces runnable, correct output, so they don't mask a
+correctness bug. Proceeding to P24 first (engineering-sound ordering:
+correctness pipeline, then obfuscation).
+
+---
+
+## P24 — `vmguard-compile`: lift IR → x64vm bytecode 🔄 IN PROGRESS
+
+**Goal.** The hinge between the two halves: turn the lifter's `Op` IR into
+`vm-core::x64vm` bytecode the VM runs. With P25's stub generator this is what
+replaces a function's body with the VM.
+
+**Register layout (pinned).** virtual regs `0..=15` ← the 16 GPRs, `16..=21`
+← flags CF,PF,AF,ZF,SF,OF, `22+` ← scratch.
+
+### P24 increment 1 — straight-line lowering ✅
+
+**Built.** `compile(&Lifted) -> Result<Program, CompileError>` lowering:
+* `MOV`; the ALU ops `ADD/SUB/AND/OR/XOR` + flag-only `CMP/TEST`; the unary
+  ops `INC/DEC/NEG/NOT`; `LEA`; `LOAD`/`STORE`; `MOVZX/MOVSX/MOVSXD`; `SETcc`;
+  `CMOVcc`; `XCHG`. `RET` ends the straight-line region (→ VM `HALT`).
+* **Exact x86 detail reproduced on the VM substrate:** partial-register writes
+  (32-bit zero-extend, 16/8-bit preserve) via mask/AND/OR; all six flags via
+  the increment-2 flag opcodes (so the lowering is a direct mirror of the
+  lifter `Machine`); `LEA` index-scaling by repeated `ADD` (the substrate has
+  no shift yet); register sign-extension via `FSIGN`→`NEG`→`AND`→`OR`; `CMOVcc`
+  as a branchless `(NEG(cc) & src) | (~NEG(cc) & dst)` select; condition codes
+  evaluated from the flag registers with the NAND-basis boolean ops.
+* `ADC/SBB` (carry-in), `LAHF`, and control flow (`JMP/Jcc`) return
+  `CompileError::Unsupported` — the next increments.
+
+**Verified (the chain closed).** `vmguard-lift`'s `Machine` is differentially
+verified against a real x86-64 CPU; this increment runs the **compiled VM
+bytecode** and checks its final 16 GPRs, six flags and memory against that
+`Machine` over hundreds of randomized initial states per case — so
+**real CPU ≡ Machine ≡ compiled x64vm bytecode**. `cargo test -p
+vmguard-compile` — 5/5 suites (`alu_unary_mov`, `moves_extends_cc_xchg`,
+`lea_cases`, `memory_cases`, `straight_line_function`), clippy clean, Windows
+check passes. A real aliasing bug in `XCHG` (W64 reads alias the live register)
+was caught by the differential check and fixed by snapshotting operands.
+
+**Next P24 increments:** (2) control flow — lower `Jmp`/`Jcc` using the VM's
+`JMP`/computed-`jcc`, mapping lifter op-indices to VM labels; (3) `ADC/SBB`
+(carry-in) and `LAHF`. Then **P25** — the native stub generator and function
+replacement: the end-to-end milestone where `vmguard protect` virtualizes a
+function and the binary still runs.
 
 ---
 

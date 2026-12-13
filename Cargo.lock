@@ -499,6 +499,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vmguard-compile"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
+ "vm-core",
+ "vmguard-lift",
+]
+
+[[package]]
 name = "vmguard-lift"
 version = "0.1.0"
 dependencies = [

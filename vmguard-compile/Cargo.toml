@@ -1,0 +1,15 @@
+[package]
+name = "vmguard-compile"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Compiles the vmguard-lift IR to vm-core x64vm bytecode (guitar-protector P24)"
+
+[dependencies]
+vmguard-lift = { path = "../vmguard-lift" }
+vm-core = { path = "../vm-core" }
+
+[dev-dependencies]
+# Assemble test snippets, then lift -> compile -> run, comparing the VM's
+# final state against the (native-verified) lifter Machine interpreter.
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "code_asm"] }

@@ -1,0 +1,506 @@
+//! vmguard-compile — lower the `vmguard-lift` IR to `vm-core::x64vm` bytecode
+//! (guitar-protector phase P24).
+//!
+//! This is the hinge of the binary-level protector: the lifter turns machine
+//! code into IR (`Op`s over 16 GPRs + flags + memory), and this crate turns
+//! that IR into the route-B VM's bytecode, which `vm-core::x64vm` executes.
+//! Once the native stub generator (P25) enters this bytecode in place of the
+//! original function, the protected binary runs the VM instead of the code.
+//!
+//! **Register layout.** The VM is a flat virtual register file; the compiler
+//! pins a fixed mapping:
+//! * virtual regs `0..=15` ← the 16 x86-64 GPRs (encoding order),
+//! * virtual regs `16..=21` ← the six arithmetic flags CF,PF,AF,ZF,SF,OF,
+//! * everything from `22` up ← freshly allocated scratch.
+//!
+//! **Correctness strategy.** The lifter ships a reference `Machine` that is
+//! differentially verified against a real CPU (see `vmguard-lift`). The
+//! compiler is verified by running the compiled bytecode and checking its
+//! final GPRs, flags and memory against that `Machine` over randomized inputs
+//! — so the chain `real CPU ≡ Machine ≡ compiled VM bytecode` is closed.
+//!
+//! **Increment 1 scope:** straight-line ops — MOV, the ALU ops
+//! (ADD/SUB/AND/OR/XOR/CMP/TEST), the unary ops (INC/DEC/NEG/NOT), LEA,
+//! LOAD/STORE, MOVZX/MOVSX/MOVSXD, SETcc, CMOVcc, XCHG. Control flow
+//! (JMP/Jcc/RET-as-terminator), ADC/SBB and LAHF are the next increments and
+//! currently return [`CompileError::Unsupported`].
+
+use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
+use vmguard_lift::{AluKind, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand, UnKind, Width};
+
+/// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
+const CF: Reg = 16;
+const PF: Reg = 17;
+const AF: Reg = 18;
+const ZF: Reg = 19;
+const SF: Reg = 20;
+const OF: Reg = 21;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompileError {
+    /// An IR op this increment does not lower yet.
+    Unsupported(String),
+}
+
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CompileError::Unsupported(s) => write!(f, "cannot compile op yet: {s}"),
+        }
+    }
+}
+impl std::error::Error for CompileError {}
+
+fn mem_width(w: Width) -> MemWidth {
+    match w {
+        Width::W8 => MemWidth::B1,
+        Width::W16 => MemWidth::B2,
+        Width::W32 => MemWidth::B4,
+        Width::W64 => MemWidth::B8,
+    }
+}
+
+fn width_mask(w: Width) -> u64 {
+    match w {
+        Width::W64 => u64::MAX,
+        _ => (1u64 << w.bits()) - 1,
+    }
+}
+
+struct Compiler {
+    b: Builder,
+    /// GPR i lives at virtual register i, so this is just identity, but kept
+    /// explicit for clarity and in case the mapping is randomized later.
+    gpr: [Reg; 16],
+    zero: Reg,
+    one: Reg,
+}
+
+impl Compiler {
+    fn new() -> Self {
+        let mut b = Builder::new();
+        // Pin regs 0..=15 for GPRs and 16..=21 for flags (CF,PF,AF,ZF,SF,OF).
+        let mut gpr = [0u16; 16];
+        for g in gpr.iter_mut() {
+            *g = b.reg();
+        }
+        for _ in 0..6 {
+            b.reg();
+        }
+        debug_assert_eq!(gpr[0], 0);
+        debug_assert_eq!(gpr[15], 15);
+        // First scratch registers: two reusable constants.
+        let zero = b.reg(); // 22
+        let one = b.reg(); // 23
+        b.mov_imm(zero, 0);
+        b.mov_imm(one, 1);
+        Compiler { b, gpr, zero, one }
+    }
+
+    fn imm(&mut self, v: u64) -> Reg {
+        let r = self.b.reg();
+        self.b.mov_imm(r, v);
+        r
+    }
+
+    /// Read a GPR value masked to `width` (matching `Machine::read`).
+    fn read_gpr(&mut self, g: Gpr, width: Width) -> Reg {
+        let src = self.gpr[g.idx as usize];
+        if width == Width::W64 {
+            src
+        } else {
+            let m = self.imm(width_mask(width));
+            let d = self.b.reg();
+            self.b.and(d, src, m);
+            d
+        }
+    }
+
+    /// Evaluate a source operand to a value register at `width`
+    /// (matching `Machine::operand`).
+    fn operand(&mut self, op: Operand, width: Width) -> Reg {
+        match op {
+            Operand::Reg(g) => self.read_gpr(g, g.width),
+            Operand::Imm(v) => self.imm(v & width_mask(width)),
+        }
+    }
+
+    /// Write `val` into GPR `g` honouring x86 partial-register semantics.
+    fn write_gpr(&mut self, g: Gpr, width: Width, val: Reg) {
+        let dst = self.gpr[g.idx as usize];
+        match width {
+            Width::W64 => self.b.mov(dst, val),
+            Width::W32 => {
+                // zero-extend: dst = val & 0xFFFF_FFFF
+                let m = self.imm(0xFFFF_FFFF);
+                self.b.and(dst, val, m);
+            }
+            Width::W16 | Width::W8 => {
+                // preserve upper bits: dst = (dst & !mask) | (val & mask)
+                let mask = width_mask(width);
+                let mreg = self.imm(mask);
+                let keepreg = self.imm(!mask);
+                let lo = self.b.reg();
+                self.b.and(lo, val, mreg);
+                let keep = self.b.reg();
+                self.b.and(keep, dst, keepreg);
+                self.b.or(dst, keep, lo);
+            }
+        }
+    }
+
+    /// Effective address `base + index*scale + disp`, scale via repeated ADD
+    /// (the VM substrate has no shift/multiply yet; scale ∈ {1,2,4,8}).
+    fn effective_addr(&mut self, m: &MemRef) -> Reg {
+        let acc = self.b.reg();
+        // start from base (or zero)
+        match m.base {
+            Some(i) => self.b.mov(acc, self.gpr[i as usize]),
+            None => self.b.mov(acc, self.zero),
+        }
+        if let Some(i) = m.index {
+            let idx = self.gpr[i as usize];
+            let scaled = self.scale(idx, m.scale);
+            let t = self.b.reg();
+            self.b.add(t, acc, scaled);
+            self.b.mov(acc, t);
+        }
+        if m.disp != 0 {
+            let d = self.imm(m.disp as u64);
+            let t = self.b.reg();
+            self.b.add(t, acc, d);
+            self.b.mov(acc, t);
+        }
+        acc
+    }
+
+    /// `src * scale` for scale ∈ {1,2,4,8}, built from doublings (ADD).
+    fn scale(&mut self, src: Reg, scale: u8) -> Reg {
+        let mut cur = src;
+        let mut s = scale;
+        while s > 1 {
+            let d = self.b.reg();
+            self.b.add(d, cur, cur); // double
+            cur = d;
+            s /= 2;
+        }
+        cur
+    }
+
+    fn clear_flag(&mut self, flag: Reg) {
+        self.b.mov(flag, self.zero);
+    }
+
+    /// SF/ZF/PF from a result register at `width`.
+    fn set_szp(&mut self, res: Reg, width: Width) {
+        let w = mem_width(width);
+        self.b.fzero(ZF, res, w);
+        self.b.fsign(SF, res, w);
+        self.b.fparity(PF, res);
+    }
+
+    fn lower_alu(&mut self, kind: AluKind, dst: Gpr, src: Operand, writeback: bool)
+        -> Result<(), CompileError> {
+        let width = dst.width;
+        let w = mem_width(width);
+        let a = self.read_gpr(dst, width);
+        let b = self.operand(src, width);
+        let res = self.b.reg();
+        match kind {
+            AluKind::Add => {
+                self.b.add(res, a, b);
+                self.b.fcarry_add(CF, a, b, w);
+                self.b.fovf_add(OF, a, b, res, w);
+                self.b.faux_add(AF, a, b);
+                self.set_szp(res, width);
+            }
+            AluKind::Sub => {
+                self.b.sub(res, a, b);
+                self.b.fcarry_sub(CF, a, b, w);
+                self.b.fovf_sub(OF, a, b, res, w);
+                self.b.faux_sub(AF, a, b);
+                self.set_szp(res, width);
+            }
+            AluKind::And => {
+                self.b.and(res, a, b);
+                self.clear_flag(CF);
+                self.clear_flag(OF);
+                self.clear_flag(AF);
+                self.set_szp(res, width);
+            }
+            AluKind::Or => {
+                self.b.or(res, a, b);
+                self.clear_flag(CF);
+                self.clear_flag(OF);
+                self.clear_flag(AF);
+                self.set_szp(res, width);
+            }
+            AluKind::Xor => {
+                self.b.xor(res, a, b);
+                self.clear_flag(CF);
+                self.clear_flag(OF);
+                self.clear_flag(AF);
+                self.set_szp(res, width);
+            }
+            AluKind::Adc | AluKind::Sbb => {
+                return Err(CompileError::Unsupported(format!("{kind:?} (carry-in)")));
+            }
+        }
+        if writeback {
+            self.write_gpr(dst, width, res);
+        }
+        Ok(())
+    }
+
+    fn lower_unary(&mut self, kind: UnKind, dst: Gpr) {
+        let width = dst.width;
+        let w = mem_width(width);
+        let a = self.read_gpr(dst, width);
+        let res = self.b.reg();
+        match kind {
+            UnKind::Inc => {
+                self.b.add(res, a, self.one);
+                // INC leaves CF untouched; sets OF/AF/SZP.
+                self.b.fovf_add(OF, a, self.one, res, w);
+                self.b.faux_add(AF, a, self.one);
+                self.set_szp(res, width);
+            }
+            UnKind::Dec => {
+                self.b.sub(res, a, self.one);
+                self.b.fovf_sub(OF, a, self.one, res, w);
+                self.b.faux_sub(AF, a, self.one);
+                self.set_szp(res, width);
+            }
+            UnKind::Neg => {
+                // NEG == 0 - a: all flags as SUB(0, a).
+                self.b.sub(res, self.zero, a);
+                self.b.fcarry_sub(CF, self.zero, a, w);
+                self.b.fovf_sub(OF, self.zero, a, res, w);
+                self.b.faux_sub(AF, self.zero, a);
+                self.set_szp(res, width);
+            }
+            UnKind::Not => {
+                self.b.not(res, a); // NOT affects no flags
+            }
+        }
+        self.write_gpr(dst, width, res);
+    }
+
+    /// Build a 0/1 condition value from the flag registers.
+    fn eval_cc(&mut self, cc: Cc) -> Reg {
+        let not = |c: &mut Compiler, x: Reg| {
+            let d = c.b.reg();
+            c.b.xor(d, x, c.one);
+            d
+        };
+        let or = |c: &mut Compiler, x: Reg, y: Reg| {
+            let d = c.b.reg();
+            c.b.or(d, x, y);
+            d
+        };
+        let xor = |c: &mut Compiler, x: Reg, y: Reg| {
+            let d = c.b.reg();
+            c.b.xor(d, x, y);
+            d
+        };
+        // Copy a flag to a fresh reg so callers never alias a flag register.
+        let f = |c: &mut Compiler, flag: Reg| {
+            let d = c.b.reg();
+            c.b.mov(d, flag);
+            d
+        };
+        match cc {
+            Cc::O => f(self, OF),
+            Cc::No => {
+                let o = f(self, OF);
+                not(self, o)
+            }
+            Cc::B => f(self, CF),
+            Cc::Ae => {
+                let c = f(self, CF);
+                not(self, c)
+            }
+            Cc::E => f(self, ZF),
+            Cc::Ne => {
+                let z = f(self, ZF);
+                not(self, z)
+            }
+            Cc::Be => {
+                let (c, z) = (f(self, CF), f(self, ZF));
+                or(self, c, z)
+            }
+            Cc::A => {
+                let (c, z) = (f(self, CF), f(self, ZF));
+                let o = or(self, c, z);
+                not(self, o)
+            }
+            Cc::S => f(self, SF),
+            Cc::Ns => {
+                let s = f(self, SF);
+                not(self, s)
+            }
+            Cc::P => f(self, PF),
+            Cc::Np => {
+                let p = f(self, PF);
+                not(self, p)
+            }
+            Cc::L => {
+                let (s, o) = (f(self, SF), f(self, OF));
+                xor(self, s, o)
+            }
+            Cc::Ge => {
+                let (s, o) = (f(self, SF), f(self, OF));
+                let ne = xor(self, s, o);
+                not(self, ne)
+            }
+            Cc::Le => {
+                let (s, o, z) = (f(self, SF), f(self, OF), f(self, ZF));
+                let ne = xor(self, s, o);
+                or(self, z, ne)
+            }
+            Cc::G => {
+                let (s, o, z) = (f(self, SF), f(self, OF), f(self, ZF));
+                let ne = xor(self, s, o);
+                let le = or(self, z, ne);
+                not(self, le)
+            }
+        }
+    }
+
+    /// Sign- or zero-extend the low `src_width` bits of `val` to 64 bits.
+    fn extend(&mut self, val: Reg, src_width: Width, signed: bool) -> Reg {
+        let mask = width_mask(src_width);
+        let z = {
+            let m = self.imm(mask);
+            let d = self.b.reg();
+            self.b.and(d, val, m);
+            d
+        };
+        if !signed || src_width == Width::W64 {
+            return z;
+        }
+        // sign-extend: hi = NEG(signbit) & !mask;  result = z | hi
+        let sbit = self.b.reg();
+        self.b.fsign(sbit, z, mem_width(src_width));
+        let smask = self.b.reg();
+        self.b.neg(smask, sbit); // 0 or all-ones
+        let himask = self.imm(!mask);
+        let hi = self.b.reg();
+        self.b.and(hi, smask, himask);
+        let out = self.b.reg();
+        self.b.or(out, z, hi);
+        out
+    }
+
+    fn lower(&mut self, op: &Op) -> Result<(), CompileError> {
+        match op {
+            Op::Mov { dst, src } => {
+                let v = self.operand(*src, dst.width);
+                self.write_gpr(*dst, dst.width, v);
+            }
+            Op::Alu { kind, dst, src, writeback } => {
+                self.lower_alu(*kind, *dst, *src, *writeback)?;
+            }
+            Op::Unary { kind, dst } => self.lower_unary(*kind, *dst),
+            Op::Lea { dst, mem } => {
+                let addr = self.effective_addr(mem);
+                self.write_gpr(*dst, dst.width, addr);
+            }
+            Op::Load { dst, mem } => {
+                let addr = self.effective_addr(mem);
+                let v = self.b.reg();
+                self.b.load(v, addr, mem_width(dst.width), false);
+                self.write_gpr(*dst, dst.width, v);
+            }
+            Op::Store { mem, src, width } => {
+                let addr = self.effective_addr(mem);
+                let v = self.operand(*src, *width);
+                self.b.store(addr, v, mem_width(*width));
+            }
+            Op::Ext { dst, src, src_width, signed } => {
+                let raw = match src {
+                    ExtSrc::Reg(g) => self.read_gpr(*g, *src_width),
+                    ExtSrc::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        let v = self.b.reg();
+                        // LOAD can sign/zero-extend directly.
+                        self.b.load(v, addr, mem_width(*src_width), *signed);
+                        v
+                    }
+                };
+                let ext = match src {
+                    // memory load already extended; register needs explicit extend
+                    ExtSrc::Mem(_) => raw,
+                    ExtSrc::Reg(_) => self.extend(raw, *src_width, *signed),
+                };
+                self.write_gpr(*dst, dst.width, ext);
+            }
+            Op::Setcc { cc, dst } => {
+                let cond = self.eval_cc(*cc);
+                self.write_gpr(*dst, Width::W8, cond);
+            }
+            Op::Cmov { cc, dst, src } => {
+                let cond = self.eval_cc(*cc);
+                let srcval = self.operand(*src, dst.width);
+                let dstval = self.read_gpr(*dst, dst.width);
+                // sel = (NEG(cond) & src) | (~NEG(cond) & dst)
+                let m = self.b.reg();
+                self.b.neg(m, cond);
+                let nm = self.b.reg();
+                self.b.not(nm, m);
+                let x = self.b.reg();
+                self.b.and(x, m, srcval);
+                let y = self.b.reg();
+                self.b.and(y, nm, dstval);
+                let sel = self.b.reg();
+                self.b.or(sel, x, y);
+                self.write_gpr(*dst, dst.width, sel);
+            }
+            Op::Xchg { a, b } => {
+                // Snapshot both into fresh registers first: read_gpr returns the
+                // live GPR register for W64, so writing `a` would otherwise
+                // clobber `va` before it is stored into `b`.
+                let va0 = self.read_gpr(*a, a.width);
+                let va = self.b.reg();
+                self.b.mov(va, va0);
+                let vb0 = self.read_gpr(*b, b.width);
+                let vb = self.b.reg();
+                self.b.mov(vb, vb0);
+                self.write_gpr(*a, a.width, vb);
+                self.write_gpr(*b, b.width, va);
+            }
+            Op::Ret => { /* straight-line terminator → VM HALT (appended by finish) */ }
+            Op::Jmp { .. } | Op::Jcc { .. } => {
+                return Err(CompileError::Unsupported("control flow (next increment)".into()));
+            }
+            Op::Lahf => return Err(CompileError::Unsupported("LAHF".into())),
+            Op::Unsupported(m) => return Err(CompileError::Unsupported(m.clone())),
+        }
+        Ok(())
+    }
+}
+
+/// Compile a lifted function into x64vm bytecode (P24 increment 1: straight
+/// line only — stops at the first terminator/unsupported op and returns an
+/// error for control flow).
+pub fn compile(lifted: &Lifted) -> Result<Program, CompileError> {
+    let mut c = Compiler::new();
+    for op in &lifted.ops {
+        if matches!(op, Op::Ret) {
+            break; // end of the straight-line region
+        }
+        c.lower(op)?;
+    }
+    Ok(c.b.finish())
+}
+
+/// The fixed virtual-register index of GPR `idx` (0..=15) in compiled output.
+pub fn gpr_reg(idx: usize) -> Reg {
+    idx as Reg
+}
+
+/// The fixed virtual-register indices of the six flags, in CF,PF,AF,ZF,SF,OF
+/// order.
+pub fn flag_regs() -> [Reg; 6] {
+    [CF, PF, AF, ZF, SF, OF]
+}
