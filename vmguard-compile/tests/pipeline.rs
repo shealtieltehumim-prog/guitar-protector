@@ -2051,6 +2051,99 @@ fn cwde_sign_extend() {
 }
 
 // ---------------------------------------------------------------------------
+// PAUSE, CPUID, RDTSC/RDTSCP
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pause_passthrough() {
+    let bytes = asm(|a| {
+        a.pause()?;
+        a.add(eax, ebx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "PAUSE+ADD should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile pause");
+
+    let mut rng = Rng(0xF00D_0001);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next() & 0xFFFF_FFFF;
+        }
+        let flags = [
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+        ];
+        compare_once("pause", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn cpuid_halts_for_native() {
+    // CPUID cannot be computed inside the pure bytecode VM — it must halt
+    // for the native stub to execute the real instruction and inject
+    // EAX/EBX/ECX/EDX, then re-enter. Verify both the Machine and the VM
+    // halt with the matching signal.
+    let bytes = asm(|a| {
+        a.cpuid()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "CPUID should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile cpuid");
+
+    let mut m = Machine::new();
+    let finished = m.run(&lifted.ops);
+    assert!(!finished, "Machine should halt on Cpuid");
+    assert!(m.cpuid_exit, "Machine.cpuid_exit");
+
+    let mut vm = Vm::new(prog.n_regs);
+    let res = vm.run(&prog);
+    assert_eq!(res, Err(VmError::CpuidNative), "VM should halt with CpuidNative");
+}
+
+#[test]
+fn rdtsc_halts_for_native() {
+    let bytes = asm(|a| {
+        a.rdtsc()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "RDTSC should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile rdtsc");
+
+    let mut m = Machine::new();
+    let finished = m.run(&lifted.ops);
+    assert!(!finished, "Machine should halt on Rdtsc");
+    assert_eq!(m.rdtsc_exit, Some(false), "Machine.rdtsc_exit");
+
+    let mut vm = Vm::new(prog.n_regs);
+    let res = vm.run(&prog);
+    assert_eq!(res, Err(VmError::RdtscNative(false)), "VM should halt with RdtscNative(false)");
+}
+
+#[test]
+fn rdtscp_halts_for_native() {
+    let bytes = asm(|a| {
+        a.rdtscp()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "RDTSCP should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile rdtscp");
+
+    let mut m = Machine::new();
+    let finished = m.run(&lifted.ops);
+    assert!(!finished, "Machine should halt on Rdtsc (RDTSCP)");
+    assert_eq!(m.rdtsc_exit, Some(true), "Machine.rdtsc_exit");
+
+    let mut vm = Vm::new(prog.n_regs);
+    let res = vm.run(&prog);
+    assert_eq!(res, Err(VmError::RdtscNative(true)), "VM should halt with RdtscNative(true)");
+}
+
+// ---------------------------------------------------------------------------
 // String compare/scan (CMPS/SCAS, REPE/REPNE)
 // ---------------------------------------------------------------------------
 

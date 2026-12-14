@@ -149,6 +149,14 @@ pub const SHLD: u8 = 0x29;
 /// `SHRD dst, src, count, cf, sf, zf, pf, width` — shift dst right by count,
 /// filling with bits from src. If count==0, no change.
 pub const SHRD: u8 = 0x2A;
+/// `CPUID` — halt execution with `VmError::CpuidNative`. The outer stub
+/// reads EAX/ECX from the VM's register file, executes the real `cpuid`,
+/// writes EAX/EBX/ECX/EDX back, and re-enters the VM.
+pub const CPUID: u8 = 0x2B;
+/// `RDTSC with_pid` — halt execution with `VmError::RdtscNative(with_pid)`.
+/// The outer stub executes the real `rdtsc`/`rdtscp`, writes EDX:EAX (and
+/// ECX when `with_pid`) back, and re-enters the VM.
+pub const RDTSC: u8 = 0x2C;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,6 +391,13 @@ impl Builder {
     pub fn jmp_native(&mut self, addr_reg: Reg) {
         self.u8(JMP_NATIVE);
         self.r(addr_reg);
+    }
+    pub fn cpuid_native(&mut self) {
+        self.u8(CPUID);
+    }
+    pub fn rdtsc_native(&mut self, with_pid: bool) {
+        self.u8(RDTSC);
+        self.u8(with_pid as u8);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -746,6 +761,14 @@ pub enum VmError {
     /// The bytecode executed a `JMP_NATIVE` instruction — tail-call /
     /// indirect jump to external code. The VM does not resume.
     JmpNative(u64),
+    /// The bytecode executed a `CPUID` instruction. The outer stub should
+    /// read EAX/ECX, execute the real `cpuid`, write EAX/EBX/ECX/EDX back,
+    /// and re-enter the VM.
+    CpuidNative,
+    /// The bytecode executed an `RDTSC`/`RDTSCP` instruction (`true` =
+    /// RDTSCP). The outer stub should execute the real instruction, write
+    /// EDX:EAX (and ECX for RDTSCP) back, and re-enter the VM.
+    RdtscNative(bool),
 }
 
 impl std::fmt::Display for VmError {
@@ -759,6 +782,8 @@ impl std::fmt::Display for VmError {
             VmError::DivideFault => write!(f, "divide fault (#DE): divisor 0 or quotient overflow"),
             VmError::CallNative(a) => write!(f, "call native 0x{a:016X}"),
             VmError::JmpNative(a) => write!(f, "jmp native 0x{a:016X}"),
+            VmError::CpuidNative => write!(f, "cpuid native"),
+            VmError::RdtscNative(p) => write!(f, "rdtsc{} native", if *p { "p" } else { "" }),
         }
     }
 }
@@ -1109,6 +1134,13 @@ impl Vm {
                 JMP_NATIVE => {
                     let addr = self.get(c.reg()?)?;
                     return Err(VmError::JmpNative(addr));
+                }
+                CPUID => {
+                    return Err(VmError::CpuidNative);
+                }
+                RDTSC => {
+                    let with_pid = c.u8()? != 0;
+                    return Err(VmError::RdtscNative(with_pid));
                 }
                 BSF => {
                     let dst = c.reg()?;

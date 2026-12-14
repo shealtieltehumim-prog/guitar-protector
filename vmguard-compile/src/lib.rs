@@ -1517,7 +1517,13 @@ impl Compiler {
             Op::String { kind, width, prefix } => {
                 self.lower_string(*kind, *width, *prefix);
             }
-            Op::Nop | Op::Cld => {}
+            Op::Nop | Op::Cld | Op::Pause => {}
+            Op::Cpuid => {
+                self.b.cpuid_native();
+            }
+            Op::Rdtsc { with_pid } => {
+                self.b.rdtsc_native(*with_pid);
+            }
             Op::SignExtendAx { dst_width } => {
                 let sw = match dst_width {
                     Width::W16 => Width::W8,

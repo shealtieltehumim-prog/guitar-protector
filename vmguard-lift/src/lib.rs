@@ -405,6 +405,17 @@ pub enum Op {
     /// CBW/CWDE/CDQE — sign-extend accumulator.
     /// CBW: AL → AX, CWDE: AX → EAX, CDQE: EAX → RAX. No flags.
     SignExtendAx { dst_width: Width },
+    /// PAUSE — spin-loop hint. No-op in our model (no micro-architectural
+    /// pipeline to hint).
+    Pause,
+    /// CPUID — reads EAX/ECX (leaf/subleaf) and writes EAX/EBX/ECX/EDX with
+    /// real processor identification data. Halts execution for the native
+    /// stub to execute the real instruction and inject results.
+    Cpuid,
+    /// RDTSC/RDTSCP — reads the processor timestamp counter into EDX:EAX.
+    /// RDTSCP (`with_pid: true`) additionally writes ECX = IA32_TSC_AUX.
+    /// Halts execution for the native stub, same as `Cpuid`.
+    Rdtsc { with_pid: bool },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1012,6 +1023,10 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Cwde => Op::SignExtendAx { dst_width: Width::W32 },
         Mnemonic::Cdqe => Op::SignExtendAx { dst_width: Width::W64 },
         Mnemonic::Lahf => Op::Lahf,
+        Mnemonic::Pause => Op::Pause,
+        Mnemonic::Cpuid => Op::Cpuid,
+        Mnemonic::Rdtsc => Op::Rdtsc { with_pid: false },
+        Mnemonic::Rdtscp => Op::Rdtsc { with_pid: true },
         Mnemonic::Ret | Mnemonic::Retf => Op::Ret,
         _ => unsupported(instr),
     }
@@ -1112,6 +1127,10 @@ pub struct Machine {
     pub call_ext_target: Option<u64>,
     /// Set by `JmpExt` before halting: the resolved native target address.
     pub jmp_ext_target: Option<u64>,
+    /// Set by `Cpuid` before halting: always `true` when it fired.
+    pub cpuid_exit: bool,
+    /// Set by `Rdtsc` before halting: `Some(with_pid)`.
+    pub rdtsc_exit: Option<bool>,
 }
 
 impl Machine {
@@ -1248,6 +1267,14 @@ impl Machine {
                 Op::JmpExt { target } => {
                     let addr = self.read_alusrc(*target, Width::W64);
                     self.jmp_ext_target = Some(addr);
+                    return false;
+                }
+                Op::Cpuid => {
+                    self.cpuid_exit = true;
+                    return false;
+                }
+                Op::Rdtsc { with_pid } => {
+                    self.rdtsc_exit = Some(*with_pid);
                     return false;
                 }
                 op => self.exec_simple(op),
@@ -1551,7 +1578,7 @@ impl Machine {
                         self.gpr[RCX as usize] = 0;
                     }
                 }
-                Op::Nop | Op::Cld => {}
+                Op::Nop | Op::Cld | Op::Pause => {}
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {
                         Width::W16 => Width::W8,
@@ -1580,7 +1607,8 @@ impl Machine {
                 }
                 // Control-flow and terminators are handled by `run`.
                 Op::Jmp { .. } | Op::Jcc { .. } | Op::Ret | Op::Unsupported(_)
-                | Op::DivRem { .. } | Op::CallExt { .. } | Op::JmpExt { .. } => {
+                | Op::DivRem { .. } | Op::CallExt { .. } | Op::JmpExt { .. }
+                | Op::Cpuid | Op::Rdtsc { .. } => {
                     unreachable!("control-flow op routed to exec_simple")
                 }
             }

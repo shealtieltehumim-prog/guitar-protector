@@ -998,6 +998,45 @@ protect 7.  clippy clean; Windows check passes.
 
 **Next P26 increments:** CPUID/RDTSC, remaining ISA gaps.
 
+### Increment 22 — PAUSE, CPUID, RDTSC/RDTSCP (native VM-exit instructions)
+
+**Lifter:** `Op::Pause` (no-op, same bucket as NOP/CLD). `Op::Cpuid` and
+`Op::Rdtsc { with_pid: bool }` — these read real processor state
+(vendor/feature bits, the timestamp counter) that a pure bytecode VM
+cannot compute, so they halt execution instead of producing a result.
+`Machine` gained `cpuid_exit: bool` and `rdtsc_exit: Option<bool>`,
+set right before halting — the same pattern as `call_ext_target` /
+`jmp_ext_target` from the CALL/JMP VM-exit increments.
+
+**VM:** Two new opcodes, `CPUID` (0x2B) and `RDTSC` (0x2C, carrying a
+`with_pid` byte). Both simply halt with a new `VmError` variant —
+`CpuidNative` / `RdtscNative(bool)` — mirroring `CallNative`/
+`JmpNative`. The outer native stub (P25's enter/exit runtime) is
+responsible for executing the real instruction, writing
+EAX/EBX/ECX/EDX (CPUID) or EDX:EAX(:ECX) (RDTSC/RDTSCP) into the VM's
+register file, and re-entering — wiring that stub up is tracked
+separately, same as the still-open CALL/JMP native re-entry.
+
+**Compiler:** `Op::Pause` joins the no-op bucket. `Op::Cpuid`/
+`Op::Rdtsc` lower straight to the new `cpuid_native()`/
+`rdtsc_native()` builder calls — no registers to pass, since the
+native stub reads/writes the fixed GPR slots directly.
+
+**Tests:** 4 new pipeline tests. `pause_passthrough` is a normal
+Machine-vs-VM differential test (PAUSE is transparent). The other
+three (`cpuid_halts_for_native`, `rdtsc_halts_for_native`,
+`rdtscp_halts_for_native`) follow the existing CALL/JMP VM-exit test
+pattern: assert the Machine halts with the right exit flag and the VM
+halts with the matching `VmError`, rather than a register-state diff
+(there is no reference "correct" CPUID/RDTSC output inside a pure
+software model).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 67 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next P26 increments:** remaining category-9 misc (XGETBV), then
+sweep for any other ISA gaps surfaced by real-world binaries.
+
 ---
 
 # Roadmap, honestly
