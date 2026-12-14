@@ -29,7 +29,7 @@ use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
 use vmguard_lift::{
     AluKind, AluSrc, BitCountKind, BitTestKind, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand,
-    RAX, RDX, Rm, RotKind, ShiftKind, UnKind, Width,
+    RAX, RCX, RDI, RDX, RSI, Rm, RotKind, ShiftKind, StringKind, UnKind, Width,
 };
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
@@ -1029,6 +1029,72 @@ impl Compiler {
         self.write_gpr(dst, Width::W64, v);
     }
 
+    fn lower_string(&mut self, kind: StringKind, width: Width, rep: bool) {
+        let mw = mem_width(width);
+        let step = self.imm(width.bits() as u64 / 8);
+        let si = self.gpr[RSI as usize];
+        let di = self.gpr[RDI as usize];
+        let cx = self.gpr[RCX as usize];
+
+        let done = self.b.new_label();
+        let body = self.b.new_label();
+
+        if rep {
+            // Skip entirely if RCX == 0.
+            let cxz = self.b.reg();
+            self.b.fzero(cxz, cx, MemWidth::B8);
+            self.b.jcc(cxz, done);
+        }
+
+        self.b.bind(body);
+
+        match kind {
+            StringKind::Movs => {
+                let v = self.b.reg();
+                self.b.load(v, si, mw, false);
+                self.b.store(di, v, mw);
+                let nsi = self.b.reg();
+                self.b.add(nsi, si, step);
+                self.b.mov(si, nsi);
+                let ndi = self.b.reg();
+                self.b.add(ndi, di, step);
+                self.b.mov(di, ndi);
+            }
+            StringKind::Stos => {
+                let v = self.read_gpr(Gpr { idx: RAX, width }, width);
+                self.b.store(di, v, mw);
+                let ndi = self.b.reg();
+                self.b.add(ndi, di, step);
+                self.b.mov(di, ndi);
+            }
+            StringKind::Lods => {
+                let v = self.b.reg();
+                self.b.load(v, si, mw, false);
+                self.write_gpr(Gpr { idx: RAX, width }, width, v);
+                let nsi = self.b.reg();
+                self.b.add(nsi, si, step);
+                self.b.mov(si, nsi);
+            }
+        }
+
+        if rep {
+            let one = self.imm(1);
+            let ncx = self.b.reg();
+            self.b.sub(ncx, cx, one);
+            self.b.mov(cx, ncx);
+            let cxnz = self.b.reg();
+            let cxz = self.b.reg();
+            self.b.fzero(cxz, cx, MemWidth::B8);
+            self.b.neg(cxnz, cxz); // cxz=1 when zero -> cxnz=all-ones (truthy inverted)
+            // We need "not zero" = cxz == 0. Use: 1 - cxz.
+            let not_zero = self.b.reg();
+            self.b.sub(not_zero, one, cxz);
+            self.b.jcc(not_zero, body);
+        }
+
+        self.b.bind(done);
+    }
+
     fn lower_unary(&mut self, kind: UnKind, dst: Gpr) {
         let width = dst.width;
         let w = mem_width(width);
@@ -1398,6 +1464,9 @@ impl Compiler {
                     self.b.sub(nsp2, sp, sz);
                     self.b.mov(sp, nsp2);
                 }
+            }
+            Op::String { kind, width, rep } => {
+                self.lower_string(*kind, *width, *rep);
             }
             Op::Lahf => return Err(CompileError::Unsupported("LAHF".into())),
             Op::Unsupported(m) => return Err(CompileError::Unsupported(m.clone())),

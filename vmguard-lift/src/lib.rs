@@ -168,6 +168,14 @@ pub enum RotKind {
     Ror,
 }
 
+/// String operation variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StringKind {
+    Movs,  // MOVSB/W/D/Q: [RSI] → [RDI]
+    Stos,  // STOSB/W/D/Q: RAX → [RDI]
+    Lods,  // LODSB/W/D/Q: [RSI] → RAX
+}
+
 /// Bit-counting variant: POPCNT, LZCNT, or TZCNT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitCountKind {
@@ -375,6 +383,11 @@ pub enum Op {
     /// POPCNT: ZF = (result == 0), CF=0, OF=0, SF=0, PF=0, AF=0.
     /// LZCNT/TZCNT: CF = (src == 0), ZF = (result == 0).
     BitCount { kind: BitCountKind, dst: Gpr, src: AluSrc, width: Width },
+    /// MOVS/STOS/LODS string operation at given width. When `rep` is true,
+    /// the operation repeats RCX times (decrementing RCX each step).
+    /// Direction is always forward (DF=0, per Windows x64 ABI guarantee).
+    /// RSI and/or RDI are adjusted by ±width bytes each step.
+    String { kind: StringKind, width: Width, rep: bool },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -946,6 +959,18 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Bts => lift_bittest(instr, BitTestKind::Set),
         Mnemonic::Btr => lift_bittest(instr, BitTestKind::Reset),
         Mnemonic::Btc => lift_bittest(instr, BitTestKind::Complement),
+        Mnemonic::Movsb => Op::String { kind: StringKind::Movs, width: Width::W8, rep: instr.has_rep_prefix() },
+        Mnemonic::Movsw => Op::String { kind: StringKind::Movs, width: Width::W16, rep: instr.has_rep_prefix() },
+        Mnemonic::Movsd => Op::String { kind: StringKind::Movs, width: Width::W32, rep: instr.has_rep_prefix() },
+        Mnemonic::Movsq => Op::String { kind: StringKind::Movs, width: Width::W64, rep: instr.has_rep_prefix() },
+        Mnemonic::Stosb => Op::String { kind: StringKind::Stos, width: Width::W8, rep: instr.has_rep_prefix() },
+        Mnemonic::Stosw => Op::String { kind: StringKind::Stos, width: Width::W16, rep: instr.has_rep_prefix() },
+        Mnemonic::Stosd => Op::String { kind: StringKind::Stos, width: Width::W32, rep: instr.has_rep_prefix() },
+        Mnemonic::Stosq => Op::String { kind: StringKind::Stos, width: Width::W64, rep: instr.has_rep_prefix() },
+        Mnemonic::Lodsb => Op::String { kind: StringKind::Lods, width: Width::W8, rep: instr.has_rep_prefix() },
+        Mnemonic::Lodsw => Op::String { kind: StringKind::Lods, width: Width::W16, rep: instr.has_rep_prefix() },
+        Mnemonic::Lodsd => Op::String { kind: StringKind::Lods, width: Width::W32, rep: instr.has_rep_prefix() },
+        Mnemonic::Lodsq => Op::String { kind: StringKind::Lods, width: Width::W64, rep: instr.has_rep_prefix() },
         Mnemonic::Lahf => Op::Lahf,
         Mnemonic::Ret | Mnemonic::Retf => Op::Ret,
         _ => unsupported(instr),
@@ -1425,6 +1450,33 @@ impl Machine {
                             v.trailing_zeros()
                         };
                         self.write(*dst, bit as u64);
+                    }
+                }
+                Op::String { kind, width, rep } => {
+                    let step = width.bits() as u64 / 8;
+                    let count = if *rep { self.gpr[RCX as usize] } else { 1 };
+                    for _ in 0..count {
+                        match kind {
+                            StringKind::Movs => {
+                                let v = self.load(self.gpr[RSI as usize], *width);
+                                self.store(self.gpr[RDI as usize], *width, v);
+                                self.gpr[RSI as usize] = self.gpr[RSI as usize].wrapping_add(step);
+                                self.gpr[RDI as usize] = self.gpr[RDI as usize].wrapping_add(step);
+                            }
+                            StringKind::Stos => {
+                                let v = self.gpr[RAX as usize] & width.mask();
+                                self.store(self.gpr[RDI as usize], *width, v);
+                                self.gpr[RDI as usize] = self.gpr[RDI as usize].wrapping_add(step);
+                            }
+                            StringKind::Lods => {
+                                let v = self.load(self.gpr[RSI as usize], *width);
+                                self.write(Gpr { idx: RAX, width: *width }, v);
+                                self.gpr[RSI as usize] = self.gpr[RSI as usize].wrapping_add(step);
+                            }
+                        }
+                    }
+                    if *rep {
+                        self.gpr[RCX as usize] = 0;
                     }
                 }
                 Op::Lahf => {

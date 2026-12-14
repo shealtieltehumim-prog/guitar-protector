@@ -915,8 +915,30 @@ enter_size256), each 100 trials.
 **Counts.** vmguard-lift 30 · vmguard-compile 50 · vm-core 196 ·
 protect 7.  clippy clean; Windows check passes.
 
-**Next P26 increments:** string ops (MOVS/STOS/LODS + REP),
-CPUID/RDTSC, remaining ISA gaps.
+### Increment 19 — String ops (MOVS/STOS/LODS + REP)
+
+**Lifter:** `StringKind` enum (Movs/Stos/Lods), `Op::String { kind,
+width, rep }`.  Covers MOVSB/W/D/Q, STOSB/W/D/Q, LODSB/W/D/Q with
+and without REP prefix.  Direction is always forward (DF=0, per
+Windows x64 ABI guarantee).
+
+**Machine:** Single-step or looped (RCX times) execution.  RSI/RDI
+adjusted by width bytes each step; RCX decremented to 0 for REP.
+
+**VM:** No new opcode — compiler emits LOAD/STORE/ADD loop with
+labels and JCC for the REP case.
+
+**Compiler:** `lower_string()` — straight-line for non-REP, label-based
+loop for REP (skip if RCX=0, body, decrement RCX, branch back).
+
+**Tests:** 6 new pipeline tests (movsb_single, stosb_single,
+lodsb_single, rep_movsb, rep_stosq, rep_movsq), each 100 trials.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 56 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next P26 increments:** CPUID/RDTSC, CMPS/SCAS (string compare/scan),
+remaining ISA gaps.
 
 ---
 

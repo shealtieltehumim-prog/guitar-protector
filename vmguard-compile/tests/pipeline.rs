@@ -12,7 +12,7 @@ use iced_x86::code_asm::*;
 
 use vm_core::x64vm::{Vm, VmError};
 use vmguard_compile::{compile, flag_regs, gpr_reg};
-use vmguard_lift::{lift, Machine, RBP, RBX, RDI, RSP};
+use vmguard_lift::{lift, Machine, RAX, RBP, RBX, RCX, RDI, RSI, RSP};
 
 /// Deterministic xorshift so any failure reproduces.
 struct Rng(u64);
@@ -1796,5 +1796,169 @@ fn enter_size256() {
             rng.next() & 1 != 0,
         ];
         compare_once("enter256", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// String ops (MOVS/STOS/LODS + REP)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn movsb_single() {
+    let bytes = asm(|a| {
+        a.movsb()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "MOVSB should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile movsb");
+
+    let mut rng = Rng(0xF0F0_0001);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RSI as usize] = MEM_BASE + 0x100;
+        gpr[RDI as usize] = MEM_BASE + 0x200;
+        let flags = [
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+        ];
+        compare_once("movsb", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn stosb_single() {
+    let bytes = asm(|a| {
+        a.stosb()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "STOSB should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile stosb");
+
+    let mut rng = Rng(0xF0F0_0002);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RDI as usize] = MEM_BASE + 0x200;
+        let flags = [
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+        ];
+        compare_once("stosb", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn lodsb_single() {
+    let bytes = asm(|a| {
+        a.lodsb()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "LODSB should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile lodsb");
+
+    let mut rng = Rng(0xF0F0_0003);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RSI as usize] = MEM_BASE + 0x100;
+        let flags = [
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+        ];
+        compare_once("lodsb", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn rep_movsb() {
+    // REP MOVSB: copy RCX bytes from [RSI] to [RDI]
+    let bytes = asm(|a| {
+        a.rep().movsb()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "REP MOVSB should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile rep_movsb");
+
+    let mut rng = Rng(0xF0F0_0004);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RSI as usize] = MEM_BASE + 0x100;
+        gpr[RDI as usize] = MEM_BASE + 0x400;
+        // Count 0..32 bytes — small to avoid OOB in our limited memory
+        gpr[RCX as usize] = rng.next() % 33;
+        let flags = [
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+        ];
+        compare_once("rep_movsb", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn rep_stosq() {
+    // REP STOSQ: fill RCX qwords at [RDI] with RAX
+    let bytes = asm(|a| {
+        a.rep().stosq()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "REP STOSQ should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile rep_stosq");
+
+    let mut rng = Rng(0xF0F0_0005);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RDI as usize] = MEM_BASE + 0x400;
+        // Count 0..8 qwords (0..64 bytes)
+        gpr[RCX as usize] = rng.next() % 9;
+        let flags = [
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+        ];
+        compare_once("rep_stosq", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn rep_movsq() {
+    let bytes = asm(|a| {
+        a.rep().movsq()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "REP MOVSQ should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile rep_movsq");
+
+    let mut rng = Rng(0xF0F0_0006);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RSI as usize] = MEM_BASE + 0x100;
+        gpr[RDI as usize] = MEM_BASE + 0x400;
+        gpr[RCX as usize] = rng.next() % 9;
+        let flags = [
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+        ];
+        compare_once("rep_movsq", trial, &lifted, &prog, gpr, flags, None);
     }
 }
