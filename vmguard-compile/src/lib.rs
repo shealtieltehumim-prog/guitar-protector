@@ -1375,7 +1375,7 @@ impl Compiler {
             }
             // Control flow is handled in `compile`, where the per-op label
             // table is in scope.
-            Op::Ret | Op::Jmp { .. } | Op::Jcc { .. } | Op::CallExt { .. }
+            Op::Ret | Op::Jmp { .. } | Op::Jcc { .. } | Op::Loop { .. } | Op::CallExt { .. }
             | Op::JmpExt { .. } => {
                 unreachable!("control-flow op routed to lower()")
             }
@@ -1564,6 +1564,28 @@ pub fn compile(lifted: &Lifted) -> Result<Program, CompileError> {
             Op::Jmp { target } => c.b.jmp(labels[*target]),
             Op::Jcc { cc, target } => {
                 let cond = c.eval_cc(*cc);
+                c.b.jcc(cond, labels[*target]);
+            }
+            Op::Loop { cc, target } => {
+                let cx = c.gpr[RCX as usize];
+                let one = c.imm(1);
+                let ncx = c.b.reg();
+                c.b.sub(ncx, cx, one);
+                c.b.mov(cx, ncx);
+                let cxz = c.b.reg();
+                c.b.fzero(cxz, cx, MemWidth::B8);
+                let one2 = c.imm(1);
+                let not_zero = c.b.reg();
+                c.b.sub(not_zero, one2, cxz);
+                let cond = match cc {
+                    Some(cond_cc) => {
+                        let cc_val = c.eval_cc(*cond_cc);
+                        let combined = c.b.reg();
+                        c.b.and(combined, not_zero, cc_val);
+                        combined
+                    }
+                    None => not_zero,
+                };
                 c.b.jcc(cond, labels[*target]);
             }
             Op::CallExt { target } | Op::JmpExt { target } => {

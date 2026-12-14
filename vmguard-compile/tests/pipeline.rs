@@ -2164,6 +2164,117 @@ fn xgetbv_halts_for_native() {
 }
 
 // ---------------------------------------------------------------------------
+// LOOP / LOOPE / LOOPNE
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loop_sum() {
+    // acc(rax) = sum(1..=rcx) via LOOP instead of DEC+JNZ:
+    //   xor eax,eax; L: add rax,rcx; loop L; ret
+    let bytes = asm_raw(|a| {
+        let mut l = a.create_label();
+        a.xor(eax, eax)?;
+        a.set_label(&mut l)?;
+        a.add(rax, rcx)?;
+        a.loop_(l)?;
+        a.ret()
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "LOOP should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap();
+    // Note: RCX==0 on entry to a real LOOP wraps to u64::MAX and keeps
+    // going for 2^64-1 more iterations (no pre-check, unlike REP) — not
+    // something a differential test can exercise, so it is excluded here.
+    for (trial, count) in [1u64, 2, 5, 10, 37, 100, 1000].into_iter().enumerate() {
+        let mut gpr = [0u64; 16];
+        gpr[RCX as usize] = count;
+        compare_once("loop", trial, &lifted, &prog, gpr, [false; 6], None);
+    }
+}
+
+#[test]
+fn loope_stops_on_mismatch() {
+    // LOOPE: decrement RCX, loop while RCX != 0 AND ZF == 1. Walk two
+    // buffers byte-by-byte with CMPSB, counting matched bytes into RAX.
+    //   xor eax,eax
+    //   L: cmpsb; jne end; inc eax; loope L
+    //   end: ret
+    let bytes = asm_raw(|a| {
+        let mut l = a.create_label();
+        let mut end = a.create_label();
+        a.xor(eax, eax)?;
+        a.set_label(&mut l)?;
+        a.cmpsb()?;
+        a.jne(end)?;
+        a.inc(eax)?;
+        a.loope(l)?;
+        a.set_label(&mut end)?;
+        a.ret()
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "LOOPE should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap();
+
+    let mut rng = Rng(0x100F_0001);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RSI as usize] = MEM_BASE + 0x100;
+        gpr[RDI as usize] = MEM_BASE + 0x200;
+        gpr[RCX as usize] = rng.next() % 17; // 0..16
+        // Source: ascending bytes. Dest: equal up to index 8, then a
+        // deliberate mismatch, so LOOPE must stop early for counts > 8.
+        let mut seed = vec![0u8; 0x220];
+        for i in 0..16u8 {
+            seed[0x100 + i as usize] = i + 1;
+            seed[0x200 + i as usize] = if i < 8 { i + 1 } else { 0xFF };
+        }
+        compare_once("loope", trial, &lifted, &prog, gpr, [false; 6], Some(&seed));
+    }
+}
+
+#[test]
+fn loopne_stops_on_match() {
+    // LOOPNE: decrement RCX, loop while RCX != 0 AND ZF == 0. Scan a
+    // buffer with SCASB for AL, counting steps into RDX until a match.
+    // (RDX, not RAX, is the step counter — RAX holds the fixed byte
+    // SCASB compares against, and must not change between iterations.)
+    //   xor edx,edx
+    //   L: inc edx; scasb; loopne L
+    //   ret
+    let bytes = asm_raw(|a| {
+        let mut l = a.create_label();
+        a.xor(edx, edx)?;
+        a.set_label(&mut l)?;
+        a.inc(edx)?;
+        a.scasb()?;
+        a.loopne(l)?;
+        a.ret()
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "LOOPNE should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap();
+
+    let mut rng = Rng(0x100F_0002);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RDI as usize] = MEM_BASE + 0x200;
+        gpr[RCX as usize] = rng.next() % 17; // 0..16
+        gpr[RAX as usize] = (gpr[RAX as usize] & !0xFFu64) | 0x5A; // AL to search for
+        let mut seed = vec![0u8; 0x220];
+        for i in 0..16u8 {
+            seed[0x200 + i as usize] = if i == 8 { 0x5A } else { i + 1 };
+        }
+        compare_once("loopne", trial, &lifted, &prog, gpr, [false; 6], Some(&seed));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // String compare/scan (CMPS/SCAS, REPE/REPNE)
 // ---------------------------------------------------------------------------
 

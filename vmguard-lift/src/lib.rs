@@ -361,6 +361,12 @@ pub enum Op {
     Jmp { target: usize },
     /// Conditional near jump: if `cc` holds, go to `target`, else fall through.
     Jcc { cc: Cc, target: usize },
+    /// LOOP/LOOPE/LOOPNE — decrement RCX (flags untouched by the
+    /// decrement itself), then branch to `target` if RCX != 0 and, when
+    /// `cc` is `Some`, the condition also holds (`Cc::E` for LOOPE/LOOPZ,
+    /// `Cc::Ne` for LOOPNE/LOOPNZ). Always full 64-bit RCX — no
+    /// address-size-prefix (ECX-only) support.
+    Loop { cc: Option<Cc>, target: usize },
     /// External call (VM-exit): load the target function pointer from `target`
     /// (register or memory — the IAT pattern `call [rip+disp]` uses `Mem`),
     /// exit the VM, call natively, re-enter with RAX = return value.
@@ -508,6 +514,18 @@ fn cc_of(m: Mnemonic) -> Option<Cc> {
         Mnemonic::Jnp => Cc::Np,
         _ => return None,
     })
+}
+
+/// `Some(cc)` for a LOOP-family mnemonic: `None` for plain LOOP,
+/// `Some(Some(Cc::E))` for LOOPE/LOOPZ, `Some(Some(Cc::Ne))` for
+/// LOOPNE/LOOPNZ. `None` (outer) for any other mnemonic.
+fn loop_kind(m: Mnemonic) -> Option<Option<Cc>> {
+    match m {
+        Mnemonic::Loop => Some(None),
+        Mnemonic::Loope => Some(Some(Cc::E)),
+        Mnemonic::Loopne => Some(Some(Cc::Ne)),
+        _ => None,
+    }
 }
 
 /// Map an iced `ConditionCode` (shared by Jcc/SETcc/CMOVcc) to our [`Cc`].
@@ -915,6 +933,12 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
             None => lift_jmp_ext(instr),
         };
     }
+    if let Some(cc) = loop_kind(instr.mnemonic()) {
+        return match resolve_near_target(instr, idx_of) {
+            Some(target) => Op::Loop { cc, target },
+            None => unsupported(instr),
+        };
+    }
     if instr.mnemonic() == Mnemonic::Call {
         return lift_call(instr);
     }
@@ -1252,6 +1276,16 @@ impl Machine {
                 }
                 Op::Jcc { cc, target } => {
                     if cc.eval(self) {
+                        pc = *target;
+                    } else {
+                        pc += 1;
+                    }
+                    continue;
+                }
+                Op::Loop { cc, target } => {
+                    self.gpr[RCX as usize] = self.gpr[RCX as usize].wrapping_sub(1);
+                    let take = self.gpr[RCX as usize] != 0 && cc.is_none_or(|c| c.eval(self));
+                    if take {
                         pc = *target;
                     } else {
                         pc += 1;
@@ -1616,7 +1650,7 @@ impl Machine {
                         (self.gpr[RAX as usize] & !0xFF00) | (byte << 8);
                 }
                 // Control-flow and terminators are handled by `run`.
-                Op::Jmp { .. } | Op::Jcc { .. } | Op::Ret | Op::Unsupported(_)
+                Op::Jmp { .. } | Op::Jcc { .. } | Op::Loop { .. } | Op::Ret | Op::Unsupported(_)
                 | Op::DivRem { .. } | Op::CallExt { .. } | Op::JmpExt { .. }
                 | Op::Cpuid | Op::Rdtsc { .. } | Op::Xgetbv => {
                     unreachable!("control-flow op routed to exec_simple")

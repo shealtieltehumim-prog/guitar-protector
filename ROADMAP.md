@@ -1059,6 +1059,50 @@ RDTSC/RDTSCP, PAUSE, XGETBV.**
 real-world binaries (x87 FPU / SSE / AVX are their own later
 categories, 10-13).
 
+### Increment 24 — LOOP/LOOPE/LOOPNE
+
+A gap found during the category sweep: AGENT_MANDATE 2B.4 category 5
+("Control flow") lists LOOP/LOOPcc alongside JMP/Jcc/CALL/RET, but
+only the latter three were lifted. This closes category 5.
+
+**Lifter:** `Op::Loop { cc: Option<Cc>, target: usize }` — a compound
+op (decrement RCX, then conditionally branch), the same shape as the
+existing compound ops (`Enter`, `Leave`). `cc: None` is plain LOOP;
+`Some(Cc::E)` is LOOPE/LOOPZ; `Some(Cc::Ne)` is LOOPNE/LOOPNZ — reuses
+the existing `Cc` enum and its `eval()`, since those two variants are
+exactly ZF/!ZF. Always full 64-bit RCX — no address-size-prefix
+(ECX-only) support, consistent with the project's existing 64-bit-only
+scope elsewhere. `loop_kind()` maps the three LOOP mnemonics; branch
+targets resolve to op indices via the existing `resolve_near_target()`
+used by JMP/Jcc. `Machine::run` decrements RCX unconditionally then
+takes the branch when `RCX != 0 && cc.is_none_or(|c| c.eval(self))`.
+
+**VM/Compiler:** No new opcode — `Op::Loop` is lowered in `compile()`
+right alongside `Op::Jcc` (same per-op label table), reusing the exact
+"decrement, test-for-zero, test-for-not-zero" idiom already used by
+`lower_string`'s REP-loop tail: `SUB`/`fzero`/`SUB-from-1`, then AND
+with the evaluated `cc` register when present, then `JCC`.
+
+**Tests:** 3 new pipeline tests. `loop_sum` re-runs the existing
+`branch_loop_sum` triangular-number test with LOOP instead of
+DEC+JNZ. `loope_stops_on_mismatch` and `loopne_stops_on_match` seed
+two buffers/a search byte with a deliberate mismatch/match at a fixed
+index and vary RCX, exercising both the condition-driven early exit
+and the RCX-driven exit. **Excluded on purpose:** RCX==0 entering a
+*plain* LOOP — real hardware has no pre-check there (unlike REP), so
+it wraps to `u64::MAX` and loops 2^64-1 more times; not something a
+bounded differential test can exercise. (The LOOPE/LOOPNE tests don't
+have this hazard: their own condition-driven exit — a guaranteed
+mismatch/match placed within the seeded window — always fires first,
+independent of RCX's starting value, so RCX==0 is included there.)
+
+**Counts.** vmguard-lift 30 · vmguard-compile 71 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Category 5 (Control flow) is now fully covered.** Categories 1-9 of
+AGENT_MANDATE 2B.4 are complete. Remaining: 10 (x87 FPU, large), 11
+(SSE/SSE2), 12 (AVX/AVX2, VEX), 13 (AVX-512, if needed).
+
 ---
 
 # Roadmap, honestly
