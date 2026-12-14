@@ -856,8 +856,28 @@ btc_reg), each 100 randomized trials.
 **Counts.** vmguard-lift 30 · vmguard-compile 35 · vm-core 196 ·
 protect 7.  clippy clean; Windows check passes.
 
-**Next P26 increments:** POPCNT/LZCNT/TZCNT, SHLD/SHRD,
-string ops, ENTER, remaining ISA gaps.
+### Increment 16 — POPCNT/LZCNT/TZCNT (bit counting)
+
+**Lifter:** New `BitCountKind` enum (`Pop`/`LeadZ`/`TrailZ`)
+and `Op::BitCount { kind, dst, src: AluSrc, width }`.
+
+**Machine:** Direct implementation using `count_ones()`,
+`leading_zeros()`, `trailing_zeros()`.  POPCNT clears all flags
+except ZF; LZCNT/TZCNT set CF=(src==0), ZF=(result==0).
+
+**VM:** Three new opcodes `POPCNT` (0x26), `LZCNT` (0x27),
+`TZCNT` (0x28) with Builder methods.
+
+**Compiler:** POPCNT emits VM op + clears CF/OF/SF/PF/AF to 0.
+LZCNT/TZCNT emit dedicated VM ops that set CF and ZF directly.
+
+**Tests:** 6 new pipeline tests (popcnt_reg, popcnt_reg64, lzcnt_reg,
+lzcnt_reg64, tzcnt_reg, tzcnt_reg64), each 100 trials with 20% src=0.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 41 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next P26 increments:** SHLD/SHRD, string ops, ENTER, remaining ISA gaps.
 
 ---
 

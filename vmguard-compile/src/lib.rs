@@ -28,8 +28,8 @@
 use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
 use vmguard_lift::{
-    AluKind, AluSrc, BitTestKind, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand, RAX, RDX, Rm,
-    RotKind, ShiftKind, UnKind, Width,
+    AluKind, AluSrc, BitCountKind, BitTestKind, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand,
+    RAX, RDX, Rm, RotKind, ShiftKind, UnKind, Width,
 };
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
@@ -1320,6 +1320,36 @@ impl Compiler {
                     self.b.bsr(dst_r, val, zf_reg, mw);
                 } else {
                     self.b.bsf(dst_r, val, zf_reg, mw);
+                }
+            }
+            Op::BitCount { kind, dst, src, width } => {
+                let val = self.read_alusrc(*src, *width);
+                let dst_r = self.gpr[dst.idx as usize];
+                let mw = mem_width(*width);
+                let zf_reg: Reg = ZF;
+                match kind {
+                    BitCountKind::Pop => {
+                        self.b.popcnt(dst_r, val, zf_reg, mw);
+                        let zero = self.imm(0);
+                        let cf_reg: Reg = CF;
+                        let of_reg: Reg = OF;
+                        let sf_reg: Reg = SF;
+                        let pf_reg: Reg = PF;
+                        let af_reg: Reg = AF;
+                        self.b.mov(cf_reg, zero);
+                        self.b.mov(of_reg, zero);
+                        self.b.mov(sf_reg, zero);
+                        self.b.mov(pf_reg, zero);
+                        self.b.mov(af_reg, zero);
+                    }
+                    BitCountKind::LeadZ => {
+                        let cf_reg: Reg = CF;
+                        self.b.lzcnt(dst_r, val, cf_reg, zf_reg, mw);
+                    }
+                    BitCountKind::TrailZ => {
+                        let cf_reg: Reg = CF;
+                        self.b.tzcnt(dst_r, val, cf_reg, zf_reg, mw);
+                    }
                 }
             }
             Op::Leave => {

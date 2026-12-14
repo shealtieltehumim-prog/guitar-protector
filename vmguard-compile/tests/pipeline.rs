@@ -1346,3 +1346,191 @@ fn btc_reg() {
         compare_once("btc", trial, &lifted, &prog, gpr, flags, None);
     }
 }
+
+// ── POPCNT / LZCNT / TZCNT ───────────────────────────────────────
+
+#[test]
+fn popcnt_reg() {
+    let bytes = asm(|a| {
+        a.popcnt(ecx, edx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "POPCNT should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile popcnt");
+
+    let mut rng = Rng(0xC0DE_0001);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        if trial % 5 == 0 {
+            gpr[2] = 0;
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("popcnt", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn popcnt_reg64() {
+    let bytes = asm(|a| {
+        a.popcnt(rcx, rdx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "POPCNT64 should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile popcnt64");
+
+    let mut rng = Rng(0xC0DE_0002);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        if trial % 5 == 0 {
+            gpr[2] = 0;
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("popcnt64", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn lzcnt_reg() {
+    let bytes = asm(|a| {
+        a.lzcnt(ecx, edx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "LZCNT should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile lzcnt");
+
+    let mut rng = Rng(0xC0DE_0003);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        if trial % 5 == 0 {
+            gpr[2] = 0;
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("lzcnt", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn lzcnt_reg64() {
+    let bytes = asm(|a| {
+        a.lzcnt(rcx, rdx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "LZCNT64 should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile lzcnt64");
+
+    let mut rng = Rng(0xC0DE_0004);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        if trial % 5 == 0 {
+            gpr[2] = 0;
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("lzcnt64", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn tzcnt_reg() {
+    let bytes = asm(|a| {
+        a.tzcnt(ecx, edx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "TZCNT should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile tzcnt");
+
+    let mut rng = Rng(0xC0DE_0005);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        if trial % 5 == 0 {
+            gpr[2] = 0;
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("tzcnt", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn tzcnt_reg64() {
+    let bytes = asm(|a| {
+        a.tzcnt(rcx, rdx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "TZCNT64 should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile tzcnt64");
+
+    let mut rng = Rng(0xC0DE_0006);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        if trial % 5 == 0 {
+            gpr[2] = 0;
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("tzcnt64", trial, &lifted, &prog, gpr, flags, None);
+    }
+}

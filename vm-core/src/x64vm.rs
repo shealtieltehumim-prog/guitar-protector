@@ -134,6 +134,15 @@ pub const BSF: u8 = 0x24;
 /// `BSR dst, src, width` — bit scan reverse: dst = (width_bits-1) - leading_zeros.
 /// Same zero semantics as BSF.
 pub const BSR: u8 = 0x25;
+/// `POPCNT dst, src, zf, width` — population count: dst = popcount(src).
+/// zf_reg = 1 if result==0, else 0.
+pub const POPCNT: u8 = 0x26;
+/// `LZCNT dst, src, cf, zf, width` — leading zero count within `width` bits.
+/// cf_reg = 1 if src==0; zf_reg = 1 if result==0.
+pub const LZCNT: u8 = 0x27;
+/// `TZCNT dst, src, cf, zf, width` — trailing zero count within `width` bits.
+/// cf_reg = 1 if src==0; zf_reg = 1 if result==0.
+pub const TZCNT: u8 = 0x28;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,6 +389,29 @@ impl Builder {
         self.u8(BSR);
         self.r(dst);
         self.r(src);
+        self.r(zf);
+        self.u8(width as u8);
+    }
+    pub fn popcnt(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
+        self.u8(POPCNT);
+        self.r(dst);
+        self.r(src);
+        self.r(zf);
+        self.u8(width as u8);
+    }
+    pub fn lzcnt(&mut self, dst: Reg, src: Reg, cf: Reg, zf: Reg, width: MemWidth) {
+        self.u8(LZCNT);
+        self.r(dst);
+        self.r(src);
+        self.r(cf);
+        self.r(zf);
+        self.u8(width as u8);
+    }
+    pub fn tzcnt(&mut self, dst: Reg, src: Reg, cf: Reg, zf: Reg, width: MemWidth) {
+        self.u8(TZCNT);
+        self.r(dst);
+        self.r(src);
+        self.r(cf);
         self.r(zf);
         self.u8(width as u8);
     }
@@ -1077,6 +1109,50 @@ impl Vm {
                         self.set(zf, 0)?;
                         self.set(dst, 63 - masked.leading_zeros() as u64)?;
                     }
+                }
+                POPCNT => {
+                    let dst = c.reg()?;
+                    let src_val = self.get(c.reg()?)?;
+                    let zf = c.reg()?;
+                    let w = c.width()?;
+                    let masked = src_val & wmask(w);
+                    let result = masked.count_ones() as u64;
+                    self.set(dst, result)?;
+                    self.set(zf, if result == 0 { 1 } else { 0 })?;
+                }
+                LZCNT => {
+                    let dst = c.reg()?;
+                    let src_val = self.get(c.reg()?)?;
+                    let cf = c.reg()?;
+                    let zf = c.reg()?;
+                    let w = c.width()?;
+                    let masked = src_val & wmask(w);
+                    let wb = wbits(w);
+                    let result = if masked == 0 {
+                        wb as u64
+                    } else {
+                        (masked.leading_zeros() - (64 - wb)) as u64
+                    };
+                    self.set(dst, result)?;
+                    self.set(cf, if masked == 0 { 1 } else { 0 })?;
+                    self.set(zf, if result == 0 { 1 } else { 0 })?;
+                }
+                TZCNT => {
+                    let dst = c.reg()?;
+                    let src_val = self.get(c.reg()?)?;
+                    let cf = c.reg()?;
+                    let zf = c.reg()?;
+                    let w = c.width()?;
+                    let masked = src_val & wmask(w);
+                    let wb = wbits(w);
+                    let result = if masked == 0 {
+                        wb as u64
+                    } else {
+                        masked.trailing_zeros() as u64
+                    };
+                    self.set(dst, result)?;
+                    self.set(cf, if masked == 0 { 1 } else { 0 })?;
+                    self.set(zf, if result == 0 { 1 } else { 0 })?;
                 }
                 other => return Err(VmError::BadOpcode(other)),
             }

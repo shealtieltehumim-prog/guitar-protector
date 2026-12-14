@@ -168,6 +168,14 @@ pub enum RotKind {
     Ror,
 }
 
+/// Bit-counting variant: POPCNT, LZCNT, or TZCNT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitCountKind {
+    Pop,    // POPCNT
+    LeadZ,  // LZCNT
+    TrailZ, // TZCNT
+}
+
 /// Bit-test side effect: what to do with the tested bit after copying it to CF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitTestKind {
@@ -355,6 +363,10 @@ pub enum Op {
     /// `Set` (BTS), `Reset` (BTR), `Complement` (BTC).
     /// SF/ZF/AF/PF/OF are undefined after execution.
     BitTest { kind: BitTestKind, dst: Gpr, idx: Operand },
+    /// POPCNT/LZCNT/TZCNT: count bits in `src`.
+    /// POPCNT: ZF = (result == 0), CF=0, OF=0, SF=0, PF=0, AF=0.
+    /// LZCNT/TZCNT: CF = (src == 0), ZF = (result == 0).
+    BitCount { kind: BitCountKind, dst: Gpr, src: AluSrc, width: Width },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -769,6 +781,25 @@ fn lift_bittest(instr: &Instruction, kind: BitTestKind) -> Op {
     Op::BitTest { kind, dst, idx }
 }
 
+fn lift_bitcount(instr: &Instruction, kind: BitCountKind) -> Op {
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let src = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) if g.width == dst.width => AluSrc::Reg(g),
+            _ => return unsupported(instr),
+        },
+        OpKind::Memory => match mem_ref(instr) {
+            Some(m) => AluSrc::Mem(m),
+            None => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    Op::BitCount { kind, dst, src, width: dst.width }
+}
+
 fn lift_bitscan(instr: &Instruction, reverse: bool) -> Op {
     let dst = match dst_reg(instr) {
         Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
@@ -870,6 +901,9 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Leave => Op::Leave,
         Mnemonic::Bsf => lift_bitscan(instr, false),
         Mnemonic::Bsr => lift_bitscan(instr, true),
+        Mnemonic::Popcnt => lift_bitcount(instr, BitCountKind::Pop),
+        Mnemonic::Lzcnt => lift_bitcount(instr, BitCountKind::LeadZ),
+        Mnemonic::Tzcnt => lift_bitcount(instr, BitCountKind::TrailZ),
         Mnemonic::Bt => lift_bittest(instr, BitTestKind::None),
         Mnemonic::Bts => lift_bittest(instr, BitTestKind::Set),
         Mnemonic::Btr => lift_bittest(instr, BitTestKind::Reset),
@@ -1266,6 +1300,35 @@ impl Machine {
                     let (va, vb) = (self.read(*a), self.read(*b));
                     self.write(*a, vb);
                     self.write(*b, va);
+                }
+                Op::BitCount { kind, dst, src, width } => {
+                    let v = self.read_alusrc(*src, *width) & width.mask();
+                    let result = match kind {
+                        BitCountKind::Pop => v.count_ones() as u64,
+                        BitCountKind::LeadZ => {
+                            if v == 0 { width.bits() as u64 }
+                            else { (v.leading_zeros() - (64 - width.bits())) as u64 }
+                        }
+                        BitCountKind::TrailZ => {
+                            if v == 0 { width.bits() as u64 }
+                            else { v.trailing_zeros() as u64 }
+                        }
+                    };
+                    self.write(*dst, result);
+                    match kind {
+                        BitCountKind::Pop => {
+                            self.zf = result == 0;
+                            self.cf = false;
+                            self.of = false;
+                            self.sf = false;
+                            self.pf = false;
+                            self.af = false;
+                        }
+                        BitCountKind::LeadZ | BitCountKind::TrailZ => {
+                            self.cf = v == 0;
+                            self.zf = result == 0;
+                        }
+                    }
                 }
                 Op::BitTest { kind, dst, idx } => {
                     let w = dst.width;
