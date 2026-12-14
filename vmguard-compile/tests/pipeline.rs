@@ -1707,3 +1707,94 @@ fn shrd_reg64() {
         compare_once("shrd64", trial, &lifted, &prog, gpr, flags, None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// ENTER instruction (stack frame)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn enter_size0() {
+    let bytes = asm(|a| {
+        a.enter(0i32, 0i32)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "ENTER 0,0 should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile enter_size0");
+
+    let mut rng = Rng(0xE0E0_0001);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RSP as usize] = MEM_BASE + 0x800;
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("enter0", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn enter_size32() {
+    let bytes = asm(|a| {
+        a.enter(0x20i32, 0i32)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "ENTER 32,0 should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile enter_size32");
+
+    let mut rng = Rng(0xE0E0_0002);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RSP as usize] = MEM_BASE + 0x800;
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("enter32", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn enter_size256() {
+    let bytes = asm(|a| {
+        a.enter(0x100i32, 0i32)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "ENTER 256,0 should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile enter_size256");
+
+    let mut rng = Rng(0xE0E0_0003);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RSP as usize] = MEM_BASE + 0x800;
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("enter256", trial, &lifted, &prog, gpr, flags, None);
+    }
+}

@@ -354,6 +354,9 @@ pub enum Op {
     JmpExt { target: AluSrc },
     /// `leave` = `mov rsp, rbp; pop rbp`. Single op to preserve 1:1 mapping.
     Leave,
+    /// `enter size, 0` = `push rbp; mov rbp, rsp; sub rsp, size`.
+    /// Nesting level > 0 is unsupported (extremely rare in modern x64 code).
+    Enter { size: u16 },
     /// SHLD/SHRD: double-precision shift. `dst` is shifted by `count` positions,
     /// filling with bits from `src`. Count is masked to `width.bits()` (mod 32/64).
     /// If the masked count is 0, no change and no flags modified.
@@ -924,6 +927,14 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
             _ => unsupported(instr),
         },
         Mnemonic::Leave => Op::Leave,
+        Mnemonic::Enter => {
+            let level = instr.immediate8_2nd();
+            if level == 0 {
+                Op::Enter { size: instr.immediate16() }
+            } else {
+                unsupported(instr)
+            }
+        }
         Mnemonic::Bsf => lift_bitscan(instr, false),
         Mnemonic::Bsr => lift_bitscan(instr, true),
         Mnemonic::Shld => lift_shiftdouble(instr, false),
@@ -1274,6 +1285,12 @@ impl Machine {
                     let sp = self.gpr[RSP as usize];
                     self.gpr[RBP as usize] = self.load(sp, Width::W64);
                     self.gpr[RSP as usize] = sp.wrapping_add(8);
+                }
+                Op::Enter { size } => {
+                    self.gpr[RSP as usize] = self.gpr[RSP as usize].wrapping_sub(8);
+                    self.store(self.gpr[RSP as usize], Width::W64, self.gpr[RBP as usize]);
+                    self.gpr[RBP as usize] = self.gpr[RSP as usize];
+                    self.gpr[RSP as usize] = self.gpr[RSP as usize].wrapping_sub(*size as u64);
                 }
                 Op::Lea { dst, mem } => {
                     let addr = self.ea(mem);

@@ -897,7 +897,25 @@ shld_reg64, shrd_reg64), each 100 trials with varied counts including 0.
 **Counts.** vmguard-lift 30 · vmguard-compile 47 · vm-core 196 ·
 protect 7.  clippy clean; Windows check passes.
 
-**Next P26 increments:** string ops (MOVS/STOS/LODS + REP), ENTER,
+### Increment 18 — ENTER (stack frame setup)
+
+**Lifter:** `Op::Enter { size: u16 }` — only nesting level 0 (the
+common case in modern x64 code); level > 0 falls to Unsupported.
+
+**Machine:** `push rbp; mov rbp, rsp; sub rsp, size`.  No flags.
+
+**VM:** No new opcode — compiler emits existing SUB/MOV/STORE.
+
+**Compiler:** Direct sequence: decrement RSP, store RBP, mov BP←SP,
+subtract size.
+
+**Tests:** 3 new pipeline tests (enter_size0, enter_size32,
+enter_size256), each 100 trials.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 50 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next P26 increments:** string ops (MOVS/STOS/LODS + REP),
 CPUID/RDTSC, remaining ISA gaps.
 
 ---

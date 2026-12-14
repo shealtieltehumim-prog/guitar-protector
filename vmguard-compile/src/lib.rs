@@ -1383,6 +1383,22 @@ impl Compiler {
                 self.b.mov(sp, nsp);
                 self.b.mov(bp, v); // rbp = popped value
             }
+            Op::Enter { size } => {
+                let bp = self.gpr[5]; // RBP
+                let sp = self.gpr[4]; // RSP
+                let eight = self.imm(8);
+                let nsp = self.b.reg();
+                self.b.sub(nsp, sp, eight);
+                self.b.mov(sp, nsp);
+                self.b.store(nsp, bp, MemWidth::B8);
+                self.b.mov(bp, sp);
+                if *size > 0 {
+                    let sz = self.imm(*size as u64);
+                    let nsp2 = self.b.reg();
+                    self.b.sub(nsp2, sp, sz);
+                    self.b.mov(sp, nsp2);
+                }
+            }
             Op::Lahf => return Err(CompileError::Unsupported("LAHF".into())),
             Op::Unsupported(m) => return Err(CompileError::Unsupported(m.clone())),
         }
