@@ -168,6 +168,19 @@ pub enum RotKind {
     Ror,
 }
 
+/// Bit-test side effect: what to do with the tested bit after copying it to CF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitTestKind {
+    /// BT — test only, no modification.
+    None,
+    /// BTS — set the bit.
+    Set,
+    /// BTR — reset (clear) the bit.
+    Reset,
+    /// BTC — complement (toggle) the bit.
+    Complement,
+}
+
 /// Branch condition, evaluated from the flags. Names follow the Intel `Jcc`
 /// conditions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,6 +350,11 @@ pub enum Op {
     /// from MSB). Sets ZF=1 if src==0 (dst unchanged); otherwise ZF=0 and
     /// dst = bit index. Other flags undefined.
     BitScan { reverse: bool, dst: Gpr, src: AluSrc, width: Width },
+    /// BT/BTS/BTR/BTC: test bit `idx` of `dst`, copying it to CF. `kind`
+    /// determines the side effect on the tested bit: `None` (BT),
+    /// `Set` (BTS), `Reset` (BTR), `Complement` (BTC).
+    /// SF/ZF/AF/PF/OF are undefined after execution.
+    BitTest { kind: BitTestKind, dst: Gpr, idx: Operand },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -735,6 +753,22 @@ fn lift_call(instr: &Instruction) -> Op {
     }
 }
 
+fn lift_bittest(instr: &Instruction, kind: BitTestKind) -> Op {
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let idx = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) => Operand::Reg(g),
+            _ => return unsupported(instr),
+        },
+        OpKind::Immediate8 => Operand::Imm(instr.immediate(1) as u64),
+        _ => return unsupported(instr),
+    };
+    Op::BitTest { kind, dst, idx }
+}
+
 fn lift_bitscan(instr: &Instruction, reverse: bool) -> Op {
     let dst = match dst_reg(instr) {
         Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
@@ -836,6 +870,10 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Leave => Op::Leave,
         Mnemonic::Bsf => lift_bitscan(instr, false),
         Mnemonic::Bsr => lift_bitscan(instr, true),
+        Mnemonic::Bt => lift_bittest(instr, BitTestKind::None),
+        Mnemonic::Bts => lift_bittest(instr, BitTestKind::Set),
+        Mnemonic::Btr => lift_bittest(instr, BitTestKind::Reset),
+        Mnemonic::Btc => lift_bittest(instr, BitTestKind::Complement),
         Mnemonic::Lahf => Op::Lahf,
         Mnemonic::Ret | Mnemonic::Retf => Op::Ret,
         _ => unsupported(instr),
@@ -1228,6 +1266,18 @@ impl Machine {
                     let (va, vb) = (self.read(*a), self.read(*b));
                     self.write(*a, vb);
                     self.write(*b, va);
+                }
+                Op::BitTest { kind, dst, idx } => {
+                    let w = dst.width;
+                    let bit_idx = (self.operand(*idx, w) % (w.bits() as u64)) as u32;
+                    let val = self.read(*dst);
+                    self.cf = (val >> bit_idx) & 1 != 0;
+                    match kind {
+                        BitTestKind::None => {}
+                        BitTestKind::Set => self.write(*dst, val | (1u64 << bit_idx)),
+                        BitTestKind::Reset => self.write(*dst, val & !(1u64 << bit_idx)),
+                        BitTestKind::Complement => self.write(*dst, val ^ (1u64 << bit_idx)),
+                    }
                 }
                 Op::BitScan { reverse, dst, src, width } => {
                     let v = self.read_alusrc(*src, *width) & width.mask();

@@ -1204,3 +1204,145 @@ fn bsr_reg64() {
         compare_once("bsr64", trial, &lifted, &prog, gpr, flags, None);
     }
 }
+
+// ── BT / BTS / BTR / BTC ─────────────────────────────────────────
+
+#[test]
+fn bt_reg() {
+    let bytes = asm(|a| {
+        a.bt(edx, ecx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "BT should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile bt");
+
+    let mut rng = Rng(0xBEEF_0001);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("bt", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn bt_imm() {
+    let bytes = asm(|a| {
+        a.bt(edx, 7i32)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "BT imm should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile bt_imm");
+
+    let mut rng = Rng(0xBEEF_0002);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("bt_imm", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn bts_reg() {
+    let bytes = asm(|a| {
+        a.bts(edx, ecx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "BTS should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile bts");
+
+    let mut rng = Rng(0xBEEF_0003);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("bts", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn btr_reg() {
+    let bytes = asm(|a| {
+        a.btr(edx, ecx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "BTR should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile btr");
+
+    let mut rng = Rng(0xBEEF_0004);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("btr", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn btc_reg() {
+    let bytes = asm(|a| {
+        a.btc(edx, ecx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "BTC should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile btc");
+
+    let mut rng = Rng(0xBEEF_0005);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("btc", trial, &lifted, &prog, gpr, flags, None);
+    }
+}

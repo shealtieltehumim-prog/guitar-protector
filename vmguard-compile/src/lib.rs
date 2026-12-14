@@ -28,8 +28,8 @@
 use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
 use vmguard_lift::{
-    AluKind, AluSrc, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand, RAX, RDX, Rm, RotKind,
-    ShiftKind, UnKind, Width,
+    AluKind, AluSrc, BitTestKind, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand, RAX, RDX, Rm,
+    RotKind, ShiftKind, UnKind, Width,
 };
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
@@ -1263,6 +1263,53 @@ impl Compiler {
             Op::Ret | Op::Jmp { .. } | Op::Jcc { .. } | Op::CallExt { .. }
             | Op::JmpExt { .. } => {
                 unreachable!("control-flow op routed to lower()")
+            }
+            Op::BitTest { kind, dst, idx } => {
+                let w = dst.width;
+                let val = self.read_gpr(*dst, w);
+                let bit_idx = match idx {
+                    Operand::Reg(g) => {
+                        let raw = self.read_gpr(*g, w);
+                        let modmask = self.imm((w.bits() as u64) - 1);
+                        let r = self.b.reg();
+                        self.b.and(r, raw, modmask);
+                        r
+                    }
+                    Operand::Imm(v) => self.imm(*v % (w.bits() as u64)),
+                };
+                let shifted = self.b.reg();
+                self.b.shr(shifted, val, bit_idx, mem_width(w));
+                let one = self.imm(1);
+                let cf_val = self.b.reg();
+                self.b.and(cf_val, shifted, one);
+                let cf_reg: Reg = CF;
+                self.b.mov(cf_reg, cf_val);
+                match kind {
+                    BitTestKind::None => {}
+                    BitTestKind::Set => {
+                        let bit = self.b.reg();
+                        self.b.shl(bit, one, bit_idx, mem_width(w));
+                        let result = self.b.reg();
+                        self.b.or(result, val, bit);
+                        self.write_gpr(*dst, w, result);
+                    }
+                    BitTestKind::Reset => {
+                        let bit = self.b.reg();
+                        self.b.shl(bit, one, bit_idx, mem_width(w));
+                        let not_bit = self.b.reg();
+                        self.b.not(not_bit, bit);
+                        let result = self.b.reg();
+                        self.b.and(result, val, not_bit);
+                        self.write_gpr(*dst, w, result);
+                    }
+                    BitTestKind::Complement => {
+                        let bit = self.b.reg();
+                        self.b.shl(bit, one, bit_idx, mem_width(w));
+                        let result = self.b.reg();
+                        self.b.xor(result, val, bit);
+                        self.write_gpr(*dst, w, result);
+                    }
+                }
             }
             Op::BitScan { reverse, dst, src, width } => {
                 let val = self.read_alusrc(*src, *width);

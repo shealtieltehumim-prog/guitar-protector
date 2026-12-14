@@ -835,8 +835,29 @@ each 100 randomized trials, with half src=0 to exercise ZF path.
 **Counts.** vmguard-lift 30 · vmguard-compile 30 · vm-core 196 ·
 protect 7.  clippy clean; Windows check passes.
 
-**Next P26 increments:** BT/BTS/BTR/BTC, POPCNT/LZCNT/TZCNT, SHLD/SHRD,
-string ops, remaining ISA gaps.
+### Increment 15 — BT/BTS/BTR/BTC (bit test family)
+
+**Lifter:** New `BitTestKind` enum (`None`/`Set`/`Reset`/`Complement`)
+and `Op::BitTest { kind, dst: Gpr, idx: Operand }`.  Supports both
+register and immediate index operands.
+
+**Machine:** Extracts CF = bit at `(idx % width_bits)`, then modifies
+the destination bit according to kind (set/reset/complement/none).
+
+**VM:** No new opcodes — compiler decomposes to SHR+AND for CF,
+then SHL+OR/AND/XOR for modifications using existing primitives.
+
+**Compiler:** Lowers to SHR→AND→MOV(CF) for the test, plus
+SHL→OR (BTS) / SHL→NOT→AND (BTR) / SHL→XOR (BTC) for mutation.
+
+**Tests:** 5 new pipeline tests (bt_reg, bt_imm, bts_reg, btr_reg,
+btc_reg), each 100 randomized trials.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 35 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next P26 increments:** POPCNT/LZCNT/TZCNT, SHLD/SHRD,
+string ops, ENTER, remaining ISA gaps.
 
 ---
 
