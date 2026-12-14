@@ -1468,6 +1468,18 @@ impl Compiler {
             Op::String { kind, width, rep } => {
                 self.lower_string(*kind, *width, *rep);
             }
+            Op::Nop | Op::Cld => {}
+            Op::SignExtendAx { dst_width } => {
+                let sw = match dst_width {
+                    Width::W16 => Width::W8,
+                    Width::W32 => Width::W16,
+                    Width::W64 => Width::W32,
+                    Width::W8 => unreachable!(),
+                };
+                let val = self.read_gpr(Gpr { idx: RAX, width: sw }, sw);
+                let ext = self.extend(val, sw, true);
+                self.write_gpr(Gpr { idx: RAX, width: *dst_width }, *dst_width, ext);
+            }
             Op::Lahf => return Err(CompileError::Unsupported("LAHF".into())),
             Op::Unsupported(m) => return Err(CompileError::Unsupported(m.clone())),
         }

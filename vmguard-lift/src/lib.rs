@@ -388,6 +388,13 @@ pub enum Op {
     /// Direction is always forward (DF=0, per Windows x64 ABI guarantee).
     /// RSI and/or RDI are adjusted by ±width bytes each step.
     String { kind: StringKind, width: Width, rep: bool },
+    /// NOP — no operation. Preserves 1:1 mapping for padding instructions.
+    Nop,
+    /// CLD — clear direction flag. No-op in our model (DF is always 0).
+    Cld,
+    /// CBW/CWDE/CDQE — sign-extend accumulator.
+    /// CBW: AL → AX, CWDE: AX → EAX, CDQE: EAX → RAX. No flags.
+    SignExtendAx { dst_width: Width },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -971,6 +978,11 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Lodsw => Op::String { kind: StringKind::Lods, width: Width::W16, rep: instr.has_rep_prefix() },
         Mnemonic::Lodsd => Op::String { kind: StringKind::Lods, width: Width::W32, rep: instr.has_rep_prefix() },
         Mnemonic::Lodsq => Op::String { kind: StringKind::Lods, width: Width::W64, rep: instr.has_rep_prefix() },
+        Mnemonic::Nop => Op::Nop,
+        Mnemonic::Cld => Op::Cld,
+        Mnemonic::Cbw => Op::SignExtendAx { dst_width: Width::W16 },
+        Mnemonic::Cwde => Op::SignExtendAx { dst_width: Width::W32 },
+        Mnemonic::Cdqe => Op::SignExtendAx { dst_width: Width::W64 },
         Mnemonic::Lahf => Op::Lahf,
         Mnemonic::Ret | Mnemonic::Retf => Op::Ret,
         _ => unsupported(instr),
@@ -1478,6 +1490,23 @@ impl Machine {
                     if *rep {
                         self.gpr[RCX as usize] = 0;
                     }
+                }
+                Op::Nop | Op::Cld => {}
+                Op::SignExtendAx { dst_width } => {
+                    let src_width = match dst_width {
+                        Width::W16 => Width::W8,
+                        Width::W32 => Width::W16,
+                        Width::W64 => Width::W32,
+                        Width::W8 => unreachable!(),
+                    };
+                    let val = self.gpr[RAX as usize] & src_width.mask();
+                    let sign = val & src_width.sign_bit();
+                    let extended = if sign != 0 {
+                        val | !src_width.mask()
+                    } else {
+                        val
+                    } & dst_width.mask();
+                    self.write(Gpr { idx: RAX, width: *dst_width }, extended);
                 }
                 Op::Lahf => {
                     let byte = (self.sf as u64) << 7

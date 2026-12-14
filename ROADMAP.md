@@ -940,6 +940,30 @@ protect 7.  clippy clean; Windows check passes.
 **Next P26 increments:** CPUID/RDTSC, CMPS/SCAS (string compare/scan),
 remaining ISA gaps.
 
+### Increment 20 — Misc simple instructions (NOP/CLD/CBW/CWDE/CDQE)
+
+**Lifter:** `Op::Nop`, `Op::Cld`, `Op::SignExtendAx { dst_width }`.
+NOP dispatched from `Mnemonic::Nop`, CLD from `Mnemonic::Cld`,
+CBW/CWDE/CDQE from their respective mnemonics (W16/W32/W64).
+
+**Machine:** NOP and CLD are no-ops (DF always 0 per Win64 ABI).
+SignExtendAx reads the lower half of RAX at the source width and
+sign-extends to the destination width.
+
+**VM:** No new opcode — compiler uses existing sign-extend helper.
+
+**Compiler:** NOP/CLD emit nothing.  SignExtendAx reads RAX at source
+width, calls `self.extend(val, sw, true)`, writes RAX at dest width.
+
+**Tests:** 3 new pipeline tests (nop_passthrough, cdqe_sign_extend,
+cwde_sign_extend), each 100 trials.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 59 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next P26 increments:** CMPS/SCAS (string compare/scan with
+REPE/REPNE), CPUID/RDTSC, remaining ISA gaps.
+
 ---
 
 # Roadmap, honestly

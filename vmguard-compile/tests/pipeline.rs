@@ -1962,3 +1962,90 @@ fn rep_movsq() {
         compare_once("rep_movsq", trial, &lifted, &prog, gpr, flags, None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Misc simple instructions (NOP, CLD, CBW/CWDE/CDQE)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nop_passthrough() {
+    let bytes = asm(|a| {
+        a.nop()?;
+        a.nop()?;
+        a.add(eax, ebx)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "NOP+ADD should lift");
+    let prog = compile(&lifted).expect("compile nop");
+
+    let mut rng = Rng(0xAAAA_0001);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next() & 0xFFFF_FFFF;
+        }
+        let flags = [
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+        ];
+        compare_once("nop", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn cdqe_sign_extend() {
+    // CDQE: sign-extend EAX → RAX
+    let bytes = asm(|a| {
+        a.cdqe()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "CDQE should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile cdqe");
+
+    let mut rng = Rng(0xAAAA_0002);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        // 50% chance of negative EAX (high bit set in lower 32)
+        if trial % 2 == 0 {
+            gpr[RAX as usize] = (gpr[RAX as usize] & 0xFFFF_FFFF) | 0x8000_0000;
+        }
+        let flags = [
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+        ];
+        compare_once("cdqe", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn cwde_sign_extend() {
+    // CWDE: sign-extend AX → EAX (zero-extends to RAX)
+    let bytes = asm(|a| {
+        a.cwde()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "CWDE should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile cwde");
+
+    let mut rng = Rng(0xAAAA_0003);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        if trial % 2 == 0 {
+            gpr[RAX as usize] = (gpr[RAX as usize] & 0xFFFF) | 0x8000;
+        }
+        let flags = [
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+        ];
+        compare_once("cwde", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
