@@ -2143,6 +2143,26 @@ fn rdtscp_halts_for_native() {
     assert_eq!(res, Err(VmError::RdtscNative(true)), "VM should halt with RdtscNative(true)");
 }
 
+#[test]
+fn xgetbv_halts_for_native() {
+    let bytes = asm(|a| {
+        a.xgetbv()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "XGETBV should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile xgetbv");
+
+    let mut m = Machine::new();
+    let finished = m.run(&lifted.ops);
+    assert!(!finished, "Machine should halt on Xgetbv");
+    assert!(m.xgetbv_exit, "Machine.xgetbv_exit");
+
+    let mut vm = Vm::new(prog.n_regs);
+    let res = vm.run(&prog);
+    assert_eq!(res, Err(VmError::XgetbvNative), "VM should halt with XgetbvNative");
+}
+
 // ---------------------------------------------------------------------------
 // String compare/scan (CMPS/SCAS, REPE/REPNE)
 // ---------------------------------------------------------------------------

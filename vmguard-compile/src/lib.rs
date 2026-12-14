@@ -1524,6 +1524,9 @@ impl Compiler {
             Op::Rdtsc { with_pid } => {
                 self.b.rdtsc_native(*with_pid);
             }
+            Op::Xgetbv => {
+                self.b.xgetbv_native();
+            }
             Op::SignExtendAx { dst_width } => {
                 let sw = match dst_width {
                     Width::W16 => Width::W8,

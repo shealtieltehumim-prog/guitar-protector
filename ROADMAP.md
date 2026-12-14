@@ -1037,6 +1037,28 @@ protect 7.  clippy clean; Windows check passes.
 **Next P26 increments:** remaining category-9 misc (XGETBV), then
 sweep for any other ISA gaps surfaced by real-world binaries.
 
+### Increment 23 — XGETBV (native VM-exit)
+
+Closes out AGENT_MANDATE 2B.4 category 9 ("Misc"). XGETBV reads the
+XCR register named by ECX into EDX:EAX — again real processor/OS
+state a pure bytecode VM cannot compute, so it follows the exact
+CPUID/RDTSC VM-exit shape: `Op::Xgetbv` in the lifter, a
+`xgetbv_exit: bool` flag on `Machine`, a new `XGETBV` (0x2D) VM
+opcode, and `VmError::XgetbvNative`.
+
+**Tests:** 1 new pipeline test (`xgetbv_halts_for_native`), same
+halt-signal-matches pattern as the CPUID/RDTSC tests.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 68 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Category 9 (Misc) is now fully covered: NOP, SETcc (inc4), CPUID,
+RDTSC/RDTSCP, PAUSE, XGETBV.**
+
+**Next P26 increments:** sweep for any other ISA gaps surfaced by
+real-world binaries (x87 FPU / SSE / AVX are their own later
+categories, 10-13).
+
 ---
 
 # Roadmap, honestly

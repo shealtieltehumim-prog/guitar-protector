@@ -157,6 +157,10 @@ pub const CPUID: u8 = 0x2B;
 /// The outer stub executes the real `rdtsc`/`rdtscp`, writes EDX:EAX (and
 /// ECX when `with_pid`) back, and re-enters the VM.
 pub const RDTSC: u8 = 0x2C;
+/// `XGETBV` — halt execution with `VmError::XgetbvNative`. The outer stub
+/// reads ECX, executes the real `xgetbv`, writes EDX:EAX back, and
+/// re-enters the VM.
+pub const XGETBV: u8 = 0x2D;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,6 +402,9 @@ impl Builder {
     pub fn rdtsc_native(&mut self, with_pid: bool) {
         self.u8(RDTSC);
         self.u8(with_pid as u8);
+    }
+    pub fn xgetbv_native(&mut self) {
+        self.u8(XGETBV);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -769,6 +776,10 @@ pub enum VmError {
     /// RDTSCP). The outer stub should execute the real instruction, write
     /// EDX:EAX (and ECX for RDTSCP) back, and re-enter the VM.
     RdtscNative(bool),
+    /// The bytecode executed an `XGETBV` instruction. The outer stub should
+    /// read ECX, execute the real `xgetbv`, write EDX:EAX back, and
+    /// re-enter the VM.
+    XgetbvNative,
 }
 
 impl std::fmt::Display for VmError {
@@ -784,6 +795,7 @@ impl std::fmt::Display for VmError {
             VmError::JmpNative(a) => write!(f, "jmp native 0x{a:016X}"),
             VmError::CpuidNative => write!(f, "cpuid native"),
             VmError::RdtscNative(p) => write!(f, "rdtsc{} native", if *p { "p" } else { "" }),
+            VmError::XgetbvNative => write!(f, "xgetbv native"),
         }
     }
 }
@@ -1141,6 +1153,9 @@ impl Vm {
                 RDTSC => {
                     let with_pid = c.u8()? != 0;
                     return Err(VmError::RdtscNative(with_pid));
+                }
+                XGETBV => {
+                    return Err(VmError::XgetbvNative);
                 }
                 BSF => {
                     let dst = c.reg()?;

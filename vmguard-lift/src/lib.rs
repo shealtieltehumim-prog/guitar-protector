@@ -416,6 +416,9 @@ pub enum Op {
     /// RDTSCP (`with_pid: true`) additionally writes ECX = IA32_TSC_AUX.
     /// Halts execution for the native stub, same as `Cpuid`.
     Rdtsc { with_pid: bool },
+    /// XGETBV — reads the XCR specified by ECX into EDX:EAX. Halts
+    /// execution for the native stub, same as `Cpuid`.
+    Xgetbv,
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1027,6 +1030,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Cpuid => Op::Cpuid,
         Mnemonic::Rdtsc => Op::Rdtsc { with_pid: false },
         Mnemonic::Rdtscp => Op::Rdtsc { with_pid: true },
+        Mnemonic::Xgetbv => Op::Xgetbv,
         Mnemonic::Ret | Mnemonic::Retf => Op::Ret,
         _ => unsupported(instr),
     }
@@ -1131,6 +1135,8 @@ pub struct Machine {
     pub cpuid_exit: bool,
     /// Set by `Rdtsc` before halting: `Some(with_pid)`.
     pub rdtsc_exit: Option<bool>,
+    /// Set by `Xgetbv` before halting: always `true` when it fired.
+    pub xgetbv_exit: bool,
 }
 
 impl Machine {
@@ -1275,6 +1281,10 @@ impl Machine {
                 }
                 Op::Rdtsc { with_pid } => {
                     self.rdtsc_exit = Some(*with_pid);
+                    return false;
+                }
+                Op::Xgetbv => {
+                    self.xgetbv_exit = true;
                     return false;
                 }
                 op => self.exec_simple(op),
@@ -1608,7 +1618,7 @@ impl Machine {
                 // Control-flow and terminators are handled by `run`.
                 Op::Jmp { .. } | Op::Jcc { .. } | Op::Ret | Op::Unsupported(_)
                 | Op::DivRem { .. } | Op::CallExt { .. } | Op::JmpExt { .. }
-                | Op::Cpuid | Op::Rdtsc { .. } => {
+                | Op::Cpuid | Op::Rdtsc { .. } | Op::Xgetbv => {
                     unreachable!("control-flow op routed to exec_simple")
                 }
             }
