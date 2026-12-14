@@ -29,7 +29,7 @@ use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
 use vmguard_lift::{
     AluKind, AluSrc, BitCountKind, BitTestKind, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand,
-    RAX, RCX, RDI, RDX, RSI, Rm, RotKind, ShiftKind, StringKind, UnKind, Width,
+    RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind, StringKind, UnKind, Width,
 };
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
@@ -201,6 +201,16 @@ impl Compiler {
         self.b.fzero(ZF, res, w);
         self.b.fsign(SF, res, w);
         self.b.fparity(PF, res);
+    }
+
+    fn lower_sub_flags(&mut self, a: Reg, b: Reg, width: Width) {
+        let w = mem_width(width);
+        let res = self.b.reg();
+        self.b.sub(res, a, b);
+        self.b.fcarry_sub(CF, a, b, w);
+        self.b.fovf_sub(OF, a, b, res, w);
+        self.b.faux_sub(AF, a, b);
+        self.set_szp(res, width);
     }
 
     /// Compute `a <kind> b` at `width` into a fresh register, setting all flag
@@ -1029,18 +1039,18 @@ impl Compiler {
         self.write_gpr(dst, Width::W64, v);
     }
 
-    fn lower_string(&mut self, kind: StringKind, width: Width, rep: bool) {
+    fn lower_string(&mut self, kind: StringKind, width: Width, prefix: RepPrefix) {
         let mw = mem_width(width);
         let step = self.imm(width.bits() as u64 / 8);
         let si = self.gpr[RSI as usize];
         let di = self.gpr[RDI as usize];
         let cx = self.gpr[RCX as usize];
+        let has_rep = prefix != RepPrefix::None;
 
         let done = self.b.new_label();
         let body = self.b.new_label();
 
-        if rep {
-            // Skip entirely if RCX == 0.
+        if has_rep {
             let cxz = self.b.reg();
             self.b.fzero(cxz, cx, MemWidth::B8);
             self.b.jcc(cxz, done);
@@ -1075,21 +1085,60 @@ impl Compiler {
                 self.b.add(nsi, si, step);
                 self.b.mov(si, nsi);
             }
+            StringKind::Cmps => {
+                let a = self.b.reg();
+                self.b.load(a, si, mw, false);
+                let b = self.b.reg();
+                self.b.load(b, di, mw, false);
+                self.lower_sub_flags(a, b, width);
+                let nsi = self.b.reg();
+                self.b.add(nsi, si, step);
+                self.b.mov(si, nsi);
+                let ndi = self.b.reg();
+                self.b.add(ndi, di, step);
+                self.b.mov(di, ndi);
+            }
+            StringKind::Scas => {
+                let a = self.read_gpr(Gpr { idx: RAX, width }, width);
+                let b = self.b.reg();
+                self.b.load(b, di, mw, false);
+                self.lower_sub_flags(a, b, width);
+                let ndi = self.b.reg();
+                self.b.add(ndi, di, step);
+                self.b.mov(di, ndi);
+            }
         }
 
-        if rep {
+        if has_rep {
             let one = self.imm(1);
             let ncx = self.b.reg();
             self.b.sub(ncx, cx, one);
             self.b.mov(cx, ncx);
-            let cxnz = self.b.reg();
             let cxz = self.b.reg();
             self.b.fzero(cxz, cx, MemWidth::B8);
-            self.b.neg(cxnz, cxz); // cxz=1 when zero -> cxnz=all-ones (truthy inverted)
-            // We need "not zero" = cxz == 0. Use: 1 - cxz.
             let not_zero = self.b.reg();
             self.b.sub(not_zero, one, cxz);
-            self.b.jcc(not_zero, body);
+
+            match prefix {
+                RepPrefix::Repe => {
+                    // Continue if RCX != 0 AND ZF == 1.
+                    let cont = self.b.reg();
+                    self.b.and(cont, not_zero, ZF);
+                    self.b.jcc(cont, body);
+                }
+                RepPrefix::Repne => {
+                    // Continue if RCX != 0 AND ZF == 0.
+                    let zf_inv = self.b.reg();
+                    self.b.sub(zf_inv, one, ZF);
+                    let cont = self.b.reg();
+                    self.b.and(cont, not_zero, zf_inv);
+                    self.b.jcc(cont, body);
+                }
+                _ => {
+                    // Plain REP: continue while RCX != 0.
+                    self.b.jcc(not_zero, body);
+                }
+            }
         }
 
         self.b.bind(done);
@@ -1465,8 +1514,8 @@ impl Compiler {
                     self.b.mov(sp, nsp2);
                 }
             }
-            Op::String { kind, width, rep } => {
-                self.lower_string(*kind, *width, *rep);
+            Op::String { kind, width, prefix } => {
+                self.lower_string(*kind, *width, *prefix);
             }
             Op::Nop | Op::Cld => {}
             Op::SignExtendAx { dst_width } => {

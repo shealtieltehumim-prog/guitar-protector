@@ -2049,3 +2049,140 @@ fn cwde_sign_extend() {
         compare_once("cwde", trial, &lifted, &prog, gpr, flags, None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// String compare/scan (CMPS/SCAS, REPE/REPNE)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cmpsb_single() {
+    let bytes = asm(|a| {
+        a.cmpsb()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "CMPSB should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile cmpsb");
+
+    let mut rng = Rng(0xCADE_0001);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RSI as usize] = MEM_BASE + 0x100;
+        gpr[RDI as usize] = MEM_BASE + 0x200;
+        let flags = [
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+        ];
+        // One byte each side, equal half the time.
+        let a_byte = (rng.next() & 0xFF) as u8;
+        let b_byte = if trial % 2 == 0 { a_byte } else { (rng.next() & 0xFF) as u8 };
+        let mut seed = vec![0u8; 0x201];
+        seed[0x100] = a_byte;
+        seed[0x200] = b_byte;
+        compare_once("cmpsb", trial, &lifted, &prog, gpr, flags, Some(&seed));
+    }
+}
+
+#[test]
+fn scasb_single() {
+    let bytes = asm(|a| {
+        a.scasb()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "SCASB should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile scasb");
+
+    let mut rng = Rng(0xCADE_0002);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RDI as usize] = MEM_BASE + 0x200;
+        let flags = [
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+        ];
+        let al_val = (rng.next() & 0xFF) as u8;
+        gpr[RAX as usize] = (gpr[RAX as usize] & !0xFFu64) | al_val as u64;
+        let b_byte = if trial % 2 == 0 { al_val } else { (rng.next() & 0xFF) as u8 };
+        let mut seed = vec![0u8; 0x201];
+        seed[0x200] = b_byte;
+        compare_once("scasb", trial, &lifted, &prog, gpr, flags, Some(&seed));
+    }
+}
+
+#[test]
+fn repe_cmpsb() {
+    // REPE CMPSB: compare up to RCX bytes, stop early on first mismatch.
+    let bytes = asm(|a| {
+        a.repe().cmpsb()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "REPE CMPSB should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile repe_cmpsb");
+
+    let mut rng = Rng(0xCADE_0003);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RSI as usize] = MEM_BASE + 0x100;
+        gpr[RDI as usize] = MEM_BASE + 0x200;
+        gpr[RCX as usize] = rng.next() % 21; // 0..20
+        let flags = [
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+        ];
+        // Source: distinct ascending bytes. Dest: equal to source up to
+        // index 8, then a deliberate mismatch, so REPE must exit early for
+        // counts > 8 and run to completion for counts <= 8.
+        let mut seed = vec![0u8; 0x220];
+        for i in 0..16u8 {
+            seed[0x100 + i as usize] = i + 1;
+            seed[0x200 + i as usize] = if i < 8 { i + 1 } else { 0xFF };
+        }
+        compare_once("repe_cmpsb", trial, &lifted, &prog, gpr, flags, Some(&seed));
+    }
+}
+
+#[test]
+fn repne_scasb() {
+    // REPNE SCASB: scan up to RCX bytes for AL, stop early on first match.
+    let bytes = asm(|a| {
+        a.repne().scasb()?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "REPNE SCASB should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile repne_scasb");
+
+    let mut rng = Rng(0xCADE_0004);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[RDI as usize] = MEM_BASE + 0x200;
+        gpr[RCX as usize] = rng.next() % 21; // 0..20
+        // Search for the byte 0x5A, placed at dest index 8; every other
+        // index holds a different value, so REPNE exits early for counts
+        // > 8 and runs to completion (no match) for counts <= 8.
+        gpr[RAX as usize] = (gpr[RAX as usize] & !0xFFu64) | 0x5A;
+        let flags = [
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+            rng.next() & 1 != 0, rng.next() & 1 != 0, rng.next() & 1 != 0,
+        ];
+        let mut seed = vec![0u8; 0x220];
+        for i in 0..16u8 {
+            seed[0x200 + i as usize] = if i == 8 { 0x5A } else { i + 1 };
+        }
+        compare_once("repne_scasb", trial, &lifted, &prog, gpr, flags, Some(&seed));
+    }
+}

@@ -964,6 +964,40 @@ protect 7.  clippy clean; Windows check passes.
 **Next P26 increments:** CMPS/SCAS (string compare/scan with
 REPE/REPNE), CPUID/RDTSC, remaining ISA gaps.
 
+### Increment 21 — CMPS/SCAS (string compare/scan, REPE/REPNE)
+
+**Lifter:** `RepPrefix` enum (None/Rep/Repe/Repne) replaces the old
+`rep: bool` field on `Op::String`. New `StringKind::Cmps` (CMPSB/W/D/Q:
+`[RSI] - [RDI]`, flags only) and `StringKind::Scas` (SCASB/W/D/Q:
+`RAX - [RDI]`, flags only). `cmps_prefix()` reads
+`instr.has_repe_prefix()` / `has_repne_prefix()`.
+
+**Machine:** CMPS/SCAS compute SUB flags (CF/AF/OF/ZF/SF/PF) each
+step without writing a result. REPE continues only while RCX≠0 **and**
+ZF=1 (stops on first mismatch); REPNE continues only while RCX≠0
+**and** ZF=0 (stops on first match). RCX reflects the exact remaining
+count at exit either way, matching real CPU semantics.
+
+**VM:** No new opcode — compiler reuses the existing SUB-flags
+sequence (`fcarry_sub`/`fovf_sub`/`faux_sub`/`set_szp`, factored into
+a new `lower_sub_flags()` helper) and ANDs the loop-continue condition
+with ZF (REPE) or !ZF (REPNE).
+
+**Compiler:** `lower_string()` takes `RepPrefix` instead of `bool`;
+the REP-loop tail now branches on `prefix` to pick the plain
+"RCX≠0" condition (REP) or "RCX≠0 AND ZF==selector" (REPE/REPNE).
+
+**Tests:** 4 new pipeline tests (cmpsb_single, scasb_single,
+repe_cmpsb, repne_scasb), each 100 trials. The REPE/REPNE tests seed
+memory with a deliberate mismatch/match at a fixed index and vary RCX
+across the boundary, exercising both early-exit and run-to-completion
+paths.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 63 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next P26 increments:** CPUID/RDTSC, remaining ISA gaps.
+
 ---
 
 # Roadmap, honestly

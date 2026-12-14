@@ -174,6 +174,17 @@ pub enum StringKind {
     Movs,  // MOVSB/W/D/Q: [RSI] → [RDI]
     Stos,  // STOSB/W/D/Q: RAX → [RDI]
     Lods,  // LODSB/W/D/Q: [RSI] → RAX
+    Cmps,  // CMPSB/W/D/Q: [RSI] - [RDI], flags only
+    Scas,  // SCASB/W/D/Q: RAX - [RDI], flags only
+}
+
+/// Repeat prefix for string operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepPrefix {
+    None,
+    Rep,    // REP (for MOVS/STOS/LODS — repeat RCX times)
+    Repe,   // REPE/REPZ (for CMPS/SCAS — repeat while equal, RCX times)
+    Repne,  // REPNE/REPNZ (for CMPS/SCAS — repeat while not equal, RCX times)
 }
 
 /// Bit-counting variant: POPCNT, LZCNT, or TZCNT.
@@ -383,11 +394,10 @@ pub enum Op {
     /// POPCNT: ZF = (result == 0), CF=0, OF=0, SF=0, PF=0, AF=0.
     /// LZCNT/TZCNT: CF = (src == 0), ZF = (result == 0).
     BitCount { kind: BitCountKind, dst: Gpr, src: AluSrc, width: Width },
-    /// MOVS/STOS/LODS string operation at given width. When `rep` is true,
-    /// the operation repeats RCX times (decrementing RCX each step).
+    /// String operation at given width with optional REP/REPE/REPNE prefix.
     /// Direction is always forward (DF=0, per Windows x64 ABI guarantee).
-    /// RSI and/or RDI are adjusted by ±width bytes each step.
-    String { kind: StringKind, width: Width, rep: bool },
+    /// RSI and/or RDI are adjusted by width bytes each step.
+    String { kind: StringKind, width: Width, prefix: RepPrefix },
     /// NOP — no operation. Preserves 1:1 mapping for padding instructions.
     Nop,
     /// CLD — clear direction flag. No-op in our model (DF is always 0).
@@ -793,6 +803,16 @@ fn lift_call(instr: &Instruction) -> Op {
     }
 }
 
+fn cmps_prefix(instr: &Instruction) -> RepPrefix {
+    if instr.has_repe_prefix() {
+        RepPrefix::Repe
+    } else if instr.has_repne_prefix() {
+        RepPrefix::Repne
+    } else {
+        RepPrefix::None
+    }
+}
+
 fn lift_bittest(instr: &Instruction, kind: BitTestKind) -> Op {
     let dst = match dst_reg(instr) {
         Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
@@ -966,18 +986,26 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Bts => lift_bittest(instr, BitTestKind::Set),
         Mnemonic::Btr => lift_bittest(instr, BitTestKind::Reset),
         Mnemonic::Btc => lift_bittest(instr, BitTestKind::Complement),
-        Mnemonic::Movsb => Op::String { kind: StringKind::Movs, width: Width::W8, rep: instr.has_rep_prefix() },
-        Mnemonic::Movsw => Op::String { kind: StringKind::Movs, width: Width::W16, rep: instr.has_rep_prefix() },
-        Mnemonic::Movsd => Op::String { kind: StringKind::Movs, width: Width::W32, rep: instr.has_rep_prefix() },
-        Mnemonic::Movsq => Op::String { kind: StringKind::Movs, width: Width::W64, rep: instr.has_rep_prefix() },
-        Mnemonic::Stosb => Op::String { kind: StringKind::Stos, width: Width::W8, rep: instr.has_rep_prefix() },
-        Mnemonic::Stosw => Op::String { kind: StringKind::Stos, width: Width::W16, rep: instr.has_rep_prefix() },
-        Mnemonic::Stosd => Op::String { kind: StringKind::Stos, width: Width::W32, rep: instr.has_rep_prefix() },
-        Mnemonic::Stosq => Op::String { kind: StringKind::Stos, width: Width::W64, rep: instr.has_rep_prefix() },
-        Mnemonic::Lodsb => Op::String { kind: StringKind::Lods, width: Width::W8, rep: instr.has_rep_prefix() },
-        Mnemonic::Lodsw => Op::String { kind: StringKind::Lods, width: Width::W16, rep: instr.has_rep_prefix() },
-        Mnemonic::Lodsd => Op::String { kind: StringKind::Lods, width: Width::W32, rep: instr.has_rep_prefix() },
-        Mnemonic::Lodsq => Op::String { kind: StringKind::Lods, width: Width::W64, rep: instr.has_rep_prefix() },
+        Mnemonic::Movsb => Op::String { kind: StringKind::Movs, width: Width::W8, prefix: if instr.has_rep_prefix() { RepPrefix::Rep } else { RepPrefix::None } },
+        Mnemonic::Movsw => Op::String { kind: StringKind::Movs, width: Width::W16, prefix: if instr.has_rep_prefix() { RepPrefix::Rep } else { RepPrefix::None } },
+        Mnemonic::Movsd => Op::String { kind: StringKind::Movs, width: Width::W32, prefix: if instr.has_rep_prefix() { RepPrefix::Rep } else { RepPrefix::None } },
+        Mnemonic::Movsq => Op::String { kind: StringKind::Movs, width: Width::W64, prefix: if instr.has_rep_prefix() { RepPrefix::Rep } else { RepPrefix::None } },
+        Mnemonic::Stosb => Op::String { kind: StringKind::Stos, width: Width::W8, prefix: if instr.has_rep_prefix() { RepPrefix::Rep } else { RepPrefix::None } },
+        Mnemonic::Stosw => Op::String { kind: StringKind::Stos, width: Width::W16, prefix: if instr.has_rep_prefix() { RepPrefix::Rep } else { RepPrefix::None } },
+        Mnemonic::Stosd => Op::String { kind: StringKind::Stos, width: Width::W32, prefix: if instr.has_rep_prefix() { RepPrefix::Rep } else { RepPrefix::None } },
+        Mnemonic::Stosq => Op::String { kind: StringKind::Stos, width: Width::W64, prefix: if instr.has_rep_prefix() { RepPrefix::Rep } else { RepPrefix::None } },
+        Mnemonic::Lodsb => Op::String { kind: StringKind::Lods, width: Width::W8, prefix: if instr.has_rep_prefix() { RepPrefix::Rep } else { RepPrefix::None } },
+        Mnemonic::Lodsw => Op::String { kind: StringKind::Lods, width: Width::W16, prefix: if instr.has_rep_prefix() { RepPrefix::Rep } else { RepPrefix::None } },
+        Mnemonic::Lodsd => Op::String { kind: StringKind::Lods, width: Width::W32, prefix: if instr.has_rep_prefix() { RepPrefix::Rep } else { RepPrefix::None } },
+        Mnemonic::Lodsq => Op::String { kind: StringKind::Lods, width: Width::W64, prefix: if instr.has_rep_prefix() { RepPrefix::Rep } else { RepPrefix::None } },
+        Mnemonic::Cmpsb => Op::String { kind: StringKind::Cmps, width: Width::W8, prefix: cmps_prefix(instr) },
+        Mnemonic::Cmpsw => Op::String { kind: StringKind::Cmps, width: Width::W16, prefix: cmps_prefix(instr) },
+        Mnemonic::Cmpsd => Op::String { kind: StringKind::Cmps, width: Width::W32, prefix: cmps_prefix(instr) },
+        Mnemonic::Cmpsq => Op::String { kind: StringKind::Cmps, width: Width::W64, prefix: cmps_prefix(instr) },
+        Mnemonic::Scasb => Op::String { kind: StringKind::Scas, width: Width::W8, prefix: cmps_prefix(instr) },
+        Mnemonic::Scasw => Op::String { kind: StringKind::Scas, width: Width::W16, prefix: cmps_prefix(instr) },
+        Mnemonic::Scasd => Op::String { kind: StringKind::Scas, width: Width::W32, prefix: cmps_prefix(instr) },
+        Mnemonic::Scasq => Op::String { kind: StringKind::Scas, width: Width::W64, prefix: cmps_prefix(instr) },
         Mnemonic::Nop => Op::Nop,
         Mnemonic::Cld => Op::Cld,
         Mnemonic::Cbw => Op::SignExtendAx { dst_width: Width::W16 },
@@ -1464,30 +1492,62 @@ impl Machine {
                         self.write(*dst, bit as u64);
                     }
                 }
-                Op::String { kind, width, rep } => {
+                Op::String { kind, width, prefix } => {
                     let step = width.bits() as u64 / 8;
-                    let count = if *rep { self.gpr[RCX as usize] } else { 1 };
-                    for _ in 0..count {
+                    let mask = width.mask();
+                    let w = *width;
+                    let has_rep = *prefix != RepPrefix::None;
+                    let max_count = if has_rep { self.gpr[RCX as usize] } else { 1 };
+                    for i in 0..max_count {
                         match kind {
                             StringKind::Movs => {
-                                let v = self.load(self.gpr[RSI as usize], *width);
-                                self.store(self.gpr[RDI as usize], *width, v);
+                                let v = self.load(self.gpr[RSI as usize], w);
+                                self.store(self.gpr[RDI as usize], w, v);
                                 self.gpr[RSI as usize] = self.gpr[RSI as usize].wrapping_add(step);
                                 self.gpr[RDI as usize] = self.gpr[RDI as usize].wrapping_add(step);
                             }
                             StringKind::Stos => {
-                                let v = self.gpr[RAX as usize] & width.mask();
-                                self.store(self.gpr[RDI as usize], *width, v);
+                                let v = self.gpr[RAX as usize] & mask;
+                                self.store(self.gpr[RDI as usize], w, v);
                                 self.gpr[RDI as usize] = self.gpr[RDI as usize].wrapping_add(step);
                             }
                             StringKind::Lods => {
-                                let v = self.load(self.gpr[RSI as usize], *width);
-                                self.write(Gpr { idx: RAX, width: *width }, v);
+                                let v = self.load(self.gpr[RSI as usize], w);
+                                self.write(Gpr { idx: RAX, width: w }, v);
                                 self.gpr[RSI as usize] = self.gpr[RSI as usize].wrapping_add(step);
+                            }
+                            StringKind::Cmps => {
+                                let a = self.load(self.gpr[RSI as usize], w) & mask;
+                                let b = self.load(self.gpr[RDI as usize], w) & mask;
+                                let r = a.wrapping_sub(b) & mask;
+                                self.cf = a < b;
+                                self.af = ((a ^ b ^ r) & 0x10) != 0;
+                                self.of = sub_overflow(a, b, r, w);
+                                self.set_szp(r, w);
+                                self.gpr[RSI as usize] = self.gpr[RSI as usize].wrapping_add(step);
+                                self.gpr[RDI as usize] = self.gpr[RDI as usize].wrapping_add(step);
+                            }
+                            StringKind::Scas => {
+                                let a = self.gpr[RAX as usize] & mask;
+                                let b = self.load(self.gpr[RDI as usize], w) & mask;
+                                let r = a.wrapping_sub(b) & mask;
+                                self.cf = a < b;
+                                self.af = ((a ^ b ^ r) & 0x10) != 0;
+                                self.of = sub_overflow(a, b, r, w);
+                                self.set_szp(r, w);
+                                self.gpr[RDI as usize] = self.gpr[RDI as usize].wrapping_add(step);
+                            }
+                        }
+                        if has_rep {
+                            self.gpr[RCX as usize] = max_count - i - 1;
+                            match prefix {
+                                RepPrefix::Repe if !self.zf => break,
+                                RepPrefix::Repne if self.zf => break,
+                                _ => {}
                             }
                         }
                     }
-                    if *rep {
+                    if *prefix == RepPrefix::Rep {
                         self.gpr[RCX as usize] = 0;
                     }
                 }
