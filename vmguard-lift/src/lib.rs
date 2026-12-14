@@ -354,6 +354,11 @@ pub enum Op {
     JmpExt { target: AluSrc },
     /// `leave` = `mov rsp, rbp; pop rbp`. Single op to preserve 1:1 mapping.
     Leave,
+    /// SHLD/SHRD: double-precision shift. `dst` is shifted by `count` positions,
+    /// filling with bits from `src`. Count is masked to `width.bits()` (mod 32/64).
+    /// If the masked count is 0, no change and no flags modified.
+    /// CF = last bit shifted out of `dst`; SF/ZF/PF set from result.
+    ShiftDouble { right: bool, dst: Gpr, src: Gpr, count: Operand, width: Width },
     /// BSF/BSR: scan `src` for the first set bit (forward from LSB or reverse
     /// from MSB). Sets ZF=1 if src==0 (dst unchanged); otherwise ZF=0 and
     /// dst = bit index. Other flags undefined.
@@ -781,6 +786,26 @@ fn lift_bittest(instr: &Instruction, kind: BitTestKind) -> Op {
     Op::BitTest { kind, dst, idx }
 }
 
+fn lift_shiftdouble(instr: &Instruction, right: bool) -> Op {
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let src = match map_reg(instr.op_register(1)) {
+        Some(g) if g.width == dst.width => g,
+        _ => return unsupported(instr),
+    };
+    let count = match instr.op_kind(2) {
+        OpKind::Register => match map_reg(instr.op_register(2)) {
+            Some(g) => Operand::Reg(g),
+            _ => return unsupported(instr),
+        },
+        OpKind::Immediate8 => Operand::Imm(instr.immediate(2) as u64),
+        _ => return unsupported(instr),
+    };
+    Op::ShiftDouble { right, dst, src, count, width: dst.width }
+}
+
 fn lift_bitcount(instr: &Instruction, kind: BitCountKind) -> Op {
     let dst = match dst_reg(instr) {
         Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
@@ -901,6 +926,8 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Leave => Op::Leave,
         Mnemonic::Bsf => lift_bitscan(instr, false),
         Mnemonic::Bsr => lift_bitscan(instr, true),
+        Mnemonic::Shld => lift_shiftdouble(instr, false),
+        Mnemonic::Shrd => lift_shiftdouble(instr, true),
         Mnemonic::Popcnt => lift_bitcount(instr, BitCountKind::Pop),
         Mnemonic::Lzcnt => lift_bitcount(instr, BitCountKind::LeadZ),
         Mnemonic::Tzcnt => lift_bitcount(instr, BitCountKind::TrailZ),
@@ -1300,6 +1327,33 @@ impl Machine {
                     let (va, vb) = (self.read(*a), self.read(*b));
                     self.write(*a, vb);
                     self.write(*b, va);
+                }
+                Op::ShiftDouble { right, dst, src, count, width } => {
+                    let w = *width;
+                    let wb = w.bits();
+                    let cnt = (self.operand(*count, Width::W8) % (wb as u64)) as u32;
+                    if cnt != 0 {
+                        let mask = w.mask();
+                        let d = self.read(*dst) & mask;
+                        let s = self.read(*src) & mask;
+                        let result = if *right {
+                            // SHRD: shift dst right, fill from src
+                            (d >> cnt) | (s << (wb - cnt))
+                        } else {
+                            // SHLD: shift dst left, fill from src
+                            (d << cnt) | (s >> (wb - cnt))
+                        };
+                        let r = result & mask;
+                        self.write(*dst, r);
+                        self.cf = if *right {
+                            (d >> (cnt - 1)) & 1 != 0
+                        } else {
+                            (d >> (wb - cnt)) & 1 != 0
+                        };
+                        self.sf = (r >> (wb - 1)) & 1 != 0;
+                        self.zf = r == 0;
+                        self.pf = (r as u8).count_ones().is_multiple_of(2);
+                    }
                 }
                 Op::BitCount { kind, dst, src, width } => {
                     let v = self.read_alusrc(*src, *width) & width.mask();

@@ -143,6 +143,12 @@ pub const LZCNT: u8 = 0x27;
 /// `TZCNT dst, src, cf, zf, width` — trailing zero count within `width` bits.
 /// cf_reg = 1 if src==0; zf_reg = 1 if result==0.
 pub const TZCNT: u8 = 0x28;
+/// `SHLD dst, src, count, cf, sf, zf, pf, width` — shift dst left by count,
+/// filling with bits from src. If count==0, no change.
+pub const SHLD: u8 = 0x29;
+/// `SHRD dst, src, count, cf, sf, zf, pf, width` — shift dst right by count,
+/// filling with bits from src. If count==0, no change.
+pub const SHRD: u8 = 0x2A;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,6 +419,26 @@ impl Builder {
         self.r(src);
         self.r(cf);
         self.r(zf);
+        self.u8(width as u8);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn shld(
+        &mut self, dst: Reg, src: Reg, count: Reg,
+        cf: Reg, sf: Reg, zf: Reg, pf: Reg, width: MemWidth,
+    ) {
+        self.u8(SHLD);
+        self.r(dst); self.r(src); self.r(count);
+        self.r(cf); self.r(sf); self.r(zf); self.r(pf);
+        self.u8(width as u8);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn shrd(
+        &mut self, dst: Reg, src: Reg, count: Reg,
+        cf: Reg, sf: Reg, zf: Reg, pf: Reg, width: MemWidth,
+    ) {
+        self.u8(SHRD);
+        self.r(dst); self.r(src); self.r(count);
+        self.r(cf); self.r(sf); self.r(zf); self.r(pf);
         self.u8(width as u8);
     }
 
@@ -1153,6 +1179,40 @@ impl Vm {
                     self.set(dst, result)?;
                     self.set(cf, if masked == 0 { 1 } else { 0 })?;
                     self.set(zf, if result == 0 { 1 } else { 0 })?;
+                }
+                shd @ (SHLD | SHRD) => {
+                    let dst = c.reg()?;
+                    let src_val = self.get(c.reg()?)?;
+                    let count_val = self.get(c.reg()?)?;
+                    let cf = c.reg()?;
+                    let sf = c.reg()?;
+                    let zf = c.reg()?;
+                    let pf = c.reg()?;
+                    let w = c.width()?;
+                    let wb = wbits(w);
+                    let cnt = (count_val % (wb as u64)) as u32;
+                    if cnt != 0 {
+                        let mask = wmask(w);
+                        let d = self.get(dst)? & mask;
+                        let s = src_val & mask;
+                        let is_right = shd == SHRD;
+                        let result = if is_right {
+                            (d >> cnt) | (s << (wb - cnt))
+                        } else {
+                            (d << cnt) | (s >> (wb - cnt))
+                        };
+                        let r = result & mask;
+                        self.set(dst, r)?;
+                        let cf_val = if is_right {
+                            (d >> (cnt - 1)) & 1
+                        } else {
+                            (d >> (wb - cnt)) & 1
+                        };
+                        self.set(cf, cf_val)?;
+                        self.set(sf, (r >> (wb - 1)) & 1)?;
+                        self.set(zf, if r == 0 { 1 } else { 0 })?;
+                        self.set(pf, if (r as u8).count_ones().is_multiple_of(2) { 1 } else { 0 })?;
+                    }
                 }
                 other => return Err(VmError::BadOpcode(other)),
             }

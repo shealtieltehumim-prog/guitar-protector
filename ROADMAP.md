@@ -877,7 +877,28 @@ lzcnt_reg64, tzcnt_reg, tzcnt_reg64), each 100 trials with 20% src=0.
 **Counts.** vmguard-lift 30 · vmguard-compile 41 · vm-core 196 ·
 protect 7.  clippy clean; Windows check passes.
 
-**Next P26 increments:** SHLD/SHRD, string ops, ENTER, remaining ISA gaps.
+### Increment 17 — SHLD/SHRD (double-precision shifts)
+
+**Lifter:** `Op::ShiftDouble { right, dst, src, count: Operand, width }`.
+Supports both CL and immediate count operands.
+
+**Machine:** `(dst << cnt) | (src >> (w-cnt))` for SHLD, mirrored for
+SHRD.  Count masked to width bits; count==0 is a no-op.  CF = last bit
+shifted out; SF/ZF/PF set from result.
+
+**VM:** Two new opcodes `SHLD` (0x29) and `SHRD` (0x2A) —
+`dst, src, count, cf, sf, zf, pf, width`.
+
+**Compiler:** Direct VM op emission, count from imm or CL register.
+
+**Tests:** 6 new pipeline tests (shld_imm, shld_cl, shrd_imm, shrd_cl,
+shld_reg64, shrd_reg64), each 100 trials with varied counts including 0.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 47 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next P26 increments:** string ops (MOVS/STOS/LODS + REP), ENTER,
+CPUID/RDTSC, remaining ISA gaps.
 
 ---
 

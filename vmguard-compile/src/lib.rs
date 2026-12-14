@@ -1311,6 +1311,25 @@ impl Compiler {
                     }
                 }
             }
+            Op::ShiftDouble { right, dst, src, count, width } => {
+                let w = *width;
+                let mw = mem_width(w);
+                let dst_r = self.gpr[dst.idx as usize];
+                let src_r = self.read_gpr(*src, w);
+                let cnt = match count {
+                    Operand::Imm(v) => self.imm(*v),
+                    Operand::Reg(g) => self.read_gpr(*g, Width::W8),
+                };
+                let cf_reg: Reg = CF;
+                let sf_reg: Reg = SF;
+                let zf_reg: Reg = ZF;
+                let pf_reg: Reg = PF;
+                if *right {
+                    self.b.shrd(dst_r, src_r, cnt, cf_reg, sf_reg, zf_reg, pf_reg, mw);
+                } else {
+                    self.b.shld(dst_r, src_r, cnt, cf_reg, sf_reg, zf_reg, pf_reg, mw);
+                }
+            }
             Op::BitScan { reverse, dst, src, width } => {
                 let val = self.read_alusrc(*src, *width);
                 let zf_reg: Reg = ZF;

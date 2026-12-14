@@ -1534,3 +1534,176 @@ fn tzcnt_reg64() {
         compare_once("tzcnt64", trial, &lifted, &prog, gpr, flags, None);
     }
 }
+
+// ── SHLD / SHRD ──────────────────────────────────────────────────
+
+#[test]
+fn shld_imm() {
+    let bytes = asm(|a| {
+        a.shld(edx, ecx, 7i32)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "SHLD imm should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile shld_imm");
+
+    let mut rng = Rng(0xD0D0_0001);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("shld_imm", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn shld_cl() {
+    let bytes = asm(|a| {
+        a.shld(edx, ebx, cl)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "SHLD CL should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile shld_cl");
+
+    let mut rng = Rng(0xD0D0_0002);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        // Ensure a range of counts including 0
+        gpr[1] = rng.next() % 40;
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("shld_cl", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn shrd_imm() {
+    let bytes = asm(|a| {
+        a.shrd(edx, ecx, 7i32)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "SHRD imm should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile shrd_imm");
+
+    let mut rng = Rng(0xD0D0_0003);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("shrd_imm", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn shrd_cl() {
+    let bytes = asm(|a| {
+        a.shrd(edx, ebx, cl)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "SHRD CL should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile shrd_cl");
+
+    let mut rng = Rng(0xD0D0_0004);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        gpr[1] = rng.next() % 40;
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("shrd_cl", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn shld_reg64() {
+    let bytes = asm(|a| {
+        a.shld(rdx, rcx, 15i32)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "SHLD64 should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile shld64");
+
+    let mut rng = Rng(0xD0D0_0005);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("shld64", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
+
+#[test]
+fn shrd_reg64() {
+    let bytes = asm(|a| {
+        a.shrd(rdx, rcx, 15i32)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "SHRD64 should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile shrd64");
+
+    let mut rng = Rng(0xD0D0_0006);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        let flags = [
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+            rng.next() & 1 != 0,
+        ];
+        compare_once("shrd64", trial, &lifted, &prog, gpr, flags, None);
+    }
+}
