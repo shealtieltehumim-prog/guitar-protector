@@ -698,6 +698,10 @@ pub enum Op {
     /// result comes from `dst`'s pairs, the high half from `src`'s. Wrapping
     /// (non-saturating). `src` is an XMM reg or m128.
     XmmHAddSub { sub: bool, lane_bytes: u8, dst: u8, src: XmmMem },
+    /// PSIGNB/PSIGNW/PSIGND — per `lane_bytes` (1/2/4) lane: negate the `dst`
+    /// lane if the `src` lane is negative, zero it if `src` is zero, else
+    /// leave it. `src` is an XMM reg or m128.
+    XmmPackedSign { lane_bytes: u8, dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1232,6 +1236,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pcmpeqq | Pcmpgtq => true,
         Ptest => instr.op_kind(1) == OpKind::Register,
         Phaddw | Phaddd | Phsubw | Phsubd => true,
+        Psignb | Psignw | Psignd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Movd | Movq => true,
@@ -1661,6 +1666,22 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmHAddSub { sub, lane_bytes, dst, src };
+        }
+        Psignb | Psignw | Psignd => {
+            let lane_bytes = match instr.mnemonic() {
+                Psignb => 1,
+                Psignw => 2,
+                _ => 4, // Psignd
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedSign { lane_bytes, dst, src };
         }
         Pmovmskb | Movmskps | Movmskpd => {
             let kind = match instr.mnemonic() {
@@ -2892,6 +2913,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_haddsub(d, s, *sub, *lane_bytes);
                 }
+                Op::XmmPackedSign { lane_bytes, dst, src } => {
+                    let d = self.xmm[*dst as usize];
+                    let s = match src {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_sign(d, s, *lane_bytes);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3719,6 +3748,32 @@ fn packed_haddsub(d: u128, s: u128, sub: bool, lane_bytes: u8) -> u128 {
             out |= v << (out_idx * bits);
             out_idx += 1;
         }
+    }
+    out
+}
+
+/// PSIGNB/PSIGNW/PSIGND — for each `lane_bytes` (1/2/4) lane, negate the `d`
+/// lane when the `s` lane is negative, zero it when `s` is zero, else keep
+/// it. Negation wraps within the lane (INT_MIN stays INT_MIN). Mirrored in
+/// vm-core.
+fn packed_sign(d: u128, s: u128, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / lane_bytes as u32;
+    let sign_bit = 1u128 << (bits - 1);
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let dv = (d >> shift) & lane_mask;
+        let sv = (s >> shift) & lane_mask;
+        let lane = if sv == 0 {
+            0
+        } else if sv & sign_bit != 0 {
+            0u128.wrapping_sub(dv) & lane_mask
+        } else {
+            dv
+        };
+        out |= lane << shift;
     }
     out
 }

@@ -4177,6 +4177,66 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn psign_ground_truth() {
+    // PSIGNW: per word, sign of src applied to dst.
+    let b = asm(|a| a.psignw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "psignw should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    // dst words (low->high): 5, 7, 9, 0x8000, 3, 4, 5, 6
+    m.xmm[0] = 0x0006_0005_0004_0003_8000_0009_0007_0005u128;
+    // src words:            +, -,  0, -,     +, +, +, +   (use 1, -1, 0, -1, ...)
+    m.xmm[1] = 0x0001_0001_0001_0001_FFFF_0000_FFFF_0001u128;
+    assert!(m.run(&l.ops));
+    // word0: src=+1 -> keep 5; word1: src=-1 -> negate 7 -> 0xFFF9;
+    // word2: src=0 -> 0; word3: src=-1 -> negate 0x8000 -> 0x8000 (wraps);
+    // words4-7: src=+1 -> keep 3,4,5,6.
+    assert_eq!(
+        m.xmm[0],
+        0x0006_0005_0004_0003_8000_0000_FFF9_0005u128,
+        "psignw"
+    );
+
+    // PSIGND: dword lane negate/zero/keep.
+    let b = asm(|a| a.psignd(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_000A_0000_0064_0000_0032u128; // dwords: 50, 100, 10, 0
+    m.xmm[1] = 0xFFFF_FFFF_0000_0000_0000_0001_FFFF_FFFFu128; // signs: -, +, 0, -
+    assert!(m.run(&l.ops));
+    // dword0: src- -> -50=0xFFFFFFCE; dword1: src+ -> keep 100; dword2: src0 -> 0;
+    // dword3: src- -> negate 0 = 0.
+    assert_eq!(
+        m.xmm[0],
+        0x0000_0000_0000_0000_0000_0064_FFFF_FFCEu128,
+        "psignd"
+    );
+}
+
+#[test]
+fn psign_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("psignb", |a| a.psignb(xmm0, xmm1).map(|_| ())),
+        ("psignw", |a| a.psignw(xmm0, xmm1).map(|_| ())),
+        ("psignd", |a| a.psignd(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 23));
+        for trial in 0..60 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn phaddsub_ground_truth() {
     // PHADDW xmm0, xmm1: result words = [a0+a1, a2+a3, a4+a5, a6+a7, b0+b1, ...].
     let b = asm(|a| a.phaddw(xmm0, xmm1).map(|_| ()));

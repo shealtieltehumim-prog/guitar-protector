@@ -1767,6 +1767,13 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmPackedSign { lane_bytes, dst, src } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_psign_rr(*dst, *s, *lane_bytes),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_psign_rm(*dst, addr, *lane_bytes);
+                }
+            },
             Op::XmmPtest { dst, src } => {
                 self.b.xmm_ptest(*dst, *src, ZF, CF);
                 // PTEST clears OF/AF/PF/SF.

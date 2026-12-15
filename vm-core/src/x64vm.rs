@@ -344,6 +344,11 @@ pub const XMM_PTEST: u8 = 0x67;
 pub const XMM_HADDSUB_RR: u8 = 0x68;
 /// `XMM_HADDSUB_RM dst_xmm, addr_reg, flags, lane_bytes` — same, src from memory.
 pub const XMM_HADDSUB_RM: u8 = 0x69;
+/// `XMM_PSIGN_RR dst_xmm, src_xmm, lane_bytes` — PSIGN: per lane, negate dst
+/// if src<0, zero if src==0, else keep.
+pub const XMM_PSIGN_RR: u8 = 0x6A;
+/// `XMM_PSIGN_RM dst_xmm, addr_reg, lane_bytes` — same, src from memory.
+pub const XMM_PSIGN_RM: u8 = 0x6B;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,6 +656,31 @@ fn packed_haddsub(d: u128, s: u128, flags: u8, lane_bytes: u8) -> u128 {
             out |= v << (out_idx * bits);
             out_idx += 1;
         }
+    }
+    out
+}
+
+/// PSIGNB/PSIGNW/PSIGND — per `lane_bytes` (1/2/4) lane: negate `d` if `s`<0,
+/// zero if `s`==0, else keep. Negation wraps within the lane. Mirrors the
+/// lifter.
+fn packed_sign(d: u128, s: u128, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / lane_bytes as u32;
+    let sign_bit = 1u128 << (bits - 1);
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let dv = (d >> shift) & lane_mask;
+        let sv = (s >> shift) & lane_mask;
+        let lane = if sv == 0 {
+            0
+        } else if sv & sign_bit != 0 {
+            0u128.wrapping_sub(dv) & lane_mask
+        } else {
+            dv
+        };
+        out |= lane << shift;
     }
     out
 }
@@ -1551,6 +1581,18 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(flags);
+        self.u8(lane_bytes);
+    }
+    pub fn xmm_psign_rr(&mut self, dst: u8, src: u8, lane_bytes: u8) {
+        self.u8(XMM_PSIGN_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(lane_bytes);
+    }
+    pub fn xmm_psign_rm(&mut self, dst: u8, addr: Reg, lane_bytes: u8) {
+        self.u8(XMM_PSIGN_RM);
+        self.u8(dst);
+        self.r(addr);
         self.u8(lane_bytes);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
@@ -2862,6 +2904,19 @@ impl Vm {
                     let dv = self.get_xmm(d);
                     let sv = self.load_mem128(addr, 16);
                     self.set_xmm(d, packed_haddsub(dv, sv, flags, lane));
+                }
+                XMM_PSIGN_RR => {
+                    let (d, s, lane) = (c.xmm()?, c.xmm()?, c.lane()?);
+                    let dv = self.get_xmm(d);
+                    let sv = self.get_xmm(s);
+                    self.set_xmm(d, packed_sign(dv, sv, lane));
+                }
+                XMM_PSIGN_RM => {
+                    let (d, addr_reg, lane) = (c.xmm()?, c.reg()?, c.lane()?);
+                    let addr = self.get(addr_reg)?;
+                    let dv = self.get_xmm(d);
+                    let sv = self.load_mem128(addr, 16);
+                    self.set_xmm(d, packed_sign(dv, sv, lane));
                 }
                 BSF => {
                     let dst = c.reg()?;

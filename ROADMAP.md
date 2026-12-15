@@ -2037,6 +2037,25 @@ protect 11.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 59 — packed sign (PSIGNB/PSIGNW/PSIGND, SSSE3)
+
+`Op::XmmPackedSign { lane_bytes, dst, src }` — for each 1/2/4-byte lane:
+negate the `dst` lane when the `src` lane is negative, zero it when
+`src` is zero, otherwise keep it. The negate wraps within the lane
+(a `0x8000` word stays `0x8000`). `src` is an XMM reg or m128. VM:
+`XMM_PSIGN_RR` (0x6A) / `XMM_PSIGN_RM` (0x6B); shared `packed_sign`
+helper.
+
+**Tests:** 2 new pipeline tests (159 total). `psign_ground_truth` pins
+a PSIGNW covering keep/negate/zero and the `0x8000` negate-wrap, and a
+PSIGND with a negative result and a zeroed lane; `psign_pipeline_agreement`
+sweeps all three widths over random inputs.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 159 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly
