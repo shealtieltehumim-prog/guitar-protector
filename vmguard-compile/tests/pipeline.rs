@@ -3698,3 +3698,83 @@ fn packed_shift_xmm_and_mem_count() {
         compare_once_xmm("psrlq_mem", trial, &lrm, &prm, gpr, [false; 6], xmm, Some(&seed));
     }
 }
+
+// ---------------------------------------------------------------------------
+// MOVD / MOVQ : the GPR<->XMM bridge
+// ---------------------------------------------------------------------------
+
+#[test]
+fn movd_movq_gpr_to_xmm_ground_truth() {
+    // movd xmm0, eax — low 32 = eax, upper 96 zeroed.
+    let bd = asm(|a| a.movd(xmm0, eax).map(|_| ()));
+    let ld = lift(&bd, 0x1000);
+    assert!(ld.fully_supported, "movd xmm,eax should lift: {:?}", ld.ops);
+    let mut m = Machine::new();
+    m.gpr[RAX as usize] = 0xDEAD_BEEF_1234_5678;
+    m.xmm[0] = !0u128; // garbage that must be cleared
+    assert!(m.run(&ld.ops));
+    assert_eq!(m.xmm[0], 0x1234_5678u128, "movd zero-extends to 128");
+
+    // movq xmm0, rax — low 64 = rax, upper 64 zeroed.
+    let bq = asm(|a| a.movq(xmm0, rax).map(|_| ()));
+    let lq = lift(&bq, 0x1000);
+    assert!(lq.fully_supported, "movq xmm,rax should lift: {:?}", lq.ops);
+    let mut m = Machine::new();
+    m.gpr[RAX as usize] = 0xDEAD_BEEF_1234_5678;
+    m.xmm[0] = !0u128;
+    assert!(m.run(&lq.ops));
+    assert_eq!(m.xmm[0], 0xDEAD_BEEF_1234_5678u128, "movq zero-extends to 128");
+}
+
+#[test]
+fn movd_movq_xmm_to_gpr_ground_truth() {
+    // movd eax, xmm0 — eax = xmm0[31:0]; rax upper 32 zeroed.
+    let bd = asm(|a| a.movd(eax, xmm0).map(|_| ()));
+    let ld = lift(&bd, 0x1000);
+    assert!(ld.fully_supported);
+    let mut m = Machine::new();
+    m.gpr[RAX as usize] = 0xFFFF_FFFF_FFFF_FFFF;
+    m.xmm[0] = 0xAAAA_BBBB_CCCC_DDDD_1111_2222_3333_4444u128;
+    assert!(m.run(&ld.ops));
+    assert_eq!(m.gpr[RAX as usize], 0x3333_4444, "movd extracts low 32, zero-extends rax");
+
+    // movq rax, xmm0 — rax = xmm0[63:0].
+    let bq = asm(|a| a.movq(rax, xmm0).map(|_| ()));
+    let lq = lift(&bq, 0x1000);
+    assert!(lq.fully_supported);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xAAAA_BBBB_CCCC_DDDD_1111_2222_3333_4444u128;
+    assert!(m.run(&lq.ops));
+    assert_eq!(m.gpr[RAX as usize], 0x1111_2222_3333_4444, "movq extracts low 64");
+}
+
+#[test]
+fn movd_movq_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let cases: &[(&str, Build, bool)] = &[
+        ("movd_to", |a| a.movd(xmm0, ecx).map(|_| ()), false),
+        ("movq_to", |a| a.movq(xmm0, rcx).map(|_| ()), false),
+        ("movd_from", |a| a.movd(ecx, xmm0).map(|_| ()), true),
+        ("movq_from", |a| a.movq(rcx, xmm0).map(|_| ()), true),
+        ("movd_to_mem", |a| a.movd(xmm0, dword_ptr(rax)).map(|_| ()), false),
+        ("movq_from_mem", |a| a.movq(qword_ptr(rax), xmm0).map(|_| ()), true),
+    ];
+    for (name, build, _from) in cases {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x30D0_0000 + name.len() as u64);
+        for trial in 0..60 {
+            let mut gpr = [0u64; 16];
+            gpr[RCX as usize] = rng.next();
+            gpr[RAX as usize] = MEM_BASE + 0x80;
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            let mut seed = vec![0u8; 0xA0];
+            let m = rng.next();
+            seed[0x80..0x88].copy_from_slice(&m.to_le_bytes());
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
+        }
+    }
+}

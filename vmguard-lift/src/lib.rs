@@ -581,6 +581,14 @@ pub enum Op {
     /// (arithmetic). `kind` reuses `ShiftKind` (Shl/Shr/Sar). PSRA has no
     /// 64-bit lane form in SSE2.
     XmmShift { kind: ShiftKind, dst: u8, count: XmmShiftCount, lane_bytes: u8 },
+    /// MOVD/MOVQ, GPR/mem → XMM: `dst` low `width` (4 or 8) bytes = `src`,
+    /// with the rest of the 128-bit register zeroed. `src` is a GPR or memory.
+    MovToXmm { dst: u8, src: Rm, width: u8 },
+    /// MOVD/MOVQ, XMM → GPR/mem: `dst` = the low `width` (4 or 8) bytes of the
+    /// XMM `src`. A register destination follows normal GPR-width semantics
+    /// (a 32-bit write zero-extends); a memory destination stores `width`
+    /// bytes.
+    MovFromXmm { dst: Rm, src: u8, width: u8 },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1094,6 +1102,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
+        Movd | Movq => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
     }
@@ -1302,6 +1311,51 @@ fn lift_sse(instr: &Instruction) -> Op {
                 _ => return unsupported(instr),
             };
             return Op::XmmShift { kind, dst, count, lane_bytes };
+        }
+        Movd | Movq => {
+            let width = if instr.mnemonic() == Movq { 8 } else { 4 };
+            let o0_xmm = instr.op_register(0).is_xmm();
+            let o1_xmm = instr.op_register(1).is_xmm();
+            if o0_xmm && !o1_xmm {
+                // xmm <- gpr/mem
+                let dst = match xmm_idx(instr.op_register(0)) {
+                    Some(d) => d,
+                    None => return unsupported(instr),
+                };
+                let src = match instr.op_kind(1) {
+                    OpKind::Register => match map_reg(instr.op_register(1)) {
+                        Some(g) => Rm::Reg(g),
+                        None => return unsupported(instr),
+                    },
+                    OpKind::Memory => match mem_ref(instr) {
+                        Some(m) => Rm::Mem(m),
+                        None => return unsupported(instr),
+                    },
+                    _ => return unsupported(instr),
+                };
+                return Op::MovToXmm { dst, src, width };
+            }
+            if o1_xmm && !o0_xmm {
+                // gpr/mem <- xmm
+                let src = match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                };
+                let dst = match instr.op_kind(0) {
+                    OpKind::Register => match map_reg(instr.op_register(0)) {
+                        Some(g) => Rm::Reg(g),
+                        None => return unsupported(instr),
+                    },
+                    OpKind::Memory => match mem_ref(instr) {
+                        Some(m) => Rm::Mem(m),
+                        None => return unsupported(instr),
+                    },
+                    _ => return unsupported(instr),
+                };
+                return Op::MovFromXmm { dst, src, width };
+            }
+            // xmm<-xmm MOVQ (zero-extend) not handled in this slice yet.
+            return unsupported(instr);
         }
         _ => {}
     }
@@ -2255,6 +2309,16 @@ impl Machine {
                     };
                     let a = self.xmm[*dst as usize];
                     self.xmm[*dst as usize] = packed_shift(a, *kind, cnt, *lane_bytes);
+                }
+                Op::MovToXmm { dst, src, width } => {
+                    let w = if *width == 8 { Width::W64 } else { Width::W32 };
+                    let v = self.read_rm(*src, w) & w.mask();
+                    self.xmm[*dst as usize] = v as u128;
+                }
+                Op::MovFromXmm { dst, src, width } => {
+                    let w = if *width == 8 { Width::W64 } else { Width::W32 };
+                    let v = (self.xmm[*src as usize] & (w.mask() as u128)) as u64;
+                    self.write_rm(*dst, w, v);
                 }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {

@@ -1487,6 +1487,31 @@ MOVLHPS/MOVHLPS — then MOVD/MOVQ (GPR↔XMM), after which the SSE2
 surface a C/C++ compiler emits is essentially all virtualizable; AVX
 (VEX, 3-operand/256-bit) stays a VM-exit candidate.
 
+### Increment 37 — MOVD/MOVQ (the GPR↔XMM bridge)
+
+`Op::MovToXmm { dst, src, width }` (MOVD/MOVQ GPR-or-mem → XMM:
+zero-extend the low 4/8 bytes into the whole register) and
+`Op::MovFromXmm { dst, src, width }` (MOVD/MOVQ XMM → GPR-or-mem: a
+register destination follows GPR-width semantics, a memory one stores
+4/8 bytes). The XMM↔XMM MOVQ (F3 0F 7E, upper-zeroing) is deferred
+(lifts as unsupported for now). VM: `XMM_FROM_GPR` (0x48) /
+`XMM_TO_GPR` (0x49); the compiler bridges memory operands through the
+existing LOAD/STORE and `read_gpr`/`write_gpr`.
+
+**Tests:** 3 new pipeline tests (118 total). Two assert exact ground
+truth — `movd xmm0,eax` zero-extends to 128, `movq xmm0,rax` likewise;
+`movd eax,xmm0` extracts the low 32 and zero-extends RAX, `movq
+rax,xmm0` extracts the low 64 — and one sweeps all six forms (reg↔reg
+both widths, and the mem forms) for Machine-vs-VM agreement.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 118 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+The GPR↔XMM data path is now covered, so an int→xmm→convert→back round
+trip virtualizes end-to-end. **Next:** the lane shuffles/unpacks
+(PSHUFD, SHUFPS/PD, PUNPCK*) and the XMM↔XMM MOVQ-zero form; AVX/VEX
+remains a VM-exit candidate.
+
 ---
 
 # Roadmap, honestly

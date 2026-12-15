@@ -1661,6 +1661,31 @@ impl Compiler {
                 self.b.xmm_movmsk(tmp, *src, k);
                 self.write_gpr(*dst, dst.width, tmp);
             }
+            Op::MovToXmm { dst, src, width } => {
+                let w = if *width == 8 { Width::W64 } else { Width::W32 };
+                let src_reg = match src {
+                    Rm::Reg(g) => self.read_gpr(*g, w),
+                    Rm::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        let tmp = self.b.reg();
+                        self.b.load(tmp, addr, mem_width(w), false);
+                        tmp
+                    }
+                };
+                self.b.xmm_from_gpr(*dst, src_reg, *width);
+            }
+            Op::MovFromXmm { dst, src, width } => {
+                let w = if *width == 8 { Width::W64 } else { Width::W32 };
+                let tmp = self.b.reg();
+                self.b.xmm_to_gpr(tmp, *src, *width);
+                match dst {
+                    Rm::Reg(g) => self.write_gpr(*g, w, tmp),
+                    Rm::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.store(addr, tmp, mem_width(w));
+                    }
+                }
+            }
             Op::XmmShift { kind, dst, count, lane_bytes } => {
                 let k = match kind {
                     ShiftKind::Shl => 0,

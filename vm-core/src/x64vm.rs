@@ -252,6 +252,12 @@ pub const XMM_PSHIFT_RR: u8 = 0x46;
 /// `XMM_PSHIFT_RM dst_xmm, addr_reg, kind, lane_bytes` — packed shift whose
 /// count is the low 64 bits of the m128 at `reg[addr_reg]`.
 pub const XMM_PSHIFT_RM: u8 = 0x47;
+/// `XMM_FROM_GPR dst_xmm, src_reg, width` — MOVD/MOVQ GPR→XMM: write the low
+/// `width` (4/8) bytes of `reg[src_reg]` into `dst_xmm`, zeroing the rest.
+pub const XMM_FROM_GPR: u8 = 0x48;
+/// `XMM_TO_GPR dst_reg, src_xmm, width` — MOVD/MOVQ XMM→GPR: `reg[dst_reg]` =
+/// the low `width` (4/8) bytes of `src_xmm` (zero-extended to 64).
+pub const XMM_TO_GPR: u8 = 0x49;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -910,6 +916,18 @@ impl Builder {
         self.r(addr);
         self.u8(kind);
         self.u8(lane_bytes);
+    }
+    pub fn xmm_from_gpr(&mut self, dst: u8, src: Reg, width: u8) {
+        self.u8(XMM_FROM_GPR);
+        self.u8(dst);
+        self.r(src);
+        self.u8(width);
+    }
+    pub fn xmm_to_gpr(&mut self, dst: Reg, src: u8, width: u8) {
+        self.u8(XMM_TO_GPR);
+        self.r(dst);
+        self.u8(src);
+        self.u8(width);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -1977,6 +1995,18 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let r = packed_shift(a, kind, count, lane).ok_or(VmError::BadOpcode(kind))?;
                     self.set_xmm(d, r);
+                }
+                XMM_FROM_GPR => {
+                    let (d, src, width) = (c.xmm()?, c.reg()?, c.u8()?);
+                    let mask = if width >= 8 { u64::MAX } else { (1u64 << (width as u32 * 8)) - 1 };
+                    let v = self.get(src)? & mask;
+                    self.set_xmm(d, v as u128);
+                }
+                XMM_TO_GPR => {
+                    let (d, src, width) = (c.reg()?, c.xmm()?, c.u8()?);
+                    let mask: u128 = if width >= 8 { u64::MAX as u128 } else { (1u128 << (width as u32 * 8)) - 1 };
+                    let v = (self.get_xmm(src) & mask) as u64;
+                    self.set(d, v)?;
                 }
                 BSF => {
                     let dst = c.reg()?;
