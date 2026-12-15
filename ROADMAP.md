@@ -1576,6 +1576,23 @@ vector/FP state across the boundary. The SSE work from inc25–38 is now
 live end-to-end, and a future VM-exit passthrough for the SSE/AVX tail
 has the XMM marshalling it needs.
 
+### Increment 40 — lane interleave (PUNPCKL/H*, UNPCKL/HPS, UNPCKL/HPD)
+
+`Op::XmmUnpack { high, dst, src, lane_bytes }` interleaves the low
+(`high`=false) or high (`high`=true) `lanes/2` lanes of `dst` and
+`src`: result lane 2i ← dst lane, 2i+1 ← src lane. Covers all twelve
+mnemonics onto one op (byte/word/dword/qword granularity; the FP
+UNPCKxPS/PD are the dword/qword cases). Register source only. VM:
+`XMM_UNPCK` (0x4C); shared `unpack_lanes` helper.
+
+**Tests:** 3 new pipeline tests (123 total). `punpcklbw_ground_truth`
+asserts the byte-interleave (d0,s0,d1,s1,…); `punpckhqdq_ground_truth`
+asserts the high-qword pairing; `unpack_pipeline_agreement` sweeps all
+twelve mnemonics over random inputs.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 123 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

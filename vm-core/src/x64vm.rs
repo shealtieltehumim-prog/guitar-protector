@@ -264,6 +264,9 @@ pub const XMM_PSHUFD: u8 = 0x4A;
 /// `XMM_SHUFP dst_xmm, src_xmm, imm, double` — SHUFPS/SHUFPD: low half from
 /// `dst_xmm`, high half from `src_xmm`, selected by `imm`.
 pub const XMM_SHUFP: u8 = 0x4B;
+/// `XMM_UNPCK dst_xmm, src_xmm, high, lane_bytes` — PUNPCK/UNPCK interleave of
+/// the low (`high`=0) or high (`high`=1) halves of dst/src.
+pub const XMM_UNPCK: u8 = 0x4C;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,6 +396,24 @@ fn packed_addsub(a: u128, b: u128, sub: bool, lane_bytes: u8) -> u128 {
             av.wrapping_add(bv)
         } & lane_mask;
         out |= rv << shift;
+    }
+    out
+}
+
+/// PUNPCK/UNPCK interleave of the low/high halves of `d` and `s`. Mirrors the
+/// lifter's `unpack_lanes`.
+fn unpack_lanes(d: u128, s: u128, high: bool, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let lanes = 16 / lane_bytes as u32;
+    let half = lanes / 2;
+    let base = if high { half } else { 0 };
+    let mut out = 0u128;
+    for i in 0..half {
+        let dv = (d >> ((base + i) * bits)) & lane_mask;
+        let sv = (s >> ((base + i) * bits)) & lane_mask;
+        out |= dv << ((2 * i) * bits);
+        out |= sv << ((2 * i + 1) * bits);
     }
     out
 }
@@ -973,6 +994,13 @@ impl Builder {
         self.u8(src);
         self.u8(imm);
         self.u8(double as u8);
+    }
+    pub fn xmm_unpck(&mut self, dst: u8, src: u8, high: bool, lane_bytes: u8) {
+        self.u8(XMM_UNPCK);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(high as u8);
+        self.u8(lane_bytes);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -2062,6 +2090,12 @@ impl Vm {
                     let dv = self.get_xmm(d);
                     let sv = self.get_xmm(s);
                     self.set_xmm(d, shuffle_shufp(dv, sv, imm, double));
+                }
+                XMM_UNPCK => {
+                    let (d, s, high, lane) = (c.xmm()?, c.xmm()?, c.u8()? != 0, c.lane()?);
+                    let dv = self.get_xmm(d);
+                    let sv = self.get_xmm(s);
+                    self.set_xmm(d, unpack_lanes(dv, sv, high, lane));
                 }
                 BSF => {
                     let dst = c.reg()?;

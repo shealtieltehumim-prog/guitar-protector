@@ -598,6 +598,11 @@ pub enum Op {
     /// SHUFPS: dst dwords ← dst[imm0], dst[imm1], src[imm2], src[imm3].
     /// SHUFPD: dst qwords ← dst[imm0], src[imm1]. `src` is an XMM register.
     Shufp { dst: u8, src: u8, imm: u8, double: bool },
+    /// PUNPCKL/H*/UNPCKL/HPS/PD: interleave the low (`high`=false) or high
+    /// (`high`=true) `lanes/2` lanes of `dst` and `src`, lane size
+    /// `lane_bytes` ∈ {1,2,4,8}. Result lane `2i` ← dst lane, `2i+1` ← src
+    /// lane. `src` is an XMM register.
+    XmmUnpack { high: bool, dst: u8, src: u8, lane_bytes: u8 },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1113,6 +1118,9 @@ fn is_sse(instr: &Instruction) -> bool {
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Movd | Movq => true,
         Pshufd | Shufps | Shufpd => true,
+        Punpcklbw | Punpcklwd | Punpckldq | Punpcklqdq => true,
+        Punpckhbw | Punpckhwd | Punpckhdq | Punpckhqdq => true,
+        Unpcklps | Unpckhps | Unpcklpd | Unpckhpd => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
     }
@@ -1387,6 +1395,31 @@ fn lift_sse(instr: &Instruction) -> Op {
                 Shufps => Op::Shufp { dst, src, imm, double: false },
                 _ => Op::Shufp { dst, src, imm, double: true },
             };
+        }
+        Punpcklbw | Punpcklwd | Punpckldq | Punpcklqdq | Punpckhbw | Punpckhwd | Punpckhdq
+        | Punpckhqdq | Unpcklps | Unpckhps | Unpcklpd | Unpckhpd => {
+            let high = matches!(
+                instr.mnemonic(),
+                Punpckhbw | Punpckhwd | Punpckhdq | Punpckhqdq | Unpckhps | Unpckhpd
+            );
+            let lane_bytes = match instr.mnemonic() {
+                Punpcklbw | Punpckhbw => 1,
+                Punpcklwd | Punpckhwd => 2,
+                Punpckldq | Punpckhdq | Unpcklps | Unpckhps => 4,
+                _ => 8, // Punpcklqdq | Punpckhqdq | Unpcklpd | Unpckhpd
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            return Op::XmmUnpack { high, dst, src, lane_bytes };
         }
         _ => {}
     }
@@ -2359,6 +2392,11 @@ impl Machine {
                     let s = self.xmm[*src as usize];
                     self.xmm[*dst as usize] = shuffle_shufp(d, s, *imm, *double);
                 }
+                Op::XmmUnpack { high, dst, src, lane_bytes } => {
+                    let d = self.xmm[*dst as usize];
+                    let s = self.xmm[*src as usize];
+                    self.xmm[*dst as usize] = unpack_lanes(d, s, *high, *lane_bytes);
+                }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {
                         Width::W16 => Width::W8,
@@ -2815,6 +2853,25 @@ fn packed_addsub(a: u128, b: u128, sub: bool, lane_bytes: u8) -> u128 {
             av.wrapping_add(bv)
         } & lane_mask;
         out |= rv << shift;
+    }
+    out
+}
+
+/// PUNPCK/UNPCK interleave: take the low (or `high`) half of `d` and `s`'s
+/// lanes and interleave them (result lane 2i ← d, 2i+1 ← s). Mirrored in
+/// vm-core.
+fn unpack_lanes(d: u128, s: u128, high: bool, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let lanes = 16 / lane_bytes as u32;
+    let half = lanes / 2;
+    let base = if high { half } else { 0 };
+    let mut out = 0u128;
+    for i in 0..half {
+        let dv = (d >> ((base + i) * bits)) & lane_mask;
+        let sv = (s >> ((base + i) * bits)) & lane_mask;
+        out |= dv << ((2 * i) * bits);
+        out |= sv << ((2 * i + 1) * bits);
     }
     out
 }

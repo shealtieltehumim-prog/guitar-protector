@@ -3824,3 +3824,74 @@ fn shuffle_pipeline_agreement() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Lane interleave (PUNPCKL/H*, UNPCKL/HPS, UNPCKL/HPD)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn punpcklbw_ground_truth() {
+    // punpcklbw xmm0, xmm1 — interleave the low 8 bytes of each:
+    // out = d0,s0,d1,s1,...,d7,s7.
+    let bytes = asm(|a| a.punpcklbw(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "punpcklbw should lift: {:?}", lifted.ops);
+    let mut m = Machine::new();
+    // d bytes (low->high): 00,01,...,0F ; s bytes: 10,11,...,1F
+    m.xmm[0] = 0x0F0E0D0C_0B0A0908_07060504_03020100u128;
+    m.xmm[1] = 0x1F1E1D1C_1B1A1918_17161514_13121110u128;
+    assert!(m.run(&lifted.ops));
+    // out bytes: 00,10,01,11,02,12,...,07,17
+    assert_eq!(
+        m.xmm[0], 0x17_07_16_06_15_05_14_04_13_03_12_02_11_01_10_00u128,
+        "punpcklbw interleaves the low bytes"
+    );
+}
+
+#[test]
+fn punpckhqdq_ground_truth() {
+    // punpckhqdq xmm0, xmm1 — out = d_high64, s_high64.
+    let bytes = asm(|a| a.punpckhqdq(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDDDD_DDDD_DDDD_DDDD_1111_1111_1111_1111u128;
+    m.xmm[1] = 0xEEEE_EEEE_EEEE_EEEE_2222_2222_2222_2222u128;
+    assert!(m.run(&lifted.ops));
+    assert_eq!(
+        m.xmm[0], 0xEEEE_EEEE_EEEE_EEEE_DDDD_DDDD_DDDD_DDDDu128,
+        "punpckhqdq takes the high qword of each"
+    );
+}
+
+#[test]
+fn unpack_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("punpcklbw", |a| a.punpcklbw(xmm0, xmm1).map(|_| ())),
+        ("punpcklwd", |a| a.punpcklwd(xmm0, xmm1).map(|_| ())),
+        ("punpckldq", |a| a.punpckldq(xmm0, xmm1).map(|_| ())),
+        ("punpcklqdq", |a| a.punpcklqdq(xmm0, xmm1).map(|_| ())),
+        ("punpckhbw", |a| a.punpckhbw(xmm0, xmm1).map(|_| ())),
+        ("punpckhwd", |a| a.punpckhwd(xmm0, xmm1).map(|_| ())),
+        ("punpckhdq", |a| a.punpckhdq(xmm0, xmm1).map(|_| ())),
+        ("punpckhqdq", |a| a.punpckhqdq(xmm0, xmm1).map(|_| ())),
+        ("unpcklps", |a| a.unpcklps(xmm0, xmm1).map(|_| ())),
+        ("unpckhps", |a| a.unpckhps(xmm0, xmm1).map(|_| ())),
+        ("unpcklpd", |a| a.unpcklpd(xmm0, xmm1).map(|_| ())),
+        ("unpckhpd", |a| a.unpckhpd(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x0097_0000 + name.len() as u64);
+        for trial in 0..40 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
