@@ -1221,6 +1221,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pinsrb | Pinsrw | Pinsrd | Pinsrq => instr.op_kind(1) == OpKind::Register,
         Pextrb | Pextrw | Pextrd | Pextrq => instr.op_kind(0) == OpKind::Register,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
+        Pcmpeqq | Pcmpgtq => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Movd | Movq => true,
@@ -1606,12 +1607,13 @@ fn lift_sse(instr: &Instruction) -> Op {
             let index = instr.immediate8() & (lanes - 1);
             return Op::XmmExtract { dst, src, elem_bytes, index };
         }
-        Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
-            let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
+        Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpeqq | Pcmpgtb | Pcmpgtw | Pcmpgtd | Pcmpgtq => {
+            let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd | Pcmpgtq);
             let lane_bytes = match instr.mnemonic() {
                 Pcmpeqb | Pcmpgtb => 1,
                 Pcmpeqw | Pcmpgtw => 2,
-                _ => 4, // Pcmpeqd | Pcmpgtd
+                Pcmpeqd | Pcmpgtd => 4,
+                _ => 8, // Pcmpeqq | Pcmpgtq
             };
             let dst = match xmm_operand(instr, 0) {
                 Some(XmmMem::Xmm(d)) => d,

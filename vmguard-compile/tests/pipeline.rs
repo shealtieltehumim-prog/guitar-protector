@@ -4177,6 +4177,52 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn pcmpq_ground_truth() {
+    // PCMPEQQ: per 64-bit lane, all-ones if equal else zero.
+    let b = asm(|a| a.pcmpeqq(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pcmpeqq should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0001_DEAD_BEEF_CAFE_F00Du128; // lane1=1, lane0=...
+    m.xmm[1] = 0x0000_0000_0000_0002_DEAD_BEEF_CAFE_F00Du128; // lane1=2(!=), lane0 equal
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0x0000_0000_0000_0000_FFFF_FFFF_FFFF_FFFFu128, "pcmpeqq lanes");
+
+    // PCMPGTQ: signed per-lane greater-than. lane0: 1 > -1 (0xFFFF...FFFF) -> true.
+    let b = asm(|a| a.pcmpgtq(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0005_0000_0000_0000_0001u128; // lane1=5, lane0=1
+    m.xmm[1] = 0x0000_0000_0000_0005_FFFF_FFFF_FFFF_FFFFu128; // lane1=5(eq), lane0=-1
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0x0000_0000_0000_0000_FFFF_FFFF_FFFF_FFFFu128, "pcmpgtq signed lanes");
+}
+
+#[test]
+fn pcmpq_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pcmpeqq", |a| a.pcmpeqq(xmm0, xmm1).map(|_| ())),
+        ("pcmpgtq", |a| a.pcmpgtq(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 17));
+        for trial in 0..60 {
+            let mut xmm = [0u128; 16];
+            // Bias toward equal lanes sometimes so the eq path fires.
+            let base = rng.next() as u128;
+            xmm[0] = (base << 64) | rng.next() as u128;
+            xmm[1] = if trial % 3 == 0 { xmm[0] } else { ((rng.next() as u128) << 64) | rng.next() as u128 };
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn pinsr_pextr_ground_truth() {
     // PINSRW xmm0, eax, 3: insert low 16 bits of eax into word lane 3 of xmm0.
     let b = asm(|a| a.pinsrw(xmm0, eax, 3u32).map(|_| ()));

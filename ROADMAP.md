@@ -1907,6 +1907,35 @@ protect 8.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 55 — 64-bit packed compare (PCMPEQQ/PCMPGTQ, SSE4.1/4.2)
+
+Completes the packed-compare family (b/w/d already present) with the
+64-bit-lane variants: PCMPEQQ (SSE4.1 equality) and PCMPGTQ (SSE4.2
+signed greater-than). Both reuse the existing `Op::XmmPackedCmp` and the
+already lane-generic `packed_cmp` helper (its sign-extension and lane
+loop handle `lane_bytes == 8` unchanged), so this increment is a
+pure-frontend addition: two mnemonics wired into `is_sse` and
+`lift_sse` with `lane_bytes = 8`, no new VM opcode, compiler arm or
+helper.
+
+**Tests:** 2 new pipeline tests (153 total). `pcmpq_ground_truth` checks
+a mixed equal/not-equal pair (PCMPEQQ) and the signed `1 > -1` lane
+(PCMPGTQ, which a naive unsigned compare would get wrong);
+`pcmpq_pipeline_agreement` sweeps both, forcing equal operands on every
+third trial so the all-ones path fires.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 153 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
+This brings the virtualized SSE surface to: SSE/SSE2 scalar+packed FP,
+the full SSE2 packed-integer arithmetic/logic/shift/shuffle set, the
+common SSSE3 ops (PSHUFB/PABS/PALIGNR) and the common SSE4.1/4.2 ops
+(PMOVSX/ZX, PINSR/PEXTR, PCMPEQQ/PCMPGTQ) — enough to virtualize the
+vector code mainstream MSVC/LLVM output actually emits, each op verified
+bit-exactly against the reference interpreter.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly
