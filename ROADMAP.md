@@ -1512,6 +1512,36 @@ trip virtualizes end-to-end. **Next:** the lane shuffles/unpacks
 (PSHUFD, SHUFPS/PD, PUNPCK*) and the XMM↔XMM MOVQ-zero form; AVX/VEX
 remains a VM-exit candidate.
 
+### Increment 38 — imm8 lane shuffles (PSHUFD / SHUFPS / SHUFPD)
+
+`Op::Pshufd { dst, src, imm }` permutes the four 32-bit lanes of `src`
+by the 2-bit fields of `imm`. `Op::Shufp { dst, src, imm, double }`
+is SHUFPS/SHUFPD: the low half of the result is selected from `dst`,
+the high half from `src`, by `imm` (dword granularity for PS, qword
+for PD). Register source only for now (memory-source shuffles lift as
+unsupported). VM: `XMM_PSHUFD` (0x4A) / `XMM_SHUFP` (0x4B); shared
+`shuffle_pshufd` / `shuffle_shufp` helpers.
+
+**Tests:** 2 new pipeline tests (120 total). `pshufd_ground_truth`
+asserts `pshufd …, 0b00011011` reverses the four dwords;
+`shuffle_pipeline_agreement` sweeps PSHUFD/SHUFPS/SHUFPD across several
+immediates and random inputs for Machine-vs-VM agreement.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 120 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**SSE sub-phase status.** Over increments 25–38 the scalar SSE/SSE2
+surface (moves, arithmetic, compares, the full conversion matrix,
+sqrt, min/max) and the common packed surface (128-bit bitwise, packed
+add/sub, packed compare, sign-mask extract, packed shifts, MOVD/MOVQ,
+and the imm8 shuffles) are all **fully virtualized and differentially
+tested bit-exactly** against the reference `Machine` — 120 pipeline
+tests. Remaining SSE tail (PUNPCK*/MOVLHPS/PALIGNR, packed MUL, the
+XMM↔XMM MOVQ-zero form, string-SIMD like PCMPESTRI) plus all of
+AVX/AVX-512 are candidates either for further virtualization or the
+mandate-sanctioned VM-exit fallback — the latter gated on wiring XMM
+state through the native enter/exit stub (the one open runtime item).
+
 ---
 
 # Roadmap, honestly

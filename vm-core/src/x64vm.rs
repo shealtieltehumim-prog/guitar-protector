@@ -258,6 +258,12 @@ pub const XMM_FROM_GPR: u8 = 0x48;
 /// `XMM_TO_GPR dst_reg, src_xmm, width` — MOVD/MOVQ XMM→GPR: `reg[dst_reg]` =
 /// the low `width` (4/8) bytes of `src_xmm` (zero-extended to 64).
 pub const XMM_TO_GPR: u8 = 0x49;
+/// `XMM_PSHUFD dst_xmm, src_xmm, imm` — permute the four 32-bit lanes of
+/// `src_xmm` into `dst_xmm` by the 2-bit fields of `imm`.
+pub const XMM_PSHUFD: u8 = 0x4A;
+/// `XMM_SHUFP dst_xmm, src_xmm, imm, double` — SHUFPS/SHUFPD: low half from
+/// `dst_xmm`, high half from `src_xmm`, selected by `imm`.
+pub const XMM_SHUFP: u8 = 0x4B;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,6 +395,32 @@ fn packed_addsub(a: u128, b: u128, sub: bool, lane_bytes: u8) -> u128 {
         out |= rv << shift;
     }
     out
+}
+
+/// PSHUFD: permute the four 32-bit lanes of `s` by `imm`. Mirrors the lifter.
+fn shuffle_pshufd(s: u128, imm: u8) -> u128 {
+    let dw = |i: u32| (s >> (i * 32)) & 0xFFFF_FFFF;
+    let mut out = 0u128;
+    for i in 0..4u32 {
+        let sel = ((imm >> (2 * i)) & 3) as u32;
+        out |= dw(sel) << (i * 32);
+    }
+    out
+}
+
+/// SHUFPS/SHUFPD: low half from `d`, high half from `s`, selected by `imm`.
+/// Mirrors the lifter's `shuffle_shufp`.
+fn shuffle_shufp(d: u128, s: u128, imm: u8, double: bool) -> u128 {
+    if double {
+        let qw = |x: u128, i: u32| (x >> (i * 64)) & (u64::MAX as u128);
+        qw(d, (imm & 1) as u32) | (qw(s, ((imm >> 1) & 1) as u32) << 64)
+    } else {
+        let dw = |x: u128, i: u32| (x >> (i * 32)) & 0xFFFF_FFFF;
+        dw(d, (imm & 3) as u32)
+            | (dw(d, ((imm >> 2) & 3) as u32) << 32)
+            | (dw(s, ((imm >> 4) & 3) as u32) << 64)
+            | (dw(s, ((imm >> 6) & 3) as u32) << 96)
+    }
 }
 
 /// Packed integer shift over `16/lane_bytes` lanes by `count` (clamped).
@@ -928,6 +960,19 @@ impl Builder {
         self.r(dst);
         self.u8(src);
         self.u8(width);
+    }
+    pub fn xmm_pshufd(&mut self, dst: u8, src: u8, imm: u8) {
+        self.u8(XMM_PSHUFD);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(imm);
+    }
+    pub fn xmm_shufp(&mut self, dst: u8, src: u8, imm: u8, double: bool) {
+        self.u8(XMM_SHUFP);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(imm);
+        self.u8(double as u8);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -2007,6 +2052,16 @@ impl Vm {
                     let mask: u128 = if width >= 8 { u64::MAX as u128 } else { (1u128 << (width as u32 * 8)) - 1 };
                     let v = (self.get_xmm(src) & mask) as u64;
                     self.set(d, v)?;
+                }
+                XMM_PSHUFD => {
+                    let (d, s, imm) = (c.xmm()?, c.xmm()?, c.u8()?);
+                    self.set_xmm(d, shuffle_pshufd(self.get_xmm(s), imm));
+                }
+                XMM_SHUFP => {
+                    let (d, s, imm, double) = (c.xmm()?, c.xmm()?, c.u8()?, c.u8()? != 0);
+                    let dv = self.get_xmm(d);
+                    let sv = self.get_xmm(s);
+                    self.set_xmm(d, shuffle_shufp(dv, sv, imm, double));
                 }
                 BSF => {
                     let dst = c.reg()?;

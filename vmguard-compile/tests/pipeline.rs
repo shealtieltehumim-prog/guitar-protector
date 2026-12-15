@@ -3778,3 +3778,49 @@ fn movd_movq_pipeline_agreement() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// imm8 lane shuffles (PSHUFD / SHUFPS / SHUFPD)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pshufd_ground_truth() {
+    // pshufd xmm0, xmm1, 0b00_01_10_11 — out lanes 0..3 select src 3,2,1,0.
+    let bytes = asm(|a| a.pshufd(xmm0, xmm1, 0b00_01_10_11u32).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "pshufd should lift: {:?}", lifted.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = 0xDDDD_DDDD_CCCC_CCCC_BBBB_BBBB_AAAA_AAAAu128;
+    assert!(m.run(&lifted.ops));
+    assert_eq!(
+        m.xmm[0], 0xAAAA_AAAA_BBBB_BBBB_CCCC_CCCC_DDDD_DDDDu128,
+        "pshufd reverses the four dwords"
+    );
+}
+
+#[test]
+fn shuffle_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler, u32) -> Result<(), IcedError>;
+    let ops: &[(&str, Build)] = &[
+        ("pshufd", |a, imm| a.pshufd(xmm0, xmm1, imm).map(|_| ())),
+        ("shufps", |a, imm| a.shufps(xmm0, xmm1, imm).map(|_| ())),
+        ("shufpd", |a, imm| a.shufpd(xmm0, xmm1, imm).map(|_| ())),
+    ];
+    for (name, build) in ops {
+        let is_pd = *name == "shufpd";
+        let mut rng = Rng(0x58FF_0000 + name.len() as u64);
+        for imm_trial in 0..8u32 {
+            let imm = if is_pd { imm_trial & 3 } else { rng.next() as u32 & 0xFF };
+            let bytes = asm(|a| build(a, imm));
+            let lifted = lift(&bytes, 0x1000);
+            assert!(lifted.fully_supported, "{name} imm={imm} should lift: {:?}", lifted.ops);
+            let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+            for trial in 0..20 {
+                let mut xmm = [0u128; 16];
+                xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+                xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+                compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+            }
+        }
+    }
+}

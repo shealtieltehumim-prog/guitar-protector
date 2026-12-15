@@ -1686,6 +1686,8 @@ impl Compiler {
                     }
                 }
             }
+            Op::Pshufd { dst, src, imm } => self.b.xmm_pshufd(*dst, *src, *imm),
+            Op::Shufp { dst, src, imm, double } => self.b.xmm_shufp(*dst, *src, *imm, *double),
             Op::XmmShift { kind, dst, count, lane_bytes } => {
                 let k = match kind {
                     ShiftKind::Shl => 0,

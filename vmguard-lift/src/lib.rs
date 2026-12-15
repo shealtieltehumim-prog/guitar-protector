@@ -589,6 +589,15 @@ pub enum Op {
     /// (a 32-bit write zero-extends); a memory destination stores `width`
     /// bytes.
     MovFromXmm { dst: Rm, src: u8, width: u8 },
+    /// PSHUFD: `dst` dword i = `src` dword `(imm >> 2i) & 3`, for i in 0..4
+    /// (a pure permutation of the source's four 32-bit lanes). `src` is an
+    /// XMM register (memory form not yet lifted).
+    Pshufd { dst: u8, src: u8, imm: u8 },
+    /// SHUFPS (`double`=false) / SHUFPD (`double`=true): the low half of the
+    /// result is selected from `dst`, the high half from `src`, by `imm`.
+    /// SHUFPS: dst dwords ← dst[imm0], dst[imm1], src[imm2], src[imm3].
+    /// SHUFPD: dst qwords ← dst[imm0], src[imm1]. `src` is an XMM register.
+    Shufp { dst: u8, src: u8, imm: u8, double: bool },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1103,6 +1112,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Movd | Movq => true,
+        Pshufd | Shufps | Shufpd => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
     }
@@ -1356,6 +1366,27 @@ fn lift_sse(instr: &Instruction) -> Op {
             }
             // xmm<-xmm MOVQ (zero-extend) not handled in this slice yet.
             return unsupported(instr);
+        }
+        Pshufd | Shufps | Shufpd => {
+            // imm8 is op2 for PSHUFD (3 operands) and SHUFPS/PD (3 operands).
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            // Register source only for now.
+            let src = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let imm = instr.immediate8();
+            return match instr.mnemonic() {
+                Pshufd => Op::Pshufd { dst, src, imm },
+                Shufps => Op::Shufp { dst, src, imm, double: false },
+                _ => Op::Shufp { dst, src, imm, double: true },
+            };
         }
         _ => {}
     }
@@ -2320,6 +2351,14 @@ impl Machine {
                     let v = (self.xmm[*src as usize] & (w.mask() as u128)) as u64;
                     self.write_rm(*dst, w, v);
                 }
+                Op::Pshufd { dst, src, imm } => {
+                    self.xmm[*dst as usize] = shuffle_pshufd(self.xmm[*src as usize], *imm);
+                }
+                Op::Shufp { dst, src, imm, double } => {
+                    let d = self.xmm[*dst as usize];
+                    let s = self.xmm[*src as usize];
+                    self.xmm[*dst as usize] = shuffle_shufp(d, s, *imm, *double);
+                }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {
                         Width::W16 => Width::W8,
@@ -2778,6 +2817,36 @@ fn packed_addsub(a: u128, b: u128, sub: bool, lane_bytes: u8) -> u128 {
         out |= rv << shift;
     }
     out
+}
+
+/// PSHUFD: permute the four 32-bit lanes of `s` by the 2-bit fields of `imm`.
+/// Mirrored in vm-core.
+fn shuffle_pshufd(s: u128, imm: u8) -> u128 {
+    let dw = |i: u32| (s >> (i * 32)) & 0xFFFF_FFFF;
+    let mut out = 0u128;
+    for i in 0..4u32 {
+        let sel = ((imm >> (2 * i)) & 3) as u32;
+        out |= dw(sel) << (i * 32);
+    }
+    out
+}
+
+/// SHUFPS (`double`=false) / SHUFPD (`double`=true): low half from `d`, high
+/// half from `s`, selected by `imm`. Mirrored in vm-core.
+fn shuffle_shufp(d: u128, s: u128, imm: u8, double: bool) -> u128 {
+    if double {
+        let qw = |x: u128, i: u32| (x >> (i * 64)) & (u64::MAX as u128);
+        let lo = qw(d, (imm & 1) as u32);
+        let hi = qw(s, ((imm >> 1) & 1) as u32);
+        lo | (hi << 64)
+    } else {
+        let dw = |x: u128, i: u32| (x >> (i * 32)) & 0xFFFF_FFFF;
+        let l0 = dw(d, (imm & 3) as u32);
+        let l1 = dw(d, ((imm >> 2) & 3) as u32);
+        let l2 = dw(s, ((imm >> 4) & 3) as u32);
+        let l3 = dw(s, ((imm >> 6) & 3) as u32);
+        l0 | (l1 << 32) | (l2 << 64) | (l3 << 96)
+    }
 }
 
 /// Packed integer shift over `16 / lane_bytes` lanes by `count` (clamped: a
