@@ -4104,6 +4104,79 @@ fn packed_mul_pipeline_agreement() {
 }
 
 #[test]
+fn pminmax_ground_truth() {
+    // PMINUB: unsigned byte min, per lane. 0xFF vs 0x01 -> 0x01; 0x80 vs 0x7F -> 0x7F.
+    let b = asm(|a| a.pminub(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pminub should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_80FFu128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_7F01u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x7F01, "pminub bytes");
+
+    // PMAXSW: signed word max. 0x7FFF(32767) vs 0x8000(-32768) -> 0x7FFF;
+    // 0xFFFF(-1) vs 0x0001(1) -> 0x0001.
+    let b = asm(|a| a.pmaxsw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_FFFF_7FFFu128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0001_8000u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0x0001_7FFF, "pmaxsw words");
+
+    // PMINSD: signed dword min. 0x8000_0000(INT_MIN) vs 0x7FFF_FFFF -> INT_MIN.
+    let b = asm(|a| a.pminsd(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_8000_0000u128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_7FFF_FFFFu128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0x8000_0000, "pminsd dword");
+
+    // PMAXUD: unsigned dword max. 0x8000_0000 vs 0x7FFF_FFFF -> 0x8000_0000.
+    let b = asm(|a| a.pmaxud(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_8000_0000u128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_7FFF_FFFFu128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0x8000_0000, "pmaxud dword");
+}
+
+#[test]
+fn pminmax_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pminub", |a| a.pminub(xmm0, xmm1).map(|_| ())),
+        ("pmaxub", |a| a.pmaxub(xmm0, xmm1).map(|_| ())),
+        ("pminsw", |a| a.pminsw(xmm0, xmm1).map(|_| ())),
+        ("pmaxsw", |a| a.pmaxsw(xmm0, xmm1).map(|_| ())),
+        ("pminsb", |a| a.pminsb(xmm0, xmm1).map(|_| ())),
+        ("pmaxsb", |a| a.pmaxsb(xmm0, xmm1).map(|_| ())),
+        ("pminuw", |a| a.pminuw(xmm0, xmm1).map(|_| ())),
+        ("pmaxuw", |a| a.pmaxuw(xmm0, xmm1).map(|_| ())),
+        ("pminsd", |a| a.pminsd(xmm0, xmm1).map(|_| ())),
+        ("pmaxsd", |a| a.pmaxsd(xmm0, xmm1).map(|_| ())),
+        ("pminud", |a| a.pminud(xmm0, xmm1).map(|_| ())),
+        ("pmaxud", |a| a.pmaxud(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64));
+        for trial in 0..50 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn pack_saturate_ground_truth() {
     // PACKUSWB: 8 signed words -> 16 unsigned bytes, clamp to [0,255].
     // low xmm0 words = [0x00FF(255), 0x0100(256->255), 0xFFFF(-1->0), 0x007F(127)].

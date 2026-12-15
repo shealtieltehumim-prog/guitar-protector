@@ -1683,6 +1683,30 @@ protect 8.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 45 — packed integer min/max (PMIN*/PMAX*)
+
+`Op::XmmPackedMinMax { max, signed, dst, src, lane_bytes }` — lane-wise
+min or max over 1/2/4-byte lanes with a signed or unsigned per-lane
+comparison. One general op + helper covers the full set: SSE2
+(PMINUB/PMAXUB/PMINSW/PMAXSW) and the SSE4.1 widenings
+(PMINSB/PMAXSB/PMINUW/PMAXUW/PMINSD/PMAXSD/PMINUD/PMAXUD) — 12
+mnemonics. Signed lanes are compared by flipping the sign bit into
+unsigned order (no per-width sign-extension branch). `src` is an XMM reg
+or m128. VM: `XMM_PMINMAX_RR` (0x54) / `XMM_PMINMAX_RM` (0x55), flags
+bit0 = max, bit1 = signed; shared `packed_minmax` helper.
+
+**Tests:** 2 new pipeline tests (133 total). `pminmax_ground_truth`
+asserts the signed/unsigned boundary cases that distinguish the
+variants (PMINUB `0xFF`>`0x01`; PMAXSW `0x8000`(-32768)<`0x7FFF`;
+PMINSD picks INT_MIN; PMAXUD picks `0x8000_0000` as the larger
+*unsigned*); `pminmax_pipeline_agreement` sweeps all 12 mnemonics over
+random full-width inputs.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 133 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

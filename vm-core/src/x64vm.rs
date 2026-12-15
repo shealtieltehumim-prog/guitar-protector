@@ -286,6 +286,11 @@ pub const XMM_PMUL_RM: u8 = 0x51;
 pub const XMM_PACK_RR: u8 = 0x52;
 /// `XMM_PACK_RM dst_xmm, addr_reg, flags` — same, src from memory.
 pub const XMM_PACK_RM: u8 = 0x53;
+/// `XMM_PMINMAX_RR dst_xmm, src_xmm, flags, lane_bytes` — packed integer
+/// min/max; `flags` bit0 = max (else min), bit1 = signed comparison.
+pub const XMM_PMINMAX_RR: u8 = 0x54;
+/// `XMM_PMINMAX_RM dst_xmm, addr_reg, flags, lane_bytes` — same, src from memory.
+pub const XMM_PMINMAX_RM: u8 = 0x55;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,6 +469,35 @@ fn packed_pack(a: u128, b: u128, flags: u8) -> u128 {
             let lane_idx = reg_idx as u32 * in_lanes + i;
             out |= ((clamped as u128) & out_mask) << (lane_idx * out_bits);
         }
+    }
+    out
+}
+
+/// Packed integer min/max over `16/lane_bytes` lanes (1/2/4 bytes). `flags`
+/// bit0 = max (else min), bit1 = signed comparison. Mirrors the lifter.
+fn packed_minmax(a: u128, b: u128, flags: u8, lane_bytes: u8) -> u128 {
+    let max = flags & 1 != 0;
+    let signed = flags & 2 != 0;
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / lane_bytes as u32;
+    let sign_bit = 1u128 << (bits - 1);
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = (a >> shift) & lane_mask;
+        let bv = (b >> shift) & lane_mask;
+        let pick_a = if signed {
+            let sa = av ^ sign_bit;
+            let sb = bv ^ sign_bit;
+            if max { sa >= sb } else { sa <= sb }
+        } else if max {
+            av >= bv
+        } else {
+            av <= bv
+        };
+        let lane = if pick_a { av } else { bv };
+        out |= lane << shift;
     }
     out
 }
@@ -1176,6 +1210,20 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(flags);
+    }
+    pub fn xmm_pminmax_rr(&mut self, dst: u8, src: u8, flags: u8, lane_bytes: u8) {
+        self.u8(XMM_PMINMAX_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(flags);
+        self.u8(lane_bytes);
+    }
+    pub fn xmm_pminmax_rm(&mut self, dst: u8, addr: Reg, flags: u8, lane_bytes: u8) {
+        self.u8(XMM_PMINMAX_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(flags);
+        self.u8(lane_bytes);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -2316,6 +2364,19 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, packed_pack(a, b, flags));
+                }
+                XMM_PMINMAX_RR => {
+                    let (d, s, flags, lane) = (c.xmm()?, c.xmm()?, c.u8()?, c.lane()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, packed_minmax(a, b, flags, lane));
+                }
+                XMM_PMINMAX_RM => {
+                    let (d, addr_reg, flags, lane) = (c.xmm()?, c.reg()?, c.u8()?, c.lane()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, packed_minmax(a, b, flags, lane));
                 }
                 BSF => {
                     let dst = c.reg()?;

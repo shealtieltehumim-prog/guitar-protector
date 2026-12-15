@@ -643,6 +643,11 @@ pub enum Op {
     /// `dst` then `src` into half-width lanes, saturating to the signed
     /// (`signed_out`) or unsigned output range. `src` is an XMM reg or m128.
     XmmPack { signed_out: bool, src_bits: u8, dst: u8, src: XmmMem },
+    /// Packed integer min/max: PMIN*/PMAX* over `lane_bytes`-wide lanes
+    /// (1/2/4), with `signed` selecting the per-lane comparison. `src` is an
+    /// XMM reg or m128. Covers the SSE2 set (PMINUB/PMAXUB/PMINSW/PMAXSW)
+    /// plus the SSE4.1 widenings.
+    XmmPackedMinMax { max: bool, signed: bool, dst: u8, src: XmmMem, lane_bytes: u8 },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1156,6 +1161,8 @@ fn is_sse(instr: &Instruction) -> bool {
         Paddsb | Paddsw | Paddusb | Paddusw | Psubsb | Psubsw | Psubusb | Psubusw => true,
         Pmullw | Pmulld | Pmulhw | Pmulhuw => true,
         Packsswb | Packssdw | Packuswb => true,
+        Pminub | Pmaxub | Pminsw | Pmaxsw => true,
+        Pminsb | Pmaxsb | Pminuw | Pmaxuw | Pminsd | Pmaxsd | Pminud | Pmaxud => true,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
@@ -1361,6 +1368,31 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPack { signed_out, src_bits, dst, src };
+        }
+        Pminub | Pmaxub | Pminsw | Pmaxsw | Pminsb | Pmaxsb | Pminuw | Pmaxuw | Pminsd
+        | Pmaxsd | Pminud | Pmaxud => {
+            let max = matches!(
+                instr.mnemonic(),
+                Pmaxub | Pmaxsw | Pmaxsb | Pmaxuw | Pmaxsd | Pmaxud
+            );
+            let signed = matches!(
+                instr.mnemonic(),
+                Pminsw | Pmaxsw | Pminsb | Pmaxsb | Pminsd | Pmaxsd
+            );
+            let lane_bytes = match instr.mnemonic() {
+                Pminub | Pmaxub | Pminsb | Pmaxsb => 1,
+                Pminsw | Pmaxsw | Pminuw | Pmaxuw => 2,
+                _ => 4, // Pminsd | Pmaxsd | Pminud | Pmaxud
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedMinMax { max, signed, dst, src, lane_bytes };
         }
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
             let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
@@ -2509,6 +2541,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_pack(a, b, *src_bits, *signed_out);
                 }
+                Op::XmmPackedMinMax { max, signed, dst, src, lane_bytes } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_minmax(a, b, *max, *signed, *lane_bytes);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3202,6 +3242,35 @@ fn packed_pack(a: u128, b: u128, src_bits: u8, signed_out: bool) -> u128 {
             let lane_idx = reg_idx as u32 * in_lanes + i;
             out |= ((clamped as u128) & out_mask) << (lane_idx * out_bits);
         }
+    }
+    out
+}
+
+/// Packed integer min/max over `16/lane_bytes` lanes (1/2/4 bytes).
+/// `max` selects max vs min; `signed` selects the per-lane comparison.
+/// Mirrored in vm-core.
+fn packed_minmax(a: u128, b: u128, max: bool, signed: bool, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / lane_bytes as u32;
+    let sign_bit = 1u128 << (bits - 1);
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = (a >> shift) & lane_mask;
+        let bv = (b >> shift) & lane_mask;
+        let pick_a = if signed {
+            // Compare as signed by flipping the sign bit into an unsigned order.
+            let sa = av ^ sign_bit;
+            let sb = bv ^ sign_bit;
+            if max { sa >= sb } else { sa <= sb }
+        } else if max {
+            av >= bv
+        } else {
+            av <= bv
+        };
+        let lane = if pick_a { av } else { bv };
+        out |= lane << shift;
     }
     out
 }

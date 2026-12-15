@@ -1686,6 +1686,16 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmPackedMinMax { max, signed, dst, src, lane_bytes } => {
+                let flags = (*max as u8) | ((*signed as u8) << 1);
+                match src {
+                    XmmMem::Xmm(s) => self.b.xmm_pminmax_rr(*dst, *s, flags, *lane_bytes),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pminmax_rm(*dst, addr, flags, *lane_bytes);
+                    }
+                }
+            }
             Op::XmmMoveMask { dst, src, kind } => {
                 let k = match kind {
                     MaskKind::Byte => 0,
