@@ -1748,6 +1748,15 @@ impl Compiler {
             Op::XmmPackedWiden { dst, src, src_bytes, dst_bytes, signed } => {
                 self.b.xmm_pmovx_rr(*dst, *src, *src_bytes, *dst_bytes, *signed);
             }
+            Op::XmmInsert { dst, src, elem_bytes, index } => {
+                let src_reg = self.read_gpr(*src, Width::W64);
+                self.b.xmm_insert(*dst, src_reg, *elem_bytes, *index);
+            }
+            Op::XmmExtract { dst, src, elem_bytes, index } => {
+                let tmp = self.b.reg();
+                self.b.xmm_extract(tmp, *src, *elem_bytes, *index);
+                self.write_gpr(*dst, dst.width, tmp);
+            }
             Op::XmmMoveMask { dst, src, kind } => {
                 let k = match kind {
                     MaskKind::Byte => 0,

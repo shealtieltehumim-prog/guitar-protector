@@ -684,6 +684,12 @@ pub enum Op {
     /// of `src` (each `src_bytes` wide) and sign- or zero-extend each to
     /// `dst_bytes`. Register source only. Covers all 12 SSE4.1 variants.
     XmmPackedWiden { dst: u8, src: u8, src_bytes: u8, dst_bytes: u8, signed: bool },
+    /// PINSRB/W/D/Q — insert the low `elem_bytes` of GPR `src` into XMM `dst`
+    /// at lane `index` (already reduced mod the lane count). GPR source only.
+    XmmInsert { dst: u8, src: Gpr, elem_bytes: u8, index: u8 },
+    /// PEXTRB/W/D/Q — extract lane `index` (reduced mod the lane count) of
+    /// XMM `src` into GPR `dst`, zero-extended. GPR destination only.
+    XmmExtract { dst: Gpr, src: u8, elem_bytes: u8, index: u8 },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1212,6 +1218,8 @@ fn is_sse(instr: &Instruction) -> bool {
         Pmovzxbw | Pmovzxbd | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq => {
             instr.op_register(1).is_xmm()
         }
+        Pinsrb | Pinsrw | Pinsrd | Pinsrq => instr.op_kind(1) == OpKind::Register,
+        Pextrb | Pextrw | Pextrd | Pextrq => instr.op_kind(0) == OpKind::Register,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
@@ -1553,6 +1561,50 @@ fn lift_sse(instr: &Instruction) -> Op {
                 _ => return unsupported(instr),
             };
             return Op::XmmPackedWiden { dst, src, src_bytes, dst_bytes, signed };
+        }
+        Pinsrb | Pinsrw | Pinsrd | Pinsrq => {
+            let elem_bytes = match instr.mnemonic() {
+                Pinsrb => 1u8,
+                Pinsrw => 2,
+                Pinsrd => 4,
+                _ => 8, // Pinsrq
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match instr.op_kind(1) {
+                OpKind::Register => match map_reg(instr.op_register(1)) {
+                    Some(g) => g,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let lanes = 16 / elem_bytes;
+            let index = instr.immediate8() & (lanes - 1);
+            return Op::XmmInsert { dst, src, elem_bytes, index };
+        }
+        Pextrb | Pextrw | Pextrd | Pextrq => {
+            let elem_bytes = match instr.mnemonic() {
+                Pextrb => 1u8,
+                Pextrw => 2,
+                Pextrd => 4,
+                _ => 8, // Pextrq
+            };
+            let dst = match instr.op_kind(0) {
+                OpKind::Register => match map_reg(instr.op_register(0)) {
+                    Some(g) => g,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_idx(instr.op_register(1)) {
+                Some(s) => s,
+                None => return unsupported(instr),
+            };
+            let lanes = 16 / elem_bytes;
+            let index = instr.immediate8() & (lanes - 1);
+            return Op::XmmExtract { dst, src, elem_bytes, index };
         }
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
             let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
@@ -2767,6 +2819,21 @@ impl Machine {
                 Op::XmmPackedWiden { dst, src, src_bytes, dst_bytes, signed } => {
                     let v = self.xmm[*src as usize];
                     self.xmm[*dst as usize] = packed_widen(v, *src_bytes, *dst_bytes, *signed);
+                }
+                Op::XmmInsert { dst, src, elem_bytes, index } => {
+                    let bits = *elem_bytes as u32 * 8;
+                    let mask: u128 = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                    let v = (self.read(*src) as u128) & mask;
+                    let shift = *index as u32 * bits;
+                    let cur = self.xmm[*dst as usize];
+                    self.xmm[*dst as usize] = (cur & !(mask << shift)) | (v << shift);
+                }
+                Op::XmmExtract { dst, src, elem_bytes, index } => {
+                    let bits = *elem_bytes as u32 * 8;
+                    let mask: u128 = (1u128 << bits) - 1;
+                    let shift = *index as u32 * bits;
+                    let v = ((self.xmm[*src as usize] >> shift) & mask) as u64;
+                    self.write(*dst, v);
                 }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];

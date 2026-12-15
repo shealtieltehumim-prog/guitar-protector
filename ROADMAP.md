@@ -1878,6 +1878,35 @@ protect 8.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 54 — insert/extract lane (PINSR/PEXTR, SSE2+SSE4.1)
+
+Two ops bridging the GPR and XMM files, the staple scalar↔vector move:
+
+* `Op::XmmInsert { dst, src, elem_bytes, index }` — PINSRB/W/D/Q: insert
+  the low `elem_bytes` of GPR `src` into XMM lane `index`, leaving the
+  other lanes unchanged.
+* `Op::XmmExtract { dst, src, elem_bytes, index }` — PEXTRB/W/D/Q:
+  extract lane `index` of the XMM into GPR `dst`, zero-extended. The
+  compiler writes the result with the GPR operand width (W32 for B/W/D,
+  W64 for Q), so the upper bits zero exactly as x86 specifies.
+
+`index` is reduced mod the lane count at lift time. GPR register
+operands only — the memory forms are left `unsupported` for now. VM:
+`XMM_INSERT` (0x65) / `XMM_EXTRACT` (0x66), both taking a GPR reg, an
+XMM index, `elem_bytes` and `index`; the insert/extract math is inline
+in the dispatch (no shared helper needed).
+
+**Tests:** 2 new pipeline tests (151 total). `pinsr_pextr_ground_truth`
+pins PINSRW into word lane 3 and PEXTRD out of dword lane 2 with the
+upper GPR bits zeroed; `pinsr_pextr_pipeline_agreement` sweeps all eight
+mnemonics, each at a distinct lane index, with the GPR file seeded so
+compare_inner's GPR check validates PEXTR's writeback too.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 151 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

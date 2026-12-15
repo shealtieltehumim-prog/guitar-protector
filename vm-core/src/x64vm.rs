@@ -329,6 +329,12 @@ pub const XMM_PALIGNR_RM: u8 = 0x63;
 /// `XMM_PMOVX_RR dst_xmm, src_xmm, src_bytes, dst_bytes, signed` — packed
 /// widen (PMOVSX*/PMOVZX*): widen the low `16/dst_bytes` elements of src.
 pub const XMM_PMOVX_RR: u8 = 0x64;
+/// `XMM_INSERT dst_xmm, src_reg, elem_bytes, index` — PINSR: insert the low
+/// `elem_bytes` of a GPR into XMM lane `index`, other lanes unchanged.
+pub const XMM_INSERT: u8 = 0x65;
+/// `XMM_EXTRACT dst_reg, src_xmm, elem_bytes, index` — PEXTR: extract XMM
+/// lane `index` into a GPR (the caller applies the GPR write width).
+pub const XMM_EXTRACT: u8 = 0x66;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1480,6 +1486,20 @@ impl Builder {
         self.u8(src_bytes);
         self.u8(dst_bytes);
         self.u8(signed as u8);
+    }
+    pub fn xmm_insert(&mut self, dst: u8, src: Reg, elem_bytes: u8, index: u8) {
+        self.u8(XMM_INSERT);
+        self.u8(dst);
+        self.r(src);
+        self.u8(elem_bytes);
+        self.u8(index);
+    }
+    pub fn xmm_extract(&mut self, dst: Reg, src: u8, elem_bytes: u8, index: u8) {
+        self.u8(XMM_EXTRACT);
+        self.r(dst);
+        self.u8(src);
+        self.u8(elem_bytes);
+        self.u8(index);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -2727,6 +2747,23 @@ impl Vm {
                     let (d, s, sb, db, sg) = (c.xmm()?, c.xmm()?, c.u8()?, c.u8()?, c.u8()?);
                     let v = self.get_xmm(s);
                     self.set_xmm(d, packed_widen(v, sb, db, sg != 0));
+                }
+                XMM_INSERT => {
+                    let (d, src_reg, eb, idx) = (c.xmm()?, c.reg()?, c.u8()?, c.u8()?);
+                    let bits = eb as u32 * 8;
+                    let mask: u128 = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                    let v = (self.get(src_reg)? as u128) & mask;
+                    let shift = idx as u32 * bits;
+                    let cur = self.get_xmm(d);
+                    self.set_xmm(d, (cur & !(mask << shift)) | (v << shift));
+                }
+                XMM_EXTRACT => {
+                    let (dst_reg, s, eb, idx) = (c.reg()?, c.xmm()?, c.u8()?, c.u8()?);
+                    let bits = eb as u32 * 8;
+                    let mask: u128 = (1u128 << bits) - 1;
+                    let shift = idx as u32 * bits;
+                    let v = ((self.get_xmm(s) >> shift) & mask) as u64;
+                    self.set(dst_reg, v)?;
                 }
                 BSF => {
                     let dst = c.reg()?;

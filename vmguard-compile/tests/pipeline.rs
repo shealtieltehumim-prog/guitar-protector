@@ -4177,6 +4177,61 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn pinsr_pextr_ground_truth() {
+    // PINSRW xmm0, eax, 3: insert low 16 bits of eax into word lane 3 of xmm0.
+    let b = asm(|a| a.pinsrw(xmm0, eax, 3u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pinsrw should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x1111_2222_3333_4444_5555_6666_7777_8888u128;
+    m.gpr[0] = 0x0000_0000_DEAD_BEEF; // eax low 16 = 0xBEEF
+    assert!(m.run(&l.ops));
+    // word lane 3 = the 0x5555 group (bits 48..64), replaced by 0xBEEF.
+    assert_eq!(m.xmm[0], 0x1111_2222_3333_4444_BEEF_6666_7777_8888u128, "pinsrw lane 3");
+
+    // PEXTRD eax, xmm0, 2: extract dword lane 2 into eax (zero-extended).
+    let b = asm(|a| a.pextrd(eax, xmm0, 2u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pextrd should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x1111_2222_3333_4444_5555_6666_7777_8888u128;
+    m.gpr[0] = 0xFFFF_FFFF_FFFF_FFFF; // ensure upper 32 get zeroed
+    assert!(m.run(&l.ops));
+    // dword lane 2 (bits 64..96) = 0x3333_4444; eax zero-extended.
+    assert_eq!(m.gpr[0], 0x0000_0000_3333_4444, "pextrd lane 2 zero-extended");
+}
+
+#[test]
+fn pinsr_pextr_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    // Each variant uses a distinct lane index to exercise lane math.
+    let variants: &[(&str, Build)] = &[
+        ("pinsrb", |a| a.pinsrb(xmm0, eax, 11u32).map(|_| ())),
+        ("pinsrw", |a| a.pinsrw(xmm0, eax, 5u32).map(|_| ())),
+        ("pinsrd", |a| a.pinsrd(xmm0, eax, 3u32).map(|_| ())),
+        ("pinsrq", |a| a.pinsrq(xmm0, rax, 1u32).map(|_| ())),
+        ("pextrb", |a| a.pextrb(eax, xmm0, 13u32).map(|_| ())),
+        ("pextrw", |a| a.pextrw(eax, xmm0, 6u32).map(|_| ())),
+        ("pextrd", |a| a.pextrd(eax, xmm0, 1u32).map(|_| ())),
+        ("pextrq", |a| a.pextrq(rax, xmm0, 1u32).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 13));
+        for trial in 0..40 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            let mut gpr = [0u64; 16];
+            gpr[0] = rng.next(); // rax / eax
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn pmovx_ground_truth() {
     // PMOVZXBW: low 8 bytes of src -> 8 zero-extended words.
     // src low bytes = 0x80,0x01,0xFF,... -> words 0x0080,0x0001,0x00FF,...
