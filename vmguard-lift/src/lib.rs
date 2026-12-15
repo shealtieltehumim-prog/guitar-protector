@@ -714,6 +714,11 @@ pub enum Op {
     /// (2/4/8) lane, bit `i` of `imm` selects `src` (1) or `dst` (0). `src`
     /// is an XMM reg or m128.
     XmmBlendImm { lane_bytes: u8, imm: u8, dst: u8, src: XmmMem },
+    /// PBLENDVB/BLENDVPS/BLENDVPD — variable blend: per `lane_bytes` (1/4/8)
+    /// lane, the high bit of the corresponding lane of the implicit mask
+    /// register XMM0 selects `src` (1) or `dst` (0). `src` is an XMM reg or
+    /// m128.
+    XmmBlendVar { lane_bytes: u8, dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1252,6 +1257,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pmaddubsw => true,
         Pmulhrsw => true,
         Pblendw | Blendps | Blendpd => true,
+        Pblendvb | Blendvps | Blendvpd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Movd | Movq => true,
@@ -1736,6 +1742,23 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             let imm = instr.immediate8();
             return Op::XmmBlendImm { lane_bytes, imm, dst, src };
+        }
+        Pblendvb | Blendvps | Blendvpd => {
+            // Mask is the implicit XMM0; iced decodes just dst + src.
+            let lane_bytes = match instr.mnemonic() {
+                Pblendvb => 1u8,
+                Blendvps => 4,
+                _ => 8, // Blendvpd
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmBlendVar { lane_bytes, dst, src };
         }
         Pmovmskb | Movmskps | Movmskpd => {
             let kind = match instr.mnemonic() {
@@ -2999,6 +3022,15 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = blend_imm(d, s, *imm, *lane_bytes);
                 }
+                Op::XmmBlendVar { lane_bytes, dst, src } => {
+                    let d = self.xmm[*dst as usize];
+                    let s = match src {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    let mask = self.xmm[0]; // implicit XMM0
+                    self.xmm[*dst as usize] = blend_var(d, s, mask, *lane_bytes);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3826,6 +3858,23 @@ fn packed_haddsub(d: u128, s: u128, sub: bool, lane_bytes: u8) -> u128 {
             out |= v << (out_idx * bits);
             out_idx += 1;
         }
+    }
+    out
+}
+
+/// PBLENDVB/BLENDVPS/BLENDVPD — per `lane_bytes` (1/4/8) lane, the high bit
+/// of the `mask` lane selects `s` (1) or `d` (0). Mirrored in vm-core.
+fn blend_var(d: u128, s: u128, mask: u128, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let lanes = 16 / lane_bytes as u32;
+    let msb = 1u128 << (bits - 1);
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let take_src = (mask >> shift) & msb != 0;
+        let lane = if take_src { (s >> shift) & lane_mask } else { (d >> shift) & lane_mask };
+        out |= lane << shift;
     }
     out
 }

@@ -4177,6 +4177,57 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn blendvar_ground_truth() {
+    // PBLENDVB xmm1, xmm2 with implicit mask XMM0: per byte, mask MSB picks src.
+    let b = asm(|a| a.pblendvb(xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pblendvb should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = 0xDDDD_DDDD_DDDD_DDDD_DDDD_DDDD_DDDD_DDDDu128; // dst = D bytes
+    m.xmm[2] = 0x5555_5555_5555_5555_5555_5555_5555_5555u128; // src = 5 bytes
+    // mask XMM0: alternating 0x80 (src) / 0x00 (dst) per byte, byte0 = 0x80.
+    m.xmm[0] = 0x0080_0080_0080_0080_0080_0080_0080_0080u128;
+    assert!(m.run(&l.ops));
+    // even bytes (mask 0x80) -> src 0x55; odd bytes (mask 0x00) -> dst 0xDD.
+    assert_eq!(m.xmm[1], 0xDD55_DD55_DD55_DD55_DD55_DD55_DD55_DD55u128, "pblendvb mask");
+
+    // BLENDVPD xmm1, xmm2: per qword, mask MSB (bit 63) picks src.
+    let b = asm(|a| a.blendvpd(xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x1111_1111_1111_1111_2222_2222_2222_2222u128;
+    m.xmm[2] = 0xAAAA_AAAA_AAAA_AAAA_BBBB_BBBB_BBBB_BBBBu128;
+    // qword0 mask MSB clear -> dst; qword1 mask MSB set -> src.
+    m.xmm[0] = 0x8000_0000_0000_0000_0000_0000_0000_0000u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[1], 0xAAAA_AAAA_AAAA_AAAA_2222_2222_2222_2222u128, "blendvpd qword1=src");
+}
+
+#[test]
+fn blendvar_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pblendvb", |a| a.pblendvb(xmm1, xmm2).map(|_| ())),
+        ("blendvps", |a| a.blendvps(xmm1, xmm2).map(|_| ())),
+        ("blendvpd", |a| a.blendvpd(xmm1, xmm2).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 31));
+        for trial in 0..50 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128; // mask
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128; // dst
+            xmm[2] = ((rng.next() as u128) << 64) | rng.next() as u128; // src
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn blendimm_ground_truth() {
     // PBLENDW imm=0b10100101: words 0,2,5,7 from src; others from dst.
     let b = asm(|a| a.pblendw(xmm0, xmm1, 0b1010_0101u32).map(|_| ()));

@@ -1795,6 +1795,14 @@ impl Compiler {
                     self.b.xmm_blendimm_rm(*dst, addr, *imm, *lane_bytes);
                 }
             },
+            Op::XmmBlendVar { lane_bytes, dst, src } => match src {
+                // The mask is the implicit XMM0.
+                XmmMem::Xmm(s) => self.b.xmm_blendvar_rr(*dst, *s, 0, *lane_bytes),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_blendvar_rm(*dst, addr, 0, *lane_bytes);
+                }
+            },
             Op::XmmPtest { dst, src } => {
                 self.b.xmm_ptest(*dst, *src, ZF, CF);
                 // PTEST clears OF/AF/PF/SF.

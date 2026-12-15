@@ -2119,6 +2119,30 @@ protect 11.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 63 — variable blend (PBLENDVB/BLENDVPS/BLENDVPD, SSE4.1)
+
+`Op::XmmBlendVar { lane_bytes, dst, src }` — per `lane_bytes` (1 byte /
+4 dword / 8 qword) lane, the **high bit** of the corresponding lane of
+the implicit mask register **XMM0** selects `src` (1) or `dst` (0). This
+is the data-dependent vector select (the `select`/`blend` an
+auto-vectorizer emits for a per-element condition). iced decodes these
+with two explicit operands and XMM0 implicit, confirmed by a probe; the
+lifter hardcodes the mask as XMM0 and the `Machine` reads `self.xmm[0]`.
+`src` is an XMM reg or m128. VM: `XMM_BLENDVAR_RR` (0x74) /
+`XMM_BLENDVAR_RM` (0x75), carrying the mask XMM index (always 0) so the
+VM stays general; shared `blend_var` helper.
+
+**Tests:** 2 new pipeline tests (167 total). `blendvar_ground_truth`
+pins a PBLENDVB with an alternating byte mask and a BLENDVPD selecting
+the high qword via bit 63; `blendvar_pipeline_agreement` sweeps all
+three mnemonics with XMM0/dst/src independently seeded. With the
+immediate blends (inc62) this completes the SSE4.1 blend family.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 167 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly
