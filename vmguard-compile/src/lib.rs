@@ -29,8 +29,8 @@ use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
 use vmguard_lift::{
     AluKind, AluSrc, BitCountKind, BitTestKind, Cc, ExtSrc, FpArithKind, Gpr, Lifted, MaskKind,
-    MemRef, Op, Operand, RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind, StringKind,
-    UnKind, Width, XmmBitKind, XmmLaneKind, XmmMem, XmmShiftCount,
+    MemRef, MulKind, Op, Operand, RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind,
+    StringKind, UnKind, Width, XmmBitKind, XmmLaneKind, XmmMem, XmmShiftCount,
 };
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
@@ -1661,6 +1661,21 @@ impl Compiler {
                     self.b.xmm_pcmp_rm(*dst, addr, *gt, *lane_bytes);
                 }
             },
+            Op::XmmPackedMul { kind, dst, src } => {
+                let k = match kind {
+                    MulKind::LowW => 0,
+                    MulKind::LowD => 1,
+                    MulKind::HighW => 2,
+                    MulKind::HighUw => 3,
+                };
+                match src {
+                    XmmMem::Xmm(s) => self.b.xmm_pmul_rr(*dst, *s, k),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pmul_rm(*dst, addr, k);
+                    }
+                }
+            }
             Op::XmmMoveMask { dst, src, kind } => {
                 let k = match kind {
                     MaskKind::Byte => 0,

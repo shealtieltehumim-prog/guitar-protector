@@ -4041,3 +4041,64 @@ fn saturating_pipeline_agreement() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Packed integer multiply (PMULLW / PMULLD / PMULHW / PMULHUW)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_mul_ground_truth() {
+    // pmullw: low 16 of each 16-bit product. 0x0003 * 0x0005 = 0x000F (word0);
+    // 0x1000 * 0x0010 = 0x10000 -> low16 = 0x0000 (word1).
+    let b = asm(|a| a.pmullw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pmullw should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_1000_0003u128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0010_0005u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0x0000_000F, "pmullw low words");
+
+    // pmulhw: signed high 16. (-1) * (-1) = 1 -> high16 = 0.
+    // 0x4000(16384) * 0x0004 = 0x10000 -> high16 = 0x0001.
+    let b = asm(|a| a.pmulhw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_4000_FFFFu128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0004_FFFFu128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0x0001_0000, "pmulhw signed high words");
+
+    // pmulhuw: unsigned high 16. 0xFFFF * 0xFFFF = 0xFFFE0001 -> high16 = 0xFFFE.
+    let b = asm(|a| a.pmulhuw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_FFFFu128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_FFFFu128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0xFFFE, "pmulhuw unsigned high word");
+}
+
+#[test]
+fn packed_mul_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pmullw", |a| a.pmullw(xmm0, xmm1).map(|_| ())),
+        ("pmulld", |a| a.pmulld(xmm0, xmm1).map(|_| ())),
+        ("pmulhw", |a| a.pmulhw(xmm0, xmm1).map(|_| ())),
+        ("pmulhuw", |a| a.pmulhuw(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64));
+        for trial in 0..60 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}

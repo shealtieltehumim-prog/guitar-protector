@@ -257,6 +257,19 @@ pub enum XmmBitKind {
     AndNot,
 }
 
+/// Packed-multiply kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MulKind {
+    /// PMULLW: low 16 bits of each 16-bit product.
+    LowW,
+    /// PMULLD: low 32 bits of each 32-bit product.
+    LowD,
+    /// PMULHW: high 16 bits of each signed 16-bit product.
+    HighW,
+    /// PMULHUW: high 16 bits of each unsigned 16-bit product.
+    HighUw,
+}
+
 /// 64-bit lane move kind for the MOVQ-zero / MOVLHPS / MOVHLPS family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XmmLaneKind {
@@ -622,6 +635,9 @@ pub enum Op {
     /// signed (`signed`=true) or unsigned lane range. `src` is an XMM reg or
     /// m128.
     XmmPackedSat { sub: bool, signed: bool, dst: u8, src: XmmMem, lane_bytes: u8 },
+    /// Packed integer multiply: PMULLW/PMULLD (low bits) and PMULHW/PMULHUW
+    /// (high 16 bits, signed/unsigned). `src` is an XMM reg or m128.
+    XmmPackedMul { kind: MulKind, dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1133,6 +1149,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Xorps | Xorpd | Andps | Andpd | Orps | Orpd | Andnps | Andnpd => true,
         Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq => true,
         Paddsb | Paddsw | Paddusb | Paddusw | Psubsb | Psubsw | Psubusb | Psubusw => true,
+        Pmullw | Pmulld | Pmulhw | Pmulhuw => true,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
@@ -1305,6 +1322,23 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedSat { sub, signed, dst, src, lane_bytes };
+        }
+        Pmullw | Pmulld | Pmulhw | Pmulhuw => {
+            let kind = match instr.mnemonic() {
+                Pmullw => MulKind::LowW,
+                Pmulld => MulKind::LowD,
+                Pmulhw => MulKind::HighW,
+                _ => MulKind::HighUw,
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedMul { kind, dst, src };
         }
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
             let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
@@ -2437,6 +2471,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_cmp(a, b, *gt, *lane_bytes);
                 }
+                Op::XmmPackedMul { kind, dst, src } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_mul(a, b, *kind);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3061,6 +3103,43 @@ fn xmm_movemask(v: u128, kind: MaskKind) -> u64 {
         }
     }
     mask
+}
+
+/// Packed integer multiply. PMULLW (16-bit low), PMULLD (32-bit low),
+/// PMULHW (signed 16-bit high), PMULHUW (unsigned 16-bit high). Mirrored in
+/// vm-core.
+fn packed_mul(a: u128, b: u128, kind: MulKind) -> u128 {
+    let (bits, high, signed) = match kind {
+        MulKind::LowW => (16u32, false, false),
+        MulKind::LowD => (32, false, false),
+        MulKind::HighW => (16, true, true),
+        MulKind::HighUw => (16, true, false),
+    };
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 128 / bits;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = (a >> shift) & lane_mask;
+        let bv = (b >> shift) & lane_mask;
+        let prod: i128 = if signed {
+            let smax = (1i128 << (bits - 1)) - 1;
+            let sx = |v: u128| -> i128 {
+                let v = v as i128;
+                if v > smax { v - (1i128 << bits) } else { v }
+            };
+            sx(av) * sx(bv)
+        } else {
+            (av as i128) * (bv as i128)
+        };
+        let lane = if high {
+            ((prod >> bits) as u128) & lane_mask
+        } else {
+            (prod as u128) & lane_mask
+        };
+        out |= lane << shift;
+    }
+    out
 }
 
 /// Saturating packed integer add/sub over `16/lane_bytes` lanes (1 or 2

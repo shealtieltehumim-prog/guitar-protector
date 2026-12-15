@@ -1637,6 +1637,24 @@ extremes so saturation actually fires.
 **Counts.** vmguard-lift 30 · vmguard-compile 127 · vm-core 196 ·
 protect 8.  clippy clean; Windows check passes.
 
+### Increment 43 — packed integer multiply (PMULLW/PMULLD/PMULHW/PMULHUW)
+
+`Op::XmmPackedMul { kind, dst, src }` — PMULLW (16-bit low), PMULLD
+(32-bit low), PMULHW (signed 16-bit high), PMULHUW (unsigned 16-bit
+high). Products are computed in `i128` (a 32-bit lane product can reach
+~2^64, which overflows i64 — caught by a test and fixed). `src` is an
+XMM reg or m128. VM: `XMM_PMUL_RR` (0x50) / `XMM_PMUL_RM` (0x51);
+shared `packed_mul` helper.
+
+**Tests:** 2 new pipeline tests (129 total). `packed_mul_ground_truth`
+asserts exact results including the high-word subtleties (signed
+`0x4000*4 = 0x10000` → high 0x0001; unsigned `0xFFFF*0xFFFF` → high
+0xFFFE); `packed_mul_pipeline_agreement` sweeps all four mnemonics over
+random full-width inputs (which is what surfaced the i64 overflow).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 129 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

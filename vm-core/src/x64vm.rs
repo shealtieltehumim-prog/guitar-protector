@@ -275,6 +275,11 @@ pub const XMM_LANEMOVE: u8 = 0x4D;
 pub const XMM_PSAT_RR: u8 = 0x4E;
 /// `XMM_PSAT_RM dst_xmm, addr_reg, flags, lane_bytes` — same, src from memory.
 pub const XMM_PSAT_RM: u8 = 0x4F;
+/// `XMM_PMUL_RR dst_xmm, src_xmm, kind` — packed multiply; `kind` 0=PMULLW,
+/// 1=PMULLD, 2=PMULHW (signed high), 3=PMULHUW (unsigned high).
+pub const XMM_PMUL_RR: u8 = 0x50;
+/// `XMM_PMUL_RM dst_xmm, addr_reg, kind` — same, src from memory.
+pub const XMM_PMUL_RM: u8 = 0x51;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,6 +390,43 @@ fn fp_to_int(val: f64, truncate: bool, dst64: bool) -> u64 {
             (rounded as i32) as u32 as u64
         }
     }
+}
+
+/// Packed integer multiply. `kind` 0=PMULLW, 1=PMULLD, 2=PMULHW (signed high),
+/// 3=PMULHUW (unsigned high). `None` for a bad `kind`. Mirrors the lifter.
+fn packed_mul(a: u128, b: u128, kind: u8) -> Option<u128> {
+    let (bits, high, signed) = match kind {
+        0 => (16u32, false, false),
+        1 => (32, false, false),
+        2 => (16, true, true),
+        3 => (16, true, false),
+        _ => return None,
+    };
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 128 / bits;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = (a >> shift) & lane_mask;
+        let bv = (b >> shift) & lane_mask;
+        let prod: i128 = if signed {
+            let smax = (1i128 << (bits - 1)) - 1;
+            let sx = |v: u128| -> i128 {
+                let v = v as i128;
+                if v > smax { v - (1i128 << bits) } else { v }
+            };
+            sx(av) * sx(bv)
+        } else {
+            (av as i128) * (bv as i128)
+        };
+        let lane = if high {
+            ((prod >> bits) as u128) & lane_mask
+        } else {
+            (prod as u128) & lane_mask
+        };
+        out |= lane << shift;
+    }
+    Some(out)
 }
 
 /// Saturating packed integer add/sub (1- or 2-byte lanes). `flags` bit0=sub,
@@ -1071,6 +1113,18 @@ impl Builder {
         self.r(addr);
         self.u8(flags);
         self.u8(lane_bytes);
+    }
+    pub fn xmm_pmul_rr(&mut self, dst: u8, src: u8, kind: u8) {
+        self.u8(XMM_PMUL_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(kind);
+    }
+    pub fn xmm_pmul_rm(&mut self, dst: u8, addr: Reg, kind: u8) {
+        self.u8(XMM_PMUL_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(kind);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -2185,6 +2239,19 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, packed_sat(a, b, flags, lane));
+                }
+                XMM_PMUL_RR => {
+                    let (d, s, kind) = (c.xmm()?, c.xmm()?, c.u8()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, packed_mul(a, b, kind).ok_or(VmError::BadOpcode(kind))?);
+                }
+                XMM_PMUL_RM => {
+                    let (d, addr_reg, kind) = (c.xmm()?, c.reg()?, c.u8()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, packed_mul(a, b, kind).ok_or(VmError::BadOpcode(kind))?);
                 }
                 BSF => {
                     let dst = c.reg()?;
