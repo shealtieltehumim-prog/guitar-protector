@@ -1757,6 +1757,15 @@ impl Compiler {
                 self.b.xmm_extract(tmp, *src, *elem_bytes, *index);
                 self.write_gpr(*dst, dst.width, tmp);
             }
+            Op::XmmPtest { dst, src } => {
+                self.b.xmm_ptest(*dst, *src, ZF, CF);
+                // PTEST clears OF/AF/PF/SF.
+                let z = self.imm(0);
+                self.b.mov(OF, z);
+                self.b.mov(AF, z);
+                self.b.mov(PF, z);
+                self.b.mov(SF, z);
+            }
             Op::XmmMoveMask { dst, src, kind } => {
                 let k = match kind {
                     MaskKind::Byte => 0,

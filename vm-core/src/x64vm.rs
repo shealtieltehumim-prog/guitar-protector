@@ -335,6 +335,10 @@ pub const XMM_INSERT: u8 = 0x65;
 /// `XMM_EXTRACT dst_reg, src_xmm, elem_bytes, index` — PEXTR: extract XMM
 /// lane `index` into a GPR (the caller applies the GPR write width).
 pub const XMM_EXTRACT: u8 = 0x66;
+/// `XMM_PTEST dst_xmm, src_xmm, zf_reg, cf_reg` — PTEST: set `zf_reg` to
+/// `(dst & src)==0` and `cf_reg` to `(src & !dst)==0` over all 128 bits.
+/// The caller clears OF/AF/PF/SF separately.
+pub const XMM_PTEST: u8 = 0x67;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1500,6 +1504,13 @@ impl Builder {
         self.u8(src);
         self.u8(elem_bytes);
         self.u8(index);
+    }
+    pub fn xmm_ptest(&mut self, dst: u8, src: u8, zf: Reg, cf: Reg) {
+        self.u8(XMM_PTEST);
+        self.u8(dst);
+        self.u8(src);
+        self.r(zf);
+        self.r(cf);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -2764,6 +2775,13 @@ impl Vm {
                     let shift = idx as u32 * bits;
                     let v = ((self.get_xmm(s) >> shift) & mask) as u64;
                     self.set(dst_reg, v)?;
+                }
+                XMM_PTEST => {
+                    let (d, s, zf, cf) = (c.xmm()?, c.xmm()?, c.reg()?, c.reg()?);
+                    let dv = self.get_xmm(d);
+                    let sv = self.get_xmm(s);
+                    self.set(zf, ((dv & sv) == 0) as u64)?;
+                    self.set(cf, ((sv & !dv) == 0) as u64)?;
                 }
                 BSF => {
                     let dst = c.reg()?;

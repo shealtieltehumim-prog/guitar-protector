@@ -4177,6 +4177,61 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn ptest_ground_truth() {
+    // PTEST xmm0, xmm1: ZF = (xmm0 & xmm1)==0; CF = (xmm1 & ~xmm0)==0.
+    let b = asm(|a| a.ptest(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "ptest should lift: {:?}", l.ops);
+
+    // Disjoint bits: AND==0 -> ZF=1. xmm1 has bits outside xmm0 -> (xmm1&~xmm0)!=0 -> CF=0.
+    let mut m = Machine::new();
+    m.xmm[0] = 0x00FF_00FF_00FF_00FF_00FF_00FF_00FF_00FFu128;
+    m.xmm[1] = 0xFF00_FF00_FF00_FF00_FF00_FF00_FF00_FF00u128;
+    assert!(m.run(&l.ops));
+    assert!(m.zf, "ptest disjoint -> ZF=1");
+    assert!(!m.cf, "ptest disjoint -> CF=0");
+    assert!(!m.of && !m.sf && !m.pf && !m.af, "ptest clears OF/SF/PF/AF");
+
+    // xmm1 is a subset of xmm0's bits: AND!=0 -> ZF=0; (xmm1&~xmm0)==0 -> CF=1.
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128;
+    m.xmm[1] = 0x0000_0000_0000_0000_1234_5678_9ABC_DEF0u128;
+    assert!(m.run(&l.ops));
+    assert!(!m.zf, "ptest subset -> ZF=0");
+    assert!(m.cf, "ptest subset (xmm1 ⊆ xmm0) -> CF=1");
+
+    // ptest xmm0, xmm0 with xmm0 == 0: ZF=1 (and&0) and CF=1 (0 & ~0 == 0).
+    let b = asm(|a| a.ptest(xmm0, xmm0).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0;
+    assert!(m.run(&l.ops));
+    assert!(m.zf && m.cf, "ptest zero,zero -> ZF=1,CF=1");
+}
+
+#[test]
+fn ptest_pipeline_agreement() {
+    let bytes = asm(|a| a.ptest(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "ptest should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile ptest: {e:?}"));
+    let mut rng = Rng(0x3000_0D01u64 ^ 0x7074_7374u64);
+    for trial in 0..80 {
+        let mut xmm = [0u128; 16];
+        // Occasionally force subset / disjoint / zero relationships.
+        let a = ((rng.next() as u128) << 64) | rng.next() as u128;
+        xmm[0] = a;
+        xmm[1] = match trial % 4 {
+            0 => a,          // equal
+            1 => a & (((rng.next() as u128) << 64) | rng.next() as u128), // subset of a
+            2 => !a,         // disjoint from a
+            _ => ((rng.next() as u128) << 64) | rng.next() as u128,       // random
+        };
+        compare_once_xmm("ptest", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+    }
+}
+
+#[test]
 fn pcmpq_ground_truth() {
     // PCMPEQQ: per 64-bit lane, all-ones if equal else zero.
     let b = asm(|a| a.pcmpeqq(xmm0, xmm1).map(|_| ()));

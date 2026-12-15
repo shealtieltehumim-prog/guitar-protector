@@ -1936,6 +1936,46 @@ bit-exactly against the reference interpreter.
 
 ---
 
+### Increment 56 — vector flag test (PTEST, SSE4.1)
+
+`Op::XmmPtest { dst, src }` — the first *flag-producing* SSE op. Sets
+ZF = `(dst & src) == 0` and CF = `(src & !dst) == 0` over all 128 bits,
+and clears OF/AF/PF/SF (x86 leaves those zero). This is the idiom
+compilers emit for "is this vector all-zero?" (`ptest xmm,xmm`) and the
+all-ones / mask-subset checks in vectorized `memchr`/`strlen`. Register
+source only. VM: `XMM_PTEST` (0x67) takes the two XMM indices plus the
+ZF and CF virtual-register numbers and writes the two booleans; the
+compiler clears the other four flags with immediate moves. The lifter's
+`Machine` sets its `zf`/`cf` fields and zeroes the rest — so the
+differential harness's existing six-flag comparison validates it with no
+new plumbing.
+
+**Tests:** 2 new pipeline tests (155 total). `ptest_ground_truth`
+pins the disjoint (ZF=1,CF=0), subset (ZF=0,CF=1) and zero-vs-zero
+(ZF=1,CF=1) cases and the OF/SF/PF/AF clear; `ptest_pipeline_agreement`
+sweeps 80 trials that force equal/subset/disjoint/random relationships
+so both flags exercise both values.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 155 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
+**Note on what's deliberately *not* done yet.** While wiring PTEST I
+confirmed that `vm_run` (vmguard-protect/src/runtime.rs) still *aborts*
+on every VM-exit `VmError` (CALL/CPUID/RDTSC/XGETBV): the exits are
+defined and raised, but the outer re-entry loop that services them and
+resumes the VM does not exist, and the VM is not yet resumable from a
+mid-program exit. That — exit-servicing + VM resumability — is the real
+prerequisite for a *generic native passthrough* (running an
+otherwise-unliftable instruction natively and resuming), which is the
+next big lever for real-function coverage. It is a dedicated
+multi-layer effort (ending in hand-encoded stub codegen + a host
+execution test) and is intentionally left for a focused pass rather
+than rushed, to keep the "verified, not guessed" rule: no instruction
+will be marked virtualizable via passthrough until the whole path runs
+and is host-tested.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

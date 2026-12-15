@@ -690,6 +690,9 @@ pub enum Op {
     /// PEXTRB/W/D/Q — extract lane `index` (reduced mod the lane count) of
     /// XMM `src` into GPR `dst`, zero-extended. GPR destination only.
     XmmExtract { dst: Gpr, src: u8, elem_bytes: u8, index: u8 },
+    /// PTEST — set ZF = `(dst & src) == 0` and CF = `(src & !dst) == 0` over
+    /// all 128 bits; OF/AF/PF/SF are cleared. Register source only.
+    XmmPtest { dst: u8, src: u8 },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1222,6 +1225,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pextrb | Pextrw | Pextrd | Pextrq => instr.op_kind(0) == OpKind::Register,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pcmpeqq | Pcmpgtq => true,
+        Ptest => instr.op_kind(1) == OpKind::Register,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Movd | Movq => true,
@@ -1624,6 +1628,20 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedCmp { gt, dst, src, lane_bytes };
+        }
+        Ptest => {
+            let dst = match xmm_idx(instr.op_register(0)) {
+                Some(d) => d,
+                None => return unsupported(instr),
+            };
+            let src = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            return Op::XmmPtest { dst, src };
         }
         Pmovmskb | Movmskps | Movmskpd => {
             let kind = match instr.mnemonic() {
@@ -2836,6 +2854,16 @@ impl Machine {
                     let shift = *index as u32 * bits;
                     let v = ((self.xmm[*src as usize] >> shift) & mask) as u64;
                     self.write(*dst, v);
+                }
+                Op::XmmPtest { dst, src } => {
+                    let d = self.xmm[*dst as usize];
+                    let s = self.xmm[*src as usize];
+                    self.zf = (d & s) == 0;
+                    self.cf = (s & !d) == 0;
+                    self.of = false;
+                    self.sf = false;
+                    self.pf = false;
+                    self.af = false;
                 }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
