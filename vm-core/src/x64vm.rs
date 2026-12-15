@@ -375,6 +375,11 @@ pub const XMM_BLENDVAR_RM: u8 = 0x75;
 pub const XMM_ROUND_RR: u8 = 0x76;
 /// `XMM_ROUND_RM dst_xmm, addr_reg, flags, mode` — same, src from memory.
 pub const XMM_ROUND_RM: u8 = 0x77;
+/// `XMM_DP_RR dst_xmm, src_xmm, imm, double` — DPPS/DPPD dot product; `imm`
+/// high nibble = product mask, low nibble = result mask; `double` = DPPD.
+pub const XMM_DP_RR: u8 = 0x78;
+/// `XMM_DP_RM dst_xmm, addr_reg, imm, double` — same, src from memory.
+pub const XMM_DP_RM: u8 = 0x79;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -684,6 +689,37 @@ fn packed_haddsub(d: u128, s: u128, flags: u8, lane_bytes: u8) -> u128 {
         }
     }
     out
+}
+
+/// DPPS/DPPD — dot product. `imm` high nibble selects product lanes, low
+/// nibble selects result lanes. Sums in the hardware tree order so the FP
+/// rounding matches. Mirrors the lifter.
+fn fp_dot_product(a: u128, b: u128, imm: u8, double: bool) -> u128 {
+    if double {
+        let lane = |v: u128, i: u32| f64::from_bits(((v >> (i * 64)) & u64::MAX as u128) as u64);
+        let p = |i: u32| -> f64 {
+            if imm & (1 << (4 + i)) != 0 { lane(a, i) * lane(b, i) } else { 0.0 }
+        };
+        let s = p(0) + p(1);
+        let mut out = 0u128;
+        for i in 0..2u32 {
+            let r = if imm & (1 << i) != 0 { s } else { 0.0 };
+            out |= (r.to_bits() as u128) << (i * 64);
+        }
+        out
+    } else {
+        let lane = |v: u128, i: u32| f32::from_bits(((v >> (i * 32)) & 0xFFFF_FFFF) as u32);
+        let p = |i: u32| -> f32 {
+            if imm & (1 << (4 + i)) != 0 { lane(a, i) * lane(b, i) } else { 0.0 }
+        };
+        let s = (p(0) + p(1)) + (p(2) + p(3));
+        let mut out = 0u128;
+        for i in 0..4u32 {
+            let r = if imm & (1 << i) != 0 { s } else { 0.0 };
+            out |= (r.to_bits() as u128) << (i * 32);
+        }
+        out
+    }
 }
 
 /// Round one FP value (raw bits) to an integer value by `mode` (0 nearest-
@@ -1792,6 +1828,20 @@ impl Builder {
         self.r(addr);
         self.u8(flags);
         self.u8(mode);
+    }
+    pub fn xmm_dp_rr(&mut self, dst: u8, src: u8, imm: u8, double: bool) {
+        self.u8(XMM_DP_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(imm);
+        self.u8(double as u8);
+    }
+    pub fn xmm_dp_rm(&mut self, dst: u8, addr: Reg, imm: u8, double: bool) {
+        self.u8(XMM_DP_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(imm);
+        self.u8(double as u8);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -3180,6 +3230,19 @@ impl Vm {
                     let addr = self.get(addr_reg)?;
                     let sv = self.load_mem128(addr, 16);
                     self.set_xmm(d, round_xmm(self.get_xmm(d), sv, flags, mode));
+                }
+                XMM_DP_RR => {
+                    let (d, s, imm, dbl) = (c.xmm()?, c.xmm()?, c.u8()?, c.u8()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, fp_dot_product(a, b, imm, dbl != 0));
+                }
+                XMM_DP_RM => {
+                    let (d, addr_reg, imm, dbl) = (c.xmm()?, c.reg()?, c.u8()?, c.u8()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, fp_dot_product(a, b, imm, dbl != 0));
                 }
                 BSF => {
                     let dst = c.reg()?;

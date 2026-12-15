@@ -724,6 +724,11 @@ pub enum Op {
     /// every lane; otherwise only the low lane is rounded and the rest of
     /// `dst` is preserved. `src` is an XMM reg or m128.
     XmmRound { double: bool, packed: bool, mode: u8, dst: u8, src: XmmMem },
+    /// DPPS/DPPD — dot product. `imm` high nibble bits select which lane
+    /// products enter the sum; low nibble bits select which result lanes get
+    /// the sum (others zero). `double` selects 2×f64 vs 4×f32. `src` is an
+    /// XMM reg or m128.
+    XmmDotProduct { double: bool, imm: u8, dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1264,6 +1269,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pblendw | Blendps | Blendpd => true,
         Pblendvb | Blendvps | Blendvpd => true,
         Roundps | Roundpd | Roundss | Roundsd => true,
+        Dpps | Dppd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Movd | Movq => true,
@@ -1781,6 +1787,19 @@ fn lift_sse(instr: &Instruction) -> Op {
             // imm[2] set means "use MXCSR" (default round-to-nearest here).
             let mode = if imm & 0b100 != 0 { 0 } else { imm & 0b11 };
             return Op::XmmRound { double, packed, mode, dst, src };
+        }
+        Dpps | Dppd => {
+            let double = instr.mnemonic() == Dppd;
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            let imm = instr.immediate8();
+            return Op::XmmDotProduct { double, imm, dst, src };
         }
         Pmovmskb | Movmskps | Movmskpd => {
             let kind = match instr.mnemonic() {
@@ -3068,6 +3087,14 @@ impl Machine {
                         self.xmm[di] = (self.xmm[di] & !mask) | ((r as u128) & mask);
                     }
                 }
+                Op::XmmDotProduct { double, imm, dst, src } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = fp_dot_product(a, b, *imm, *double);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3897,6 +3924,38 @@ fn packed_haddsub(d: u128, s: u128, sub: bool, lane_bytes: u8) -> u128 {
         }
     }
     out
+}
+
+/// DPPS/DPPD — dot product. `imm` high nibble selects which lane products
+/// enter the sum; low nibble selects which result lanes receive the sum
+/// (others zero). Sums in the hardware's `(p0+p1)+(p2+p3)` tree order (DPPS)
+/// or `p0+p1` (DPPD) so the FP rounding matches. Mirrored in vm-core.
+fn fp_dot_product(a: u128, b: u128, imm: u8, double: bool) -> u128 {
+    if double {
+        let lane = |v: u128, i: u32| f64::from_bits(((v >> (i * 64)) & u64::MAX as u128) as u64);
+        let p = |i: u32| -> f64 {
+            if imm & (1 << (4 + i)) != 0 { lane(a, i) * lane(b, i) } else { 0.0 }
+        };
+        let s = p(0) + p(1);
+        let mut out = 0u128;
+        for i in 0..2u32 {
+            let r = if imm & (1 << i) != 0 { s } else { 0.0 };
+            out |= (r.to_bits() as u128) << (i * 64);
+        }
+        out
+    } else {
+        let lane = |v: u128, i: u32| f32::from_bits(((v >> (i * 32)) & 0xFFFF_FFFF) as u32);
+        let p = |i: u32| -> f32 {
+            if imm & (1 << (4 + i)) != 0 { lane(a, i) * lane(b, i) } else { 0.0 }
+        };
+        let s = (p(0) + p(1)) + (p(2) + p(3));
+        let mut out = 0u128;
+        for i in 0..4u32 {
+            let r = if imm & (1 << i) != 0 { s } else { 0.0 };
+            out |= (r.to_bits() as u128) << (i * 32);
+        }
+        out
+    }
 }
 
 /// Round one FP value (held as raw bits) to an integer value by `mode`

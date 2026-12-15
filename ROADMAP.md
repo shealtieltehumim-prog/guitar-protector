@@ -2187,6 +2187,33 @@ protect 11.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 66 — dot product (DPPS/DPPD, SSE4.1)
+
+`Op::XmmDotProduct { double, imm, dst, src }` — the imm8's high nibble
+selects which lane products enter the sum and its low nibble selects
+which result lanes receive the sum (others zeroed). The sum is computed
+in the hardware's tree order — `(p0+p1)+(p2+p3)` for DPPS, `p0+p1` for
+DPPD — so the FP rounding of the intermediate matches bit-for-bit.
+`src` is an XMM reg or m128. VM: `XMM_DP_RR` (0x78) / `XMM_DP_RM`
+(0x79); shared `fp_dot_product` helper.
+
+**Tests:** 2 new pipeline tests (173 total). `dpps_ground_truth` pins a
+full `[1,2,3,4]·[5,6,7,8]=70` broadcast, a product/result-masked DPPS
+(`0x31 → 17` in lane 0 only) and a masked DPPD (`→26` in lane 0);
+`dpps_pipeline_agreement` sweeps DPPS/DPPD with several masks over random
+inputs (Machine and VM agree on the same tree-ordered FP).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 173 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+This is effectively the end of the common SSE4.1/4.2 instruction surface
+reachable by the differential harness; the remaining tail (MPSADBW,
+PHMINPOSUW, the SSE4.2 PCMP*STR* string ops) is rare in compiler output,
+and the next large coverage step is AVX (VEX-encoded, 3-operand, and the
+256-bit YMM bank), a dedicated multi-increment effort.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

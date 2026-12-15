@@ -1813,6 +1813,13 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmDotProduct { double, imm, dst, src } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_dp_rr(*dst, *s, *imm, *double),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_dp_rm(*dst, addr, *imm, *double);
+                }
+            },
             Op::XmmPtest { dst, src } => {
                 self.b.xmm_ptest(*dst, *src, ZF, CF);
                 // PTEST clears OF/AF/PF/SF.

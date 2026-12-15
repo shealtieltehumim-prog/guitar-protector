@@ -4177,6 +4177,70 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn dpps_ground_truth() {
+    // DPPS imm=0xFF: all 4 products summed, broadcast to all 4 lanes.
+    // a=[1,2,3,4], b=[5,6,7,8]: 5+12+21+32 = 70.
+    let b = asm(|a| a.dpps(xmm0, xmm1, 0xFFu32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "dpps should lift: {:?}", l.ops);
+    let packf = |a: f32, b: f32, c: f32, d: f32| -> u128 {
+        (f32::to_bits(a) as u128)
+            | ((f32::to_bits(b) as u128) << 32)
+            | ((f32::to_bits(c) as u128) << 64)
+            | ((f32::to_bits(d) as u128) << 96)
+    };
+    let mut m = Machine::new();
+    m.xmm[0] = packf(1.0, 2.0, 3.0, 4.0);
+    m.xmm[1] = packf(5.0, 6.0, 7.0, 8.0);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], packf(70.0, 70.0, 70.0, 70.0), "dpps 0xFF all lanes = 70");
+
+    // DPPS imm=0x31: products of lanes 0,1 only (bits4,5); result to lane 0 only (bit0).
+    // 1*5 + 2*6 = 17 -> lane0; lanes1-3 = 0.
+    let b = asm(|a| a.dpps(xmm0, xmm1, 0x31u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = packf(1.0, 2.0, 3.0, 4.0);
+    m.xmm[1] = packf(5.0, 6.0, 7.0, 8.0);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], packf(17.0, 0.0, 0.0, 0.0), "dpps 0x31 masked");
+
+    // DPPD imm=0x31: products of both lanes (bits4,5); result to lane0 (bit0).
+    // 2.0*3.0 + 4.0*5.0 = 26.0 -> lane0.
+    let b = asm(|a| a.dppd(xmm0, xmm1, 0x31u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = ((f64::to_bits(4.0) as u128) << 64) | f64::to_bits(2.0) as u128;
+    m.xmm[1] = ((f64::to_bits(5.0) as u128) << 64) | f64::to_bits(3.0) as u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] as u64, f64::to_bits(26.0), "dppd lane0 = 26");
+    assert_eq!((m.xmm[0] >> 64) as u64, 0, "dppd lane1 masked to 0");
+}
+
+#[test]
+fn dpps_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("dpps_ff", |a| a.dpps(xmm0, xmm1, 0xFFu32).map(|_| ())),
+        ("dpps_71", |a| a.dpps(xmm0, xmm1, 0x71u32).map(|_| ())),
+        ("dppd_33", |a| a.dppd(xmm0, xmm1, 0x33u32).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 41));
+        for trial in 0..50 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn round_ground_truth() {
     // ROUNDPD mode 1 (floor): [2.7, -2.7] -> [2.0, -3.0].
     let b = asm(|a| a.roundpd(xmm0, xmm1, 1u32).map(|_| ()));
