@@ -1644,6 +1644,16 @@ impl Compiler {
                     self.b.xmm_padd_rm(*dst, addr, *sub, *lane_bytes);
                 }
             },
+            Op::XmmPackedSat { sub, signed, dst, src, lane_bytes } => {
+                let flags = (*sub as u8) | ((*signed as u8) << 1);
+                match src {
+                    XmmMem::Xmm(s) => self.b.xmm_psat_rr(*dst, *s, flags, *lane_bytes),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_psat_rm(*dst, addr, flags, *lane_bytes);
+                    }
+                }
+            }
             Op::XmmPackedCmp { gt, dst, src, lane_bytes } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_pcmp_rr(*dst, *s, *gt, *lane_bytes),
                 XmmMem::Mem(m) => {

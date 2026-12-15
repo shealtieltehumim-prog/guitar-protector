@@ -3961,3 +3961,83 @@ fn movlhps_movhlps_ground_truth() {
         compare_once_xmm("movhlps", trial, &lhl, &phl, [0u64; 16], [false; 6], xmm, None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Saturating packed add/sub (PADDS/US, PSUBS/US) — B/W lanes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn saturating_ground_truth() {
+    // paddusb: unsigned byte add with saturation to 0xFF.
+    let b = asm(|a| a.paddusb(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "paddusb should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    // byte0: 0xF0 + 0x20 = 0x110 -> sat 0xFF; byte1: 0x10 + 0x20 = 0x30.
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_10F0u128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_2020u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x30FF, "paddusb saturates byte0 to 0xFF");
+
+    // paddsb: signed byte add with saturation to [-128,127].
+    let b = asm(|a| a.paddsb(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    // byte0: 0x7F(127) + 0x01 = 128 -> sat 0x7F; byte1: 0x80(-128)+0xFF(-1)= -129 -> sat 0x80.
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_807Fu128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_FF01u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x807F, "paddsb saturates both bytes");
+
+    // psubusb: unsigned byte sub with saturation to 0.
+    let b = asm(|a| a.psubusb(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    // byte0: 0x10 - 0x20 -> sat 0; byte1: 0x50 - 0x20 = 0x30.
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_5010u128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_2020u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x3000, "psubusb saturates byte0 to 0");
+}
+
+#[test]
+fn saturating_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("paddsb", |a| a.paddsb(xmm0, xmm1).map(|_| ())),
+        ("paddsw", |a| a.paddsw(xmm0, xmm1).map(|_| ())),
+        ("paddusb", |a| a.paddusb(xmm0, xmm1).map(|_| ())),
+        ("paddusw", |a| a.paddusw(xmm0, xmm1).map(|_| ())),
+        ("psubsb", |a| a.psubsb(xmm0, xmm1).map(|_| ())),
+        ("psubsw", |a| a.psubsw(xmm0, xmm1).map(|_| ())),
+        ("psubusb", |a| a.psubusb(xmm0, xmm1).map(|_| ())),
+        ("psubusw", |a| a.psubusw(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x5A70_0000 + name.len() as u64);
+        for trial in 0..60 {
+            let mut xmm = [0u128; 16];
+            // Bias toward extreme lane values so saturation actually triggers.
+            let fill = |rng: &mut Rng| -> u128 {
+                let mut v = 0u128;
+                for k in 0..16 {
+                    let byte = match rng.next() % 4 {
+                        0 => 0x00,
+                        1 => 0x7F,
+                        2 => 0x80,
+                        _ => (rng.next() & 0xFF) as u128,
+                    };
+                    v |= byte << (k * 8);
+                }
+                v
+            };
+            xmm[0] = fill(&mut rng);
+            xmm[1] = fill(&mut rng);
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}

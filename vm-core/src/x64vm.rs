@@ -270,6 +270,11 @@ pub const XMM_UNPCK: u8 = 0x4C;
 /// `XMM_LANEMOVE dst_xmm, src_xmm, kind` — 64-bit lane move: 0=MOVQ zero-extend
 /// low 64, 1=MOVLHPS (dst high ← src low), 2=MOVHLPS (dst low ← src high).
 pub const XMM_LANEMOVE: u8 = 0x4D;
+/// `XMM_PSAT_RR dst_xmm, src_xmm, flags, lane_bytes` — saturating packed
+/// add/sub; `flags` bit0 = sub, bit1 = signed. Lanes of 1 or 2 bytes.
+pub const XMM_PSAT_RR: u8 = 0x4E;
+/// `XMM_PSAT_RM dst_xmm, addr_reg, flags, lane_bytes` — same, src from memory.
+pub const XMM_PSAT_RM: u8 = 0x4F;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,6 +385,36 @@ fn fp_to_int(val: f64, truncate: bool, dst64: bool) -> u64 {
             (rounded as i32) as u32 as u64
         }
     }
+}
+
+/// Saturating packed integer add/sub (1- or 2-byte lanes). `flags` bit0=sub,
+/// bit1=signed. Mirrors the lifter's `packed_sat`.
+fn packed_sat(a: u128, b: u128, flags: u8, lane_bytes: u8) -> u128 {
+    let sub = flags & 1 != 0;
+    let signed = flags & 2 != 0;
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / lane_bytes as u32;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = ((a >> shift) & lane_mask) as i64;
+        let bv = ((b >> shift) & lane_mask) as i64;
+        let lane: i64 = if signed {
+            let smin = -(1i64 << (bits - 1));
+            let smax = (1i64 << (bits - 1)) - 1;
+            let sa = if av > smax { av - (1i64 << bits) } else { av };
+            let sb = if bv > smax { bv - (1i64 << bits) } else { bv };
+            let r = if sub { sa - sb } else { sa + sb };
+            r.clamp(smin, smax)
+        } else {
+            let umax = lane_mask as i64;
+            let r = if sub { av - bv } else { av + bv };
+            r.clamp(0, umax)
+        };
+        out |= ((lane as u128) & lane_mask) << shift;
+    }
+    out
 }
 
 /// Packed integer add/sub over `16/lane_bytes` lanes, each modulo
@@ -1022,6 +1057,20 @@ impl Builder {
         self.u8(dst);
         self.u8(src);
         self.u8(kind);
+    }
+    pub fn xmm_psat_rr(&mut self, dst: u8, src: u8, flags: u8, lane_bytes: u8) {
+        self.u8(XMM_PSAT_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(flags);
+        self.u8(lane_bytes);
+    }
+    pub fn xmm_psat_rm(&mut self, dst: u8, addr: Reg, flags: u8, lane_bytes: u8) {
+        self.u8(XMM_PSAT_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(flags);
+        self.u8(lane_bytes);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -2123,6 +2172,19 @@ impl Vm {
                     let dv = self.get_xmm(d);
                     let sv = self.get_xmm(s);
                     self.set_xmm(d, lane_move(dv, sv, kind).ok_or(VmError::BadOpcode(kind))?);
+                }
+                XMM_PSAT_RR => {
+                    let (d, s, flags, lane) = (c.xmm()?, c.xmm()?, c.u8()?, c.lane()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, packed_sat(a, b, flags, lane));
+                }
+                XMM_PSAT_RM => {
+                    let (d, addr_reg, flags, lane) = (c.xmm()?, c.reg()?, c.u8()?, c.lane()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, packed_sat(a, b, flags, lane));
                 }
                 BSF => {
                     let dst = c.reg()?;

@@ -1619,6 +1619,24 @@ instructions, and all of AVX/AVX-512) is lower-frequency in
 compiler output and a natural fit for the VM-exit passthrough, now that
 the runtime carries XMM state.
 
+### Increment 42 — saturating packed add/sub (PADDS/US, PSUBS/US)
+
+`Op::XmmPackedSat { sub, signed, dst, src, lane_bytes }` — per byte/word
+lane, `dst ± src` clamped to the signed or unsigned lane range (the
+clamping that media/DSP code relies on). Covers PADDSB/W, PADDUSB/W,
+PSUBSB/W, PSUBUSB/W. `src` is an XMM reg or m128. VM: `XMM_PSAT_RR`
+(0x4E) / `XMM_PSAT_RM` (0x4F) with a flags byte (bit0 sub, bit1 signed);
+shared `packed_sat` helper.
+
+**Tests:** 2 new pipeline tests (127 total). `saturating_ground_truth`
+asserts the exact clamps (0xF0+0x20→0xFF unsigned; 127+1→127 and
+−128−1→−128 signed; 0x10−0x20→0 unsigned); `saturating_pipeline_
+agreement` sweeps all eight mnemonics with inputs biased to the lane
+extremes so saturation actually fires.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 127 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

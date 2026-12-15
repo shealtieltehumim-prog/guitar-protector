@@ -617,6 +617,11 @@ pub enum Op {
     /// 64-bit lane move: MOVQ (zero-extend), MOVLHPS, MOVHLPS. `src` is an XMM
     /// register (and, for `MovqZx`, possibly m64).
     XmmLaneMove { kind: XmmLaneKind, dst: u8, src: XmmMem },
+    /// Saturating packed integer add/sub: PADDSB/W, PADDUSB/W, PSUBSB/W,
+    /// PSUBUSB/W. Per lane (`lane_bytes` ∈ {1,2}): `dst ± src` clamped to the
+    /// signed (`signed`=true) or unsigned lane range. `src` is an XMM reg or
+    /// m128.
+    XmmPackedSat { sub: bool, signed: bool, dst: u8, src: XmmMem, lane_bytes: u8 },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1127,6 +1132,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pxor | Pand | Por | Pandn => true,
         Xorps | Xorpd | Andps | Andpd | Orps | Orpd | Andnps | Andnpd => true,
         Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq => true,
+        Paddsb | Paddsw | Paddusb | Paddusw | Psubsb | Psubsw | Psubusb | Psubusw => true,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
@@ -1282,6 +1288,23 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedAddSub { sub, dst, src, lane_bytes };
+        }
+        Paddsb | Paddsw | Paddusb | Paddusw | Psubsb | Psubsw | Psubusb | Psubusw => {
+            let sub = matches!(instr.mnemonic(), Psubsb | Psubsw | Psubusb | Psubusw);
+            let signed = matches!(instr.mnemonic(), Paddsb | Paddsw | Psubsb | Psubsw);
+            let lane_bytes = match instr.mnemonic() {
+                Paddsb | Paddusb | Psubsb | Psubusb => 1,
+                _ => 2, // *w
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedSat { sub, signed, dst, src, lane_bytes };
         }
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
             let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
@@ -2398,6 +2421,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_addsub(a, b, *sub, *lane_bytes);
                 }
+                Op::XmmPackedSat { sub, signed, dst, src, lane_bytes } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_sat(a, b, *sub, *signed, *lane_bytes);
+                }
                 Op::XmmPackedCmp { gt, dst, src, lane_bytes } => {
                     let a = self.xmm[*dst as usize];
                     let b = match src {
@@ -3030,6 +3061,35 @@ fn xmm_movemask(v: u128, kind: MaskKind) -> u64 {
         }
     }
     mask
+}
+
+/// Saturating packed integer add/sub over `16/lane_bytes` lanes (1 or 2
+/// bytes). `signed` selects signed vs unsigned saturation. Mirrored in
+/// vm-core.
+fn packed_sat(a: u128, b: u128, sub: bool, signed: bool, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / lane_bytes as u32;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = ((a >> shift) & lane_mask) as i64;
+        let bv = ((b >> shift) & lane_mask) as i64;
+        let lane: i64 = if signed {
+            let smin = -(1i64 << (bits - 1));
+            let smax = (1i64 << (bits - 1)) - 1;
+            let sa = if av > smax { av - (1i64 << bits) } else { av };
+            let sb = if bv > smax { bv - (1i64 << bits) } else { bv };
+            let r = if sub { sa - sb } else { sa + sb };
+            r.clamp(smin, smax)
+        } else {
+            let umax = lane_mask as i64;
+            let r = if sub { av - bv } else { av + bv };
+            r.clamp(0, umax)
+        };
+        out |= ((lane as u128) & lane_mask) << shift;
+    }
+    out
 }
 
 /// Packed integer compare over `16 / lane_bytes` lanes. `gt`=false → equality
