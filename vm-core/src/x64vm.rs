@@ -220,6 +220,12 @@ pub const XMM_SQRT_RM: u8 = 0x3B;
 pub const XMM_MINMAX_RR: u8 = 0x3C;
 /// `XMM_MINMAX_RM dst_xmm, addr_reg, is_max, dbl` — same but src from memory.
 pub const XMM_MINMAX_RM: u8 = 0x3D;
+/// `XMM_BIT_RR dst_xmm, src_xmm, kind` — 128-bit packed bitwise logic
+/// `dst = dst OP src`; `kind` is 0=and, 1=or, 2=xor, 3=andn (`!dst & src`).
+pub const XMM_BIT_RR: u8 = 0x3E;
+/// `XMM_BIT_RM dst_xmm, addr_reg, kind` — same but src is a 128-bit memory
+/// operand at `reg[addr_reg]`.
+pub const XMM_BIT_RM: u8 = 0x3F;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,6 +336,18 @@ fn fp_to_int(val: f64, truncate: bool, dst64: bool) -> u64 {
             (rounded as i32) as u32 as u64
         }
     }
+}
+
+/// 128-bit packed bitwise op: `kind` 0=and, 1=or, 2=xor, 3=andn (`!a & b`).
+/// `None` for an out-of-range `kind` (malformed bytecode).
+fn xmm_bitop(a: u128, b: u128, kind: u8) -> Option<u128> {
+    Some(match kind {
+        0 => a & b,
+        1 => a | b,
+        2 => a ^ b,
+        3 => !a & b,
+        _ => return None,
+    })
 }
 
 /// Scalar FP min/max on raw bits (MINSS/SD, MAXSS/SD). Intel `(a OP b)?a:b`
@@ -698,6 +716,18 @@ impl Builder {
         self.r(addr);
         self.u8(is_max as u8);
         self.u8(dbl as u8);
+    }
+    pub fn xmm_bit_rr(&mut self, dst: u8, src: u8, kind: u8) {
+        self.u8(XMM_BIT_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(kind);
+    }
+    pub fn xmm_bit_rm(&mut self, dst: u8, addr: Reg, kind: u8) {
+        self.u8(XMM_BIT_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(kind);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -1691,6 +1721,19 @@ impl Vm {
                     let bits = fp_minmax(a, b, is_max, dbl);
                     let cur = self.get_xmm(d);
                     self.set_xmm(d, (cur & !mask) | ((bits as u128) & mask));
+                }
+                XMM_BIT_RR => {
+                    let (d, s, kind) = (c.xmm()?, c.xmm()?, c.u8()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, xmm_bitop(a, b, kind).ok_or(VmError::BadOpcode(kind))?);
+                }
+                XMM_BIT_RM => {
+                    let (d, addr_reg, kind) = (c.xmm()?, c.reg()?, c.u8()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, xmm_bitop(a, b, kind).ok_or(VmError::BadOpcode(kind))?);
                 }
                 BSF => {
                     let dst = c.reg()?;

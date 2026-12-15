@@ -3301,3 +3301,77 @@ fn minmax_pipeline_agreement() {
         compare_once_xmm("maxsd_mem", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Packed 128-bit bitwise logic (PXOR/PAND/POR/PANDN + XORPS/ANDPS/... aliases)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_bitwise_rr() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    // Every mnemonic that maps to one of the four 128-bit bitwise ops.
+    let variants: &[(&str, Build)] = &[
+        ("pand", |a| a.pand(xmm0, xmm1).map(|_| ())),
+        ("pandn", |a| a.pandn(xmm0, xmm1).map(|_| ())),
+        ("por", |a| a.por(xmm0, xmm1).map(|_| ())),
+        ("pxor", |a| a.pxor(xmm0, xmm1).map(|_| ())),
+        ("andps", |a| a.andps(xmm0, xmm1).map(|_| ())),
+        ("andpd", |a| a.andpd(xmm0, xmm1).map(|_| ())),
+        ("andnps", |a| a.andnps(xmm0, xmm1).map(|_| ())),
+        ("andnpd", |a| a.andnpd(xmm0, xmm1).map(|_| ())),
+        ("orps", |a| a.orps(xmm0, xmm1).map(|_| ())),
+        ("orpd", |a| a.orpd(xmm0, xmm1).map(|_| ())),
+        ("xorps", |a| a.xorps(xmm0, xmm1).map(|_| ())),
+        ("xorpd", |a| a.xorpd(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0xB17B_0000 + name.len() as u64);
+        for trial in 0..60 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
+fn pxor_self_zeroes() {
+    // The ubiquitous `pxor xmm0, xmm0` idiom must zero the whole register.
+    let bytes = asm(|a| a.pxor(xmm0, xmm0).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "pxor self should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile pxor self");
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDEAD_BEEF_CAFE_F00D_0123_4567_89AB_CDEFu128;
+    assert!(m.run(&lifted.ops));
+    assert_eq!(m.xmm[0], 0, "pxor xmm0,xmm0 must zero xmm0");
+    // And agreement with the VM.
+    let mut xmm = [0u128; 16];
+    xmm[0] = 0xDEAD_BEEF_CAFE_F00D_0123_4567_89AB_CDEFu128;
+    compare_once_xmm("pxor_self", 0, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+}
+
+#[test]
+fn pand_mem_operand() {
+    // pand xmm0, [rax] — 128-bit memory source.
+    let bytes = asm(|a| a.pand(xmm0, xmmword_ptr(rax)).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "pand mem should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile pand mem");
+    let mut rng = Rng(0xB17B_7E57);
+    for trial in 0..60 {
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x80;
+        let mut xmm = [0u128; 16];
+        xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        let b = ((rng.next() as u128) << 64) | rng.next() as u128;
+        let mut seed = vec![0u8; 0xA0];
+        seed[0x80..0x90].copy_from_slice(&b.to_le_bytes());
+        compare_once_xmm("pand_mem", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
+    }
+}

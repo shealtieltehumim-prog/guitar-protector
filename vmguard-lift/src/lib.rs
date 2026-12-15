@@ -236,6 +236,18 @@ pub enum FpArithKind {
     Div,
 }
 
+/// 128-bit packed bitwise-logical kind. Covers the integer PXOR/PAND/POR/
+/// PANDN and the float-typed aliases (XORPS/XORPD/ANDPS/…), which are all
+/// bit-identical full-register operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XmmBitKind {
+    And,
+    Or,
+    Xor,
+    /// ANDN: `dst = (!dst) & src`.
+    AndNot,
+}
+
 /// Bit-counting variant: POPCNT, LZCNT, or TZCNT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitCountKind {
@@ -524,6 +536,11 @@ pub enum Op {
     /// `src`. Operates on the low 64/32 bits (`double`), preserving `dst`'s
     /// upper bits. `src` is an XMM reg or m64/m32.
     XmmMinMax { dst: u8, src: XmmMem, is_max: bool, double: bool },
+    /// 128-bit packed bitwise logic: PXOR/PAND/POR/PANDN and the float-typed
+    /// aliases XORPS/XORPD/ANDPS/ANDPD/ORPS/ORPD/ANDNPS/ANDNPD. Operates on
+    /// the whole 128-bit register: `dst = dst OP src`. `src` is an XMM reg or
+    /// m128.
+    XmmBitwise { kind: XmmBitKind, dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1031,6 +1048,8 @@ fn is_sse(instr: &Instruction) -> bool {
         Cvttsd2si | Cvttss2si | Cvtsd2si | Cvtss2si => true,
         Sqrtsd | Sqrtss => true,
         Minsd | Maxsd | Minss | Maxss => true,
+        Pxor | Pand | Por | Pandn => true,
+        Xorps | Xorpd | Andps | Andpd | Orps | Orpd | Andnps | Andnpd => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
     }
@@ -1141,6 +1160,24 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmMinMax { dst, src, is_max, double };
+        }
+        Pxor | Pand | Por | Pandn | Xorps | Xorpd | Andps | Andpd | Orps | Orpd | Andnps
+        | Andnpd => {
+            let kind = match instr.mnemonic() {
+                Pand | Andps | Andpd => XmmBitKind::And,
+                Por | Orps | Orpd => XmmBitKind::Or,
+                Pxor | Xorps | Xorpd => XmmBitKind::Xor,
+                _ => XmmBitKind::AndNot, // Pandn | Andnps | Andnpd
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmBitwise { kind, dst, src };
         }
         _ => {}
     }
@@ -2052,6 +2089,19 @@ impl Machine {
                     let bits = fp_minmax(a, b, *is_max, *double);
                     let di = *dst as usize;
                     self.xmm[di] = (self.xmm[di] & !mask) | ((bits as u128) & mask);
+                }
+                Op::XmmBitwise { kind, dst, src } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = match kind {
+                        XmmBitKind::And => a & b,
+                        XmmBitKind::Or => a | b,
+                        XmmBitKind::Xor => a ^ b,
+                        XmmBitKind::AndNot => !a & b,
+                    };
                 }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {

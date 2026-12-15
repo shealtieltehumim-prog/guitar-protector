@@ -1365,6 +1365,31 @@ enter/exit stub to transfer XMM state across the boundary — the one
 remaining runtime gap. A decision point worth raising with the
 orchestrator.
 
+### Increment 32 — packed 128-bit bitwise logic (PXOR/PAND/POR/PANDN + aliases)
+
+First step into packed/vector SSE. `Op::XmmBitwise { kind, dst, src }`
+covers the integer PXOR/PAND/POR/PANDN **and** the bit-identical
+float-typed aliases XORPS/XORPD/ANDPS/ANDPD/ORPS/ORPD/ANDNPS/ANDNPD —
+twelve mnemonics onto four ops (AND/OR/XOR/ANDN, where ANDN is
+`!dst & src`), each a whole-128-bit operation. Trivially correct and
+extremely common (`pxor xmm,xmm` zeroing, `andps`/`xorps` with sign
+masks for fabs/fneg). `src` is an XMM reg or m128.
+
+**VM:** `XMM_BIT_RR` (0x3E) / `XMM_BIT_RM` (0x3F) with a `kind` byte;
+shared `xmm_bitop` helper on `u128`.
+
+**Tests:** 3 new pipeline tests (104 total). `packed_bitwise_rr` runs
+all twelve mnemonics over randomized 128-bit inputs; `pxor_self_zeroes`
+asserts the ground-truth idiom `pxor xmm0,xmm0` → 0; `pand_mem_operand`
+exercises the 128-bit memory source.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 104 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next:** more packed ops — packed integer add/sub (PADDB/W/D/Q,
+PSUBB/W/D/Q, lane-wise with wraparound), packed shifts, MOVMSKPS/PD
+(sign-mask extraction to a GPR), and the SHUF/UNPCK shuffles.
+
 ---
 
 # Roadmap, honestly
