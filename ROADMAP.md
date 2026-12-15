@@ -2234,6 +2234,46 @@ protect 11.  clippy clean; Windows check passes.
 
 ---
 
+## Status after the inc44–67 SSE/SSSE3/SSE4 build-out
+
+The differential-testable SSE surface mainstream MSVC/LLVM output emits is
+now effectively complete and each op is verified bit-exactly (Machine vs
+VM): SSE/SSE2 scalar+packed FP; the full SSE2 packed-integer
+arithmetic/logic/shift/shuffle/pack/compare set; all common SSSE3
+(PSHUFB, PABS, PALIGNR, PHADD/PHSUB incl. saturating, PSIGN, PMADDUBSW,
+PMULHRSW); and the common SSE4.1/4.2 (PMOVSX/ZX, PINSR/PEXTR,
+PCMPEQQ/PCMPGTQ, PTEST, immediate+variable blends, PACKUSDW, ROUND,
+DPPS/DPPD). inc57 also made CPUID/RDTSC/XGETBV virtualize end-to-end (VM
+resumability + native exit-servicing in `vm_run`).
+
+**What's deliberately left for a dedicated, fresh effort** (each is
+foundational, not a small increment, and rushing one at the tail of a
+long session would risk a half-done state that violates "verified, not
+guessed"):
+
+1. **AVX (VEX-encoded).** The high-value coverage step for modern
+   `-mavx` binaries. Design constraint found while scoping it: `lift()`
+   emits exactly **one `Op` per instruction** (the `ops` and `addrs`
+   arrays are 1:1 with decoded instructions), so a VEX 3-operand
+   `dst = src1 OP src2` cannot be lifted as a synthesized `mov`+`op`
+   pair. It needs a deliberate 3-operand representation — either a
+   generic `VexBin { kind, dst, src1, src2 }` wrapper the compiler
+   lowers to copy-then-op, or a `src1` field added per op family —
+   decided once up front. 256-bit forms additionally need a YMM bank
+   across Machine/Vm/runtime/stub.
+2. **Generic native passthrough.** The biggest lever for real-function
+   coverage. inc57 built the resumable-exit foundation; the remaining
+   half is a hand-encoded trampoline that marshals full register state
+   around an arbitrary captured instruction, host-tested, restricted to
+   position-independent non-control-flow instructions.
+3. **Milestone 3** (mutation / packing / anti-analysis) — the actual
+   protection-strength work.
+
+The remaining SSE tail (MPSADBW, PHMINPOSUW, SSE4.2 `PCMP*STR*` string
+ops) is rare in compiler output and low-value; not pursued.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly
