@@ -1757,6 +1757,16 @@ impl Compiler {
                 self.b.xmm_extract(tmp, *src, *elem_bytes, *index);
                 self.write_gpr(*dst, dst.width, tmp);
             }
+            Op::XmmHAddSub { sub, lane_bytes, dst, src } => {
+                let flags = *sub as u8;
+                match src {
+                    XmmMem::Xmm(s) => self.b.xmm_haddsub_rr(*dst, *s, flags, *lane_bytes),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_haddsub_rm(*dst, addr, flags, *lane_bytes);
+                    }
+                }
+            }
             Op::XmmPtest { dst, src } => {
                 self.b.xmm_ptest(*dst, *src, ZF, CF);
                 // PTEST clears OF/AF/PF/SF.

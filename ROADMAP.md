@@ -2016,6 +2016,27 @@ protect 11 (3 new servicing tests).  clippy clean; Windows check passes.
 
 ---
 
+### Increment 58 — horizontal add/subtract (PHADD/PHSUB, SSSE3)
+
+`Op::XmmHAddSub { sub, lane_bytes, dst, src }` — PHADDW/PHADDD/PHSUBW/
+PHSUBD: add (or subtract) adjacent lane pairs over 2- or 4-byte lanes,
+with the low half of the result drawn from `dst`'s pairs and the high
+half from `src`'s. Wrapping within the lane width (the saturating
+PHADDSW/PHSUBSW are a separate future op). `src` is an XMM reg or m128.
+VM: `XMM_HADDSUB_RR` (0x68) / `XMM_HADDSUB_RM` (0x69), flags bit0 =
+subtract; shared `packed_haddsub` helper.
+
+**Tests:** 2 new pipeline tests (157 total). `phaddsub_ground_truth`
+pins a full PHADDW (eight input words → eight summed words across both
+halves) and a PHSUBD with negative results (`7-50`, `5-9`) to exercise
+the wrap; `phaddsub_pipeline_agreement` sweeps all four mnemonics over
+random inputs.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 157 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

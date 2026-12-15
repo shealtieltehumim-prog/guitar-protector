@@ -693,6 +693,11 @@ pub enum Op {
     /// PTEST — set ZF = `(dst & src) == 0` and CF = `(src & !dst) == 0` over
     /// all 128 bits; OF/AF/PF/SF are cleared. Register source only.
     XmmPtest { dst: u8, src: u8 },
+    /// PHADDW/PHADDD/PHSUBW/PHSUBD — horizontal add/subtract of adjacent
+    /// lane pairs over `lane_bytes` (2 or 4) lanes: the low half of the
+    /// result comes from `dst`'s pairs, the high half from `src`'s. Wrapping
+    /// (non-saturating). `src` is an XMM reg or m128.
+    XmmHAddSub { sub: bool, lane_bytes: u8, dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1226,6 +1231,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pcmpeqq | Pcmpgtq => true,
         Ptest => instr.op_kind(1) == OpKind::Register,
+        Phaddw | Phaddd | Phsubw | Phsubd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Movd | Movq => true,
@@ -1642,6 +1648,19 @@ fn lift_sse(instr: &Instruction) -> Op {
                 _ => return unsupported(instr),
             };
             return Op::XmmPtest { dst, src };
+        }
+        Phaddw | Phaddd | Phsubw | Phsubd => {
+            let sub = matches!(instr.mnemonic(), Phsubw | Phsubd);
+            let lane_bytes = if matches!(instr.mnemonic(), Phaddw | Phsubw) { 2 } else { 4 };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmHAddSub { sub, lane_bytes, dst, src };
         }
         Pmovmskb | Movmskps | Movmskpd => {
             let kind = match instr.mnemonic() {
@@ -2865,6 +2884,14 @@ impl Machine {
                     self.pf = false;
                     self.af = false;
                 }
+                Op::XmmHAddSub { sub, lane_bytes, dst, src } => {
+                    let d = self.xmm[*dst as usize];
+                    let s = match src {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_haddsub(d, s, *sub, *lane_bytes);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3669,6 +3696,28 @@ fn shuffle_pshufb(data: u128, ctrl: u128) -> u128 {
             let idx = (cb & 0x0F) as u32;
             let byte = (data >> (idx * 8)) & 0xFF;
             out |= byte << (i * 8);
+        }
+    }
+    out
+}
+
+/// PHADD*/PHSUB* — horizontal add/subtract of adjacent lane pairs over
+/// `lane_bytes` (2 or 4) lanes. The low half of the result is `d`'s pairs,
+/// the high half is `s`'s. Wrapping within the lane width. Mirrored in
+/// vm-core.
+fn packed_haddsub(d: u128, s: u128, sub: bool, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes_per = 16 / lane_bytes as u32; // lanes in one 128-bit reg
+    let mut out = 0u128;
+    let mut out_idx = 0u32;
+    for reg in [d, s] {
+        for pair in 0..(lanes_per / 2) {
+            let lo = (reg >> (2 * pair * bits)) & lane_mask;
+            let hi = (reg >> ((2 * pair + 1) * bits)) & lane_mask;
+            let v = if sub { lo.wrapping_sub(hi) } else { lo.wrapping_add(hi) } & lane_mask;
+            out |= v << (out_idx * bits);
+            out_idx += 1;
         }
     }
     out

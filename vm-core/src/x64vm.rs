@@ -339,6 +339,11 @@ pub const XMM_EXTRACT: u8 = 0x66;
 /// `(dst & src)==0` and `cf_reg` to `(src & !dst)==0` over all 128 bits.
 /// The caller clears OF/AF/PF/SF separately.
 pub const XMM_PTEST: u8 = 0x67;
+/// `XMM_HADDSUB_RR dst_xmm, src_xmm, flags, lane_bytes` — PHADD/PHSUB:
+/// horizontal add/sub of adjacent lane pairs; `flags` bit0 = subtract.
+pub const XMM_HADDSUB_RR: u8 = 0x68;
+/// `XMM_HADDSUB_RM dst_xmm, addr_reg, flags, lane_bytes` — same, src from memory.
+pub const XMM_HADDSUB_RM: u8 = 0x69;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -623,6 +628,28 @@ fn shuffle_pshufb(data: u128, ctrl: u128) -> u128 {
             let idx = (cb & 0x0F) as u32;
             let byte = (data >> (idx * 8)) & 0xFF;
             out |= byte << (i * 8);
+        }
+    }
+    out
+}
+
+/// PHADD*/PHSUB* — horizontal add/sub of adjacent lane pairs over
+/// `lane_bytes` (2 or 4) lanes; low half from `d`, high half from `s`.
+/// `flags` bit0 = subtract. Wrapping. Mirrors the lifter.
+fn packed_haddsub(d: u128, s: u128, flags: u8, lane_bytes: u8) -> u128 {
+    let sub = flags & 1 != 0;
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes_per = 16 / lane_bytes as u32;
+    let mut out = 0u128;
+    let mut out_idx = 0u32;
+    for reg in [d, s] {
+        for pair in 0..(lanes_per / 2) {
+            let lo = (reg >> (2 * pair * bits)) & lane_mask;
+            let hi = (reg >> ((2 * pair + 1) * bits)) & lane_mask;
+            let v = if sub { lo.wrapping_sub(hi) } else { lo.wrapping_add(hi) } & lane_mask;
+            out |= v << (out_idx * bits);
+            out_idx += 1;
         }
     }
     out
@@ -1511,6 +1538,20 @@ impl Builder {
         self.u8(src);
         self.r(zf);
         self.r(cf);
+    }
+    pub fn xmm_haddsub_rr(&mut self, dst: u8, src: u8, flags: u8, lane_bytes: u8) {
+        self.u8(XMM_HADDSUB_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(flags);
+        self.u8(lane_bytes);
+    }
+    pub fn xmm_haddsub_rm(&mut self, dst: u8, addr: Reg, flags: u8, lane_bytes: u8) {
+        self.u8(XMM_HADDSUB_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(flags);
+        self.u8(lane_bytes);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -2808,6 +2849,19 @@ impl Vm {
                     let sv = self.get_xmm(s);
                     self.set(zf, ((dv & sv) == 0) as u64)?;
                     self.set(cf, ((sv & !dv) == 0) as u64)?;
+                }
+                XMM_HADDSUB_RR => {
+                    let (d, s, flags, lane) = (c.xmm()?, c.xmm()?, c.u8()?, c.lane()?);
+                    let dv = self.get_xmm(d);
+                    let sv = self.get_xmm(s);
+                    self.set_xmm(d, packed_haddsub(dv, sv, flags, lane));
+                }
+                XMM_HADDSUB_RM => {
+                    let (d, addr_reg, flags, lane) = (c.xmm()?, c.reg()?, c.u8()?, c.lane()?);
+                    let addr = self.get(addr_reg)?;
+                    let dv = self.get_xmm(d);
+                    let sv = self.load_mem128(addr, 16);
+                    self.set_xmm(d, packed_haddsub(dv, sv, flags, lane));
                 }
                 BSF => {
                     let dst = c.reg()?;

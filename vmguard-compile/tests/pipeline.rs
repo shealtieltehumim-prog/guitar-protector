@@ -4177,6 +4177,63 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn phaddsub_ground_truth() {
+    // PHADDW xmm0, xmm1: result words = [a0+a1, a2+a3, a4+a5, a6+a7, b0+b1, ...].
+    let b = asm(|a| a.phaddw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "phaddw should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    // a words (low->high): 1,2,3,4,5,6,7,8
+    m.xmm[0] = 0x0008_0007_0006_0005_0004_0003_0002_0001u128;
+    // b words: 10,20,30,40,50,60,70,80
+    m.xmm[1] = 0x0050_0046_003C_0032_0028_001E_0014_000Au128;
+    assert!(m.run(&l.ops));
+    // result words = [1+2,3+4,5+6,7+8, 10+20,30+40,50+60,70+80]
+    //              = [3,7,11,15, 30,70,110,150] = [3,7,0xB,0xF, 0x1E,0x46,0x6E,0x96]
+    assert_eq!(m.xmm[0], 0x0096_006E_0046_001E_000F_000B_0007_0003u128, "phaddw");
+
+    // PHSUBD xmm0, xmm1: dword pairs subtracted: [a0-a1, a2-a3, b0-b1, b2-b3].
+    let b = asm(|a| a.phsubd(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    // a dwords: 100, 30, 7, 50 ; b dwords: 5, 9, 0, 0
+    m.xmm[0] = 0x0000_0032_0000_0007_0000_001E_0000_0064u128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0009_0000_0005u128;
+    assert!(m.run(&l.ops));
+    // [100-30, 7-50, 5-9, 0-0] = [70, -43, -4, 0]
+    //   70=0x46, -43=0xFFFFFFD5, -4=0xFFFFFFFC, 0=0
+    assert_eq!(
+        m.xmm[0],
+        0x0000_0000_FFFF_FFFC_FFFF_FFD5_0000_0046u128,
+        "phsubd with negatives"
+    );
+}
+
+#[test]
+fn phaddsub_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("phaddw", |a| a.phaddw(xmm0, xmm1).map(|_| ())),
+        ("phaddd", |a| a.phaddd(xmm0, xmm1).map(|_| ())),
+        ("phsubw", |a| a.phsubw(xmm0, xmm1).map(|_| ())),
+        ("phsubd", |a| a.phsubd(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 19));
+        for trial in 0..60 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn ptest_ground_truth() {
     // PTEST xmm0, xmm1: ZF = (xmm0 & xmm1)==0; CF = (xmm1 & ~xmm0)==0.
     let b = asm(|a| a.ptest(xmm0, xmm1).map(|_| ()));
