@@ -1738,6 +1738,13 @@ impl Compiler {
                     self.b.xmm_pabs_rm(*dst, addr, *lane_bytes);
                 }
             },
+            Op::XmmAlignr { dst, src, shift } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_palignr_rr(*dst, *s, *shift),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_palignr_rm(*dst, addr, *shift);
+                }
+            },
             Op::XmmMoveMask { dst, src, kind } => {
                 let k = match kind {
                     MaskKind::Byte => 0,

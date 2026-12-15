@@ -321,6 +321,11 @@ pub const XMM_PSHUFB_RM: u8 = 0x5F;
 pub const XMM_PABS_RR: u8 = 0x60;
 /// `XMM_PABS_RM dst_xmm, addr_reg, lane_bytes` — same, src from memory.
 pub const XMM_PABS_RM: u8 = 0x61;
+/// `XMM_PALIGNR_RR dst_xmm, src_xmm, shift` — PALIGNR: concatenate dst:src
+/// (dst high), shift right `shift` bytes, keep the low 16 bytes in dst.
+pub const XMM_PALIGNR_RR: u8 = 0x62;
+/// `XMM_PALIGNR_RM dst_xmm, addr_reg, shift` — same, src from memory.
+pub const XMM_PALIGNR_RM: u8 = 0x63;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -624,6 +629,25 @@ fn packed_abs(v: u128, lane_bytes: u8) -> u128 {
         let x = (v >> shift) & lane_mask;
         let abs = if x & sign_bit != 0 { 0u128.wrapping_sub(x) & lane_mask } else { x };
         out |= abs << shift;
+    }
+    out
+}
+
+/// PALIGNR — concatenation `dst:src` (dst high, src low) forms a 32-byte
+/// value; output byte `j` is byte `j + shift` of it, or 0 at index >= 32.
+/// Mirrors the lifter.
+fn palignr(dst: u128, src: u128, shift: u8) -> u128 {
+    let mut out = 0u128;
+    for j in 0..16u32 {
+        let k = j + shift as u32;
+        let byte = if k < 16 {
+            (src >> (k * 8)) & 0xFF
+        } else if k < 32 {
+            (dst >> ((k - 16) * 8)) & 0xFF
+        } else {
+            0
+        };
+        out |= byte << (j * 8);
     }
     out
 }
@@ -1414,6 +1438,18 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(lane_bytes);
+    }
+    pub fn xmm_palignr_rr(&mut self, dst: u8, src: u8, shift: u8) {
+        self.u8(XMM_PALIGNR_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(shift);
+    }
+    pub fn xmm_palignr_rm(&mut self, dst: u8, addr: Reg, shift: u8) {
+        self.u8(XMM_PALIGNR_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(shift);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -2643,6 +2679,19 @@ impl Vm {
                     let addr = self.get(addr_reg)?;
                     let v = self.load_mem128(addr, 16);
                     self.set_xmm(d, packed_abs(v, lane));
+                }
+                XMM_PALIGNR_RR => {
+                    let (d, s, shift) = (c.xmm()?, c.xmm()?, c.u8()?);
+                    let dv = self.get_xmm(d);
+                    let sv = self.get_xmm(s);
+                    self.set_xmm(d, palignr(dv, sv, shift));
+                }
+                XMM_PALIGNR_RM => {
+                    let (d, addr_reg, shift) = (c.xmm()?, c.reg()?, c.u8()?);
+                    let addr = self.get(addr_reg)?;
+                    let dv = self.get_xmm(d);
+                    let sv = self.load_mem128(addr, 16);
+                    self.set_xmm(d, palignr(dv, sv, shift));
                 }
                 BSF => {
                     let dst = c.reg()?;

@@ -675,6 +675,11 @@ pub enum Op {
     /// of INT_MIN wraps back to INT_MIN (two's-complement negate). `src` is
     /// an XMM reg or m128.
     XmmPackedAbs { dst: u8, src: XmmMem, lane_bytes: u8 },
+    /// PALIGNR — concatenate `dst` (high) and `src` (low) into a 32-byte
+    /// value, shift right by `shift` bytes, and keep the low 16 bytes in
+    /// `dst`. Bytes shifted in past the top are zero. `src` is an XMM reg or
+    /// m128.
+    XmmAlignr { dst: u8, src: XmmMem, shift: u8 },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1196,6 +1201,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Psadbw => true,
         Pshufb => true,
         Pabsb | Pabsw | Pabsd => true,
+        Palignr => true,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
@@ -1498,6 +1504,18 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedAbs { dst, src, lane_bytes };
+        }
+        Palignr => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            let shift = instr.immediate8();
+            return Op::XmmAlignr { dst, src, shift };
         }
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
             let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
@@ -2701,6 +2719,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_abs(v, *lane_bytes);
                 }
+                Op::XmmAlignr { dst, src, shift } => {
+                    let d = self.xmm[*dst as usize];
+                    let s = match src {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = palignr(d, s, *shift);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3524,6 +3550,25 @@ fn packed_abs(v: u128, lane_bytes: u8) -> u128 {
         let x = (v >> shift) & lane_mask;
         let abs = if x & sign_bit != 0 { 0u128.wrapping_sub(x) & lane_mask } else { x };
         out |= abs << shift;
+    }
+    out
+}
+
+/// PALIGNR — the concatenation `dst:src` (dst high, src low) forms a 32-byte
+/// value; output byte `j` is byte `j + shift` of it, or 0 once the index
+/// reaches 32. Mirrored in vm-core.
+fn palignr(dst: u128, src: u128, shift: u8) -> u128 {
+    let mut out = 0u128;
+    for j in 0..16u32 {
+        let k = j + shift as u32;
+        let byte = if k < 16 {
+            (src >> (k * 8)) & 0xFF
+        } else if k < 32 {
+            (dst >> ((k - 16) * 8)) & 0xFF
+        } else {
+            0
+        };
+        out |= byte << (j * 8);
     }
     out
 }

@@ -1832,6 +1832,29 @@ protect 8.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 52 — concatenate-and-shift (PALIGNR, SSSE3)
+
+`Op::XmmAlignr { dst, src, shift }` — concatenates `dst` (high) and `src`
+(low) into a 32-byte intermediate, shifts it right by `shift` bytes, and
+writes the low 16 bytes back to `dst`. The byte-indexed helper maps
+output byte `j` to intermediate byte `j + shift` (src for indices
+`< 16`, dst for `16..32`, zero at `>= 32`), which handles every `shift`
+in `0..=255` including the `shift == 16` (result == `dst`) and
+`16 < shift < 32` (zeros shifted into the top) cases without needing a
+256-bit type. `src` is an XMM reg or m128. VM: `XMM_PALIGNR_RR` (0x62) /
+`XMM_PALIGNR_RM` (0x63); shared `palignr` helper.
+
+**Tests:** 2 new pipeline tests (147 total). `palignr_ground_truth`
+pins `shift=4`, `shift=16` (identity on dst) and `shift=20` (top 4 bytes
+zeroed); `palignr_pipeline_agreement` sweeps eleven shift values from 0
+through 32 (the boundaries 15/16/17 and 31/32 included) over random
+inputs.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 147 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

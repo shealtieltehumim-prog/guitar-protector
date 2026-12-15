@@ -4177,6 +4177,57 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn palignr_ground_truth() {
+    // PALIGNR xmm0, xmm1, imm: concat (xmm0 high : xmm1 low), >> imm bytes, low 16.
+    // shift=4: result byte j = byte (j+4) of (xmm1 low ++ xmm0 high).
+    let b = asm(|a| a.palignr(xmm0, xmm1, 4u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "palignr should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128; // dst (high)
+    m.xmm[1] = 0x0F0E_0D0C_0B0A_0908_0706_0504_0302_0100u128; // src (low), byte k = k
+    assert!(m.run(&l.ops));
+    // Low 12 bytes come from src bytes 4..16: 0x04,0x05,...,0x0F;
+    // top 4 bytes come from dst bytes 0..4 = all 0xFF.
+    assert_eq!(m.xmm[0], 0xFFFF_FFFF_0F0E_0D0C_0B0A_0908_0706_0504u128, "palignr shift=4");
+
+    // shift=16: result = dst unchanged (concat >> 16 bytes leaves the dst half).
+    let b = asm(|a| a.palignr(xmm0, xmm1, 16u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xAABB_CCDD_EEFF_0011_2233_4455_6677_8899u128;
+    m.xmm[1] = 0x1234_5678_9ABC_DEF0_0FED_CBA9_8765_4321u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0xAABB_CCDD_EEFF_0011_2233_4455_6677_8899u128, "palignr shift=16 == dst");
+
+    // shift=20: shifts 4 bytes past the dst half -> top 4 bytes zero.
+    let b = asm(|a| a.palignr(xmm0, xmm1, 20u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xAABB_CCDD_EEFF_0011_2233_4455_6677_8899u128;
+    m.xmm[1] = 0;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0x0000_0000_AABB_CCDD_EEFF_0011_2233_4455u128, "palignr shift=20");
+}
+
+#[test]
+fn palignr_pipeline_agreement() {
+    for shift in [0u32, 1, 3, 7, 8, 15, 16, 17, 24, 31, 32] {
+        let bytes = asm(move |a| a.palignr(xmm0, xmm1, shift).map(|_| ()));
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "palignr {shift} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile palignr {shift}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64 ^ (0x616C6Eu64.wrapping_add(shift as u64)));
+        for trial in 0..40 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm("palignr", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn pabs_ground_truth() {
     // PABSB: abs of signed bytes. 0xFF(-1)->0x01; 0x80(-128)->0x80 (wraps);
     // 0x7F(127)->0x7F; 0x00->0x00.
