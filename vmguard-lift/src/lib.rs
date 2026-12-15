@@ -706,6 +706,10 @@ pub enum Op {
     /// of `src`, add adjacent products, and saturate each sum to a signed
     /// 16-bit word (8 words out). `src` is an XMM reg or m128.
     XmmPackedMaddUbsw { dst: u8, src: XmmMem },
+    /// PMULHRSW — packed Q15 rounded multiply-high of signed words:
+    /// `((a*b >> 14) + 1) >> 1` per word (8 words). `src` is an XMM reg or
+    /// m128.
+    XmmPackedMulHrsw { dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1242,6 +1246,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Phaddw | Phaddd | Phsubw | Phsubd => true,
         Psignb | Psignw | Psignd => true,
         Pmaddubsw => true,
+        Pmulhrsw => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Movd | Movq => true,
@@ -1698,6 +1703,17 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedMaddUbsw { dst, src };
+        }
+        Pmulhrsw => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedMulHrsw { dst, src };
         }
         Pmovmskb | Movmskps | Movmskpd => {
             let kind = match instr.mnemonic() {
@@ -2945,6 +2961,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_madd_ubsw(d, s);
                 }
+                Op::XmmPackedMulHrsw { dst, src } => {
+                    let d = self.xmm[*dst as usize];
+                    let s = match src {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_mulhrsw(d, s);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3772,6 +3796,19 @@ fn packed_haddsub(d: u128, s: u128, sub: bool, lane_bytes: u8) -> u128 {
             out |= v << (out_idx * bits);
             out_idx += 1;
         }
+    }
+    out
+}
+
+/// PMULHRSW — packed Q15 rounded multiply-high: per signed word,
+/// `((a*b >> 14) + 1) >> 1`, truncated to 16 bits. Mirrored in vm-core.
+fn packed_mulhrsw(d: u128, s: u128) -> u128 {
+    let sw = |v: u128, i: u32| -> i32 { ((v >> (i * 16)) & 0xFFFF) as u16 as i16 as i32 };
+    let mut out = 0u128;
+    for w in 0..8u32 {
+        let p = sw(d, w) * sw(s, w);
+        let r = ((p >> 14) + 1) >> 1;
+        out |= ((r as u16) as u128) << (w * 16);
     }
     out
 }

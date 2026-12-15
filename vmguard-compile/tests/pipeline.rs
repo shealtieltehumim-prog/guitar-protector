@@ -4177,6 +4177,42 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn pmulhrsw_ground_truth() {
+    // PMULHRSW: ((a*b >> 14) + 1) >> 1 per signed word.
+    let b = asm(|a| a.pmulhrsw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pmulhrsw should lift: {:?}", l.ops);
+    // word0: 0x4000(16384) * 0x4000(16384) = 0x1000_0000; >>14 = 0x4000; +1=0x4001; >>1=0x2000.
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_4000u128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_4000u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x2000, "pmulhrsw 0.5*0.5=0.25 in Q15");
+
+    // Edge: 0x8000 * 0x8000 (-1 * -1 in Q15) -> 0x8000 (the documented wrap).
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_8000u128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_8000u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x8000, "pmulhrsw 0x8000*0x8000 edge");
+}
+
+#[test]
+fn pmulhrsw_pipeline_agreement() {
+    let bytes = asm(|a| a.pmulhrsw(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "pmulhrsw should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile pmulhrsw: {e:?}"));
+    let mut rng = Rng(0x3000_0D01u64 ^ 0x6872_7377u64);
+    for trial in 0..80 {
+        let mut xmm = [0u128; 16];
+        xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        compare_once_xmm("pmulhrsw", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+    }
+}
+
+#[test]
 fn pmaddubsw_ground_truth() {
     // PMADDUBSW: word0 = sat16( u8(d0)*i8(s0) + u8(d1)*i8(s1) ).
     let b = asm(|a| a.pmaddubsw(xmm0, xmm1).map(|_| ()));

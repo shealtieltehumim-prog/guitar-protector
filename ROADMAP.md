@@ -2078,6 +2078,28 @@ protect 11.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 61 — Q15 rounded multiply-high (PMULHRSW, SSSE3)
+
+`Op::XmmPackedMulHrsw { dst, src }` — the last SSSE3 arithmetic op:
+per signed word, `((a·b >> 14) + 1) >> 1` truncated to 16 bits — the
+fixed-point Q15 multiply with round-to-nearest used in audio/video DSP.
+The product is exact in i32; the `>>14`, `+1`, `>>1` sequence rounds.
+`src` is an XMM reg or m128. VM: `XMM_PMULHRSW_RR` (0x70) /
+`XMM_PMULHRSW_RM` (0x71); shared `packed_mulhrsw` helper.
+
+**Tests:** 2 new pipeline tests (163 total). `pmulhrsw_ground_truth`
+checks `0.5·0.5 = 0.25` in Q15 (`0x4000·0x4000 → 0x2000`) and the
+`0x8000·0x8000 → 0x8000` edge; `pmulhrsw_pipeline_agreement` sweeps 80
+random trials.
+
+With this the SSSE3 integer set is complete (PSHUFB, PABS, PALIGNR,
+PHADD/PHSUB, PSIGN, PMADDUBSW, PMULHRSW).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 163 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly
