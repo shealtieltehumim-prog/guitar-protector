@@ -4177,6 +4177,81 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn round_ground_truth() {
+    // ROUNDPD mode 1 (floor): [2.7, -2.7] -> [2.0, -3.0].
+    let b = asm(|a| a.roundpd(xmm0, xmm1, 1u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "roundpd should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = ((f64::to_bits(-2.7) as u128) << 64) | f64::to_bits(2.7) as u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] as u64, f64::to_bits(2.0), "floor(2.7)=2");
+    assert_eq!((m.xmm[0] >> 64) as u64, f64::to_bits(-3.0), "floor(-2.7)=-3");
+
+    // ROUNDPD mode 2 (ceil): [2.1, -2.1] -> [3.0, -2.0].
+    let b = asm(|a| a.roundpd(xmm0, xmm1, 2u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = ((f64::to_bits(-2.1) as u128) << 64) | f64::to_bits(2.1) as u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] as u64, f64::to_bits(3.0), "ceil(2.1)=3");
+    assert_eq!((m.xmm[0] >> 64) as u64, f64::to_bits(-2.0), "ceil(-2.1)=-2");
+
+    // ROUNDPS mode 0 (nearest-even): [2.5, 3.5, -2.5, 0.5] -> [2, 4, -2, 0].
+    let b = asm(|a| a.roundps(xmm0, xmm1, 0u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    let pack = |a: f32, b: f32, c: f32, d: f32| -> u128 {
+        (f32::to_bits(a) as u128)
+            | ((f32::to_bits(b) as u128) << 32)
+            | ((f32::to_bits(c) as u128) << 64)
+            | ((f32::to_bits(d) as u128) << 96)
+    };
+    m.xmm[1] = pack(2.5, 3.5, -2.5, 0.5);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], pack(2.0, 4.0, -2.0, 0.0), "roundps nearest-even ties");
+
+    // ROUNDSD mode 3 (trunc): rounds only the low double, keeps dst upper half.
+    let b = asm(|a| a.roundsd(xmm0, xmm1, 3u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xAAAA_BBBB_CCCC_DDDD_1111_2222_3333_4444u128; // upper half must survive
+    m.xmm[1] = f64::to_bits(-3.9) as u128; // upper double (src) is 0
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] as u64, f64::to_bits(-3.0), "trunc(-3.9)=-3");
+    assert_eq!((m.xmm[0] >> 64) as u64, 0xAAAA_BBBB_CCCC_DDDD, "roundsd keeps dst upper");
+}
+
+#[test]
+fn round_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("roundps0", |a| a.roundps(xmm0, xmm1, 0u32).map(|_| ())),
+        ("roundps1", |a| a.roundps(xmm0, xmm1, 1u32).map(|_| ())),
+        ("roundps2", |a| a.roundps(xmm0, xmm1, 2u32).map(|_| ())),
+        ("roundps3", |a| a.roundps(xmm0, xmm1, 3u32).map(|_| ())),
+        ("roundpd0", |a| a.roundpd(xmm0, xmm1, 0u32).map(|_| ())),
+        ("roundpd3", |a| a.roundpd(xmm0, xmm1, 3u32).map(|_| ())),
+        ("roundss2", |a| a.roundss(xmm0, xmm1, 2u32).map(|_| ())),
+        ("roundsd1", |a| a.roundsd(xmm0, xmm1, 1u32).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 37));
+        for trial in 0..50 {
+            let mut xmm = [0u128; 16];
+            // Random finite-ish FP bit patterns in dst and src.
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn packusdw_ground_truth() {
     // PACKUSDW: signed dwords -> unsigned words, clamp to [0, 65535].
     // dst dwords (low->high): 0x0001_0000(65536->65535), 0xFFFF_FFFF(-1->0),

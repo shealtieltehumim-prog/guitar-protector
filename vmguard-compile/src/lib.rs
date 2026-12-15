@@ -1803,6 +1803,16 @@ impl Compiler {
                     self.b.xmm_blendvar_rm(*dst, addr, 0, *lane_bytes);
                 }
             },
+            Op::XmmRound { double, packed, mode, dst, src } => {
+                let flags = (*double as u8) | ((*packed as u8) << 1);
+                match src {
+                    XmmMem::Xmm(s) => self.b.xmm_round_rr(*dst, *s, flags, *mode),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_round_rm(*dst, addr, flags, *mode);
+                    }
+                }
+            }
             Op::XmmPtest { dst, src } => {
                 self.b.xmm_ptest(*dst, *src, ZF, CF);
                 // PTEST clears OF/AF/PF/SF.

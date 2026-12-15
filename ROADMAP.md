@@ -2161,6 +2161,32 @@ protect 11.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 65 — FP rounding (ROUNDPS/PD/SS/SD, SSE4.1)
+
+`Op::XmmRound { double, packed, mode, dst, src }` — rounds FP lanes to
+integral values by an imm8 mode: 0 nearest-ties-to-even, 1 floor, 2
+ceil, 3 truncate (imm bit 2 "use MXCSR" is treated as the default
+nearest). These back the `floor`/`ceil`/`round`/`trunc` intrinsics.
+Packed (`ROUNDPS`/`ROUNDPD`) rounds every lane; scalar (`ROUNDSS`/
+`ROUNDSD`) rounds only the low lane and preserves the rest of `dst`.
+The helpers use Rust's `round_ties_even`/`floor`/`ceil`/`trunc`, which
+lower to the same operations the hardware does; NaN/inf/±0 pass through.
+`src` is an XMM reg or m128. VM: `XMM_ROUND_RR` (0x76) / `XMM_ROUND_RM`
+(0x77), flags bit0 = double, bit1 = packed; shared `fp_round_one` +
+`round_xmm` helpers.
+
+**Tests:** 2 new pipeline tests (171 total). `round_ground_truth`
+checks floor/ceil on ±2.x, the nearest-**even** tie behaviour
+(`2.5→2`, `3.5→4`, `0.5→0`), and that ROUNDSD rounds only the low
+double while the dst upper half survives; `round_pipeline_agreement`
+sweeps all four mnemonics across all four modes over random bit
+patterns (where Machine and VM agree bit-for-bit, NaNs included).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 171 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

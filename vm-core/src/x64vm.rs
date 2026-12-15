@@ -370,6 +370,11 @@ pub const XMM_BLENDIMM_RM: u8 = 0x73;
 pub const XMM_BLENDVAR_RR: u8 = 0x74;
 /// `XMM_BLENDVAR_RM dst_xmm, addr_reg, mask_xmm, lane_bytes` — same, src from memory.
 pub const XMM_BLENDVAR_RM: u8 = 0x75;
+/// `XMM_ROUND_RR dst_xmm, src_xmm, flags, mode` — ROUNDPS/PD/SS/SD; `flags`
+/// bit0 = double, bit1 = packed; `mode` 0 nearest-even/1 floor/2 ceil/3 trunc.
+pub const XMM_ROUND_RR: u8 = 0x76;
+/// `XMM_ROUND_RM dst_xmm, addr_reg, flags, mode` — same, src from memory.
+pub const XMM_ROUND_RM: u8 = 0x77;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -679,6 +684,55 @@ fn packed_haddsub(d: u128, s: u128, flags: u8, lane_bytes: u8) -> u128 {
         }
     }
     out
+}
+
+/// Round one FP value (raw bits) to an integer value by `mode` (0 nearest-
+/// even, 1 floor, 2 ceil, 3 truncate). `double` selects f64 vs f32. Mirrors
+/// the lifter.
+fn fp_round_one(bits: u64, double: bool, mode: u8) -> u64 {
+    if double {
+        let x = f64::from_bits(bits);
+        let r = match mode {
+            0 => x.round_ties_even(),
+            1 => x.floor(),
+            2 => x.ceil(),
+            _ => x.trunc(),
+        };
+        r.to_bits()
+    } else {
+        let x = f32::from_bits(bits as u32);
+        let r = match mode {
+            0 => x.round_ties_even(),
+            1 => x.floor(),
+            2 => x.ceil(),
+            _ => x.trunc(),
+        };
+        r.to_bits() as u64
+    }
+}
+
+/// ROUNDPS/PD/SS/SD — `flags` bit0 = double, bit1 = packed. Packed rounds
+/// every lane of `src`; scalar rounds only `src`'s low lane and keeps the
+/// rest of `dst`. Mirrors the lifter.
+fn round_xmm(dst: u128, src: u128, flags: u8, mode: u8) -> u128 {
+    let double = flags & 1 != 0;
+    let packed = flags & 2 != 0;
+    let nbytes = if double { 8u32 } else { 4 };
+    let bits = nbytes * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    if packed {
+        let lanes = 16 / nbytes;
+        let mut out = 0u128;
+        for i in 0..lanes {
+            let shift = i * bits;
+            let r = fp_round_one(((src >> shift) & lane_mask) as u64, double, mode);
+            out |= ((r as u128) & lane_mask) << shift;
+        }
+        out
+    } else {
+        let r = fp_round_one((src & lane_mask) as u64, double, mode);
+        (dst & !lane_mask) | ((r as u128) & lane_mask)
+    }
 }
 
 /// PBLENDVB/BLENDVPS/BLENDVPD — per `lane_bytes` (1/4/8) lane, the high bit of
@@ -1724,6 +1778,20 @@ impl Builder {
         self.r(addr);
         self.u8(mask);
         self.u8(lane_bytes);
+    }
+    pub fn xmm_round_rr(&mut self, dst: u8, src: u8, flags: u8, mode: u8) {
+        self.u8(XMM_ROUND_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(flags);
+        self.u8(mode);
+    }
+    pub fn xmm_round_rm(&mut self, dst: u8, addr: Reg, flags: u8, mode: u8) {
+        self.u8(XMM_ROUND_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(flags);
+        self.u8(mode);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -3101,6 +3169,17 @@ impl Vm {
                     let sv = self.load_mem128(addr, 16);
                     let mv = self.get_xmm(mask);
                     self.set_xmm(d, blend_var(dv, sv, mv, lane));
+                }
+                XMM_ROUND_RR => {
+                    let (d, s, flags, mode) = (c.xmm()?, c.xmm()?, c.u8()?, c.u8()?);
+                    let sv = self.get_xmm(s);
+                    self.set_xmm(d, round_xmm(self.get_xmm(d), sv, flags, mode));
+                }
+                XMM_ROUND_RM => {
+                    let (d, addr_reg, flags, mode) = (c.xmm()?, c.reg()?, c.u8()?, c.u8()?);
+                    let addr = self.get(addr_reg)?;
+                    let sv = self.load_mem128(addr, 16);
+                    self.set_xmm(d, round_xmm(self.get_xmm(d), sv, flags, mode));
                 }
                 BSF => {
                     let dst = c.reg()?;

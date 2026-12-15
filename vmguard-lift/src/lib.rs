@@ -719,6 +719,11 @@ pub enum Op {
     /// register XMM0 selects `src` (1) or `dst` (0). `src` is an XMM reg or
     /// m128.
     XmmBlendVar { lane_bytes: u8, dst: u8, src: XmmMem },
+    /// ROUNDPS/ROUNDPD/ROUNDSS/ROUNDSD — round FP lanes to integer values by
+    /// `mode` (0 nearest-even, 1 floor, 2 ceil, 3 truncate). `packed` rounds
+    /// every lane; otherwise only the low lane is rounded and the rest of
+    /// `dst` is preserved. `src` is an XMM reg or m128.
+    XmmRound { double: bool, packed: bool, mode: u8, dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1258,6 +1263,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pmulhrsw => true,
         Pblendw | Blendps | Blendpd => true,
         Pblendvb | Blendvps | Blendvpd => true,
+        Roundps | Roundpd | Roundss | Roundsd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Movd | Movq => true,
@@ -1759,6 +1765,22 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmBlendVar { lane_bytes, dst, src };
+        }
+        Roundps | Roundpd | Roundss | Roundsd => {
+            let double = matches!(instr.mnemonic(), Roundpd | Roundsd);
+            let packed = matches!(instr.mnemonic(), Roundps | Roundpd);
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            let imm = instr.immediate8();
+            // imm[2] set means "use MXCSR" (default round-to-nearest here).
+            let mode = if imm & 0b100 != 0 { 0 } else { imm & 0b11 };
+            return Op::XmmRound { double, packed, mode, dst, src };
         }
         Pmovmskb | Movmskps | Movmskpd => {
             let kind = match instr.mnemonic() {
@@ -3031,6 +3053,21 @@ impl Machine {
                     let mask = self.xmm[0]; // implicit XMM0
                     self.xmm[*dst as usize] = blend_var(d, s, mask, *lane_bytes);
                 }
+                Op::XmmRound { double, packed, mode, dst, src } => {
+                    let s = match src {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    let di = *dst as usize;
+                    if *packed {
+                        self.xmm[di] = fp_round_packed(s, *double, *mode);
+                    } else {
+                        let nbytes = if *double { 8 } else { 4 };
+                        let mask = xmm_mask(nbytes);
+                        let r = fp_round_one((s & mask) as u64, *double, *mode);
+                        self.xmm[di] = (self.xmm[di] & !mask) | ((r as u128) & mask);
+                    }
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3858,6 +3895,46 @@ fn packed_haddsub(d: u128, s: u128, sub: bool, lane_bytes: u8) -> u128 {
             out |= v << (out_idx * bits);
             out_idx += 1;
         }
+    }
+    out
+}
+
+/// Round one FP value (held as raw bits) to an integer value by `mode`
+/// (0 nearest-even, 1 floor, 2 ceil, 3 truncate). `double` selects f64 vs
+/// f32. NaN/inf/±0 pass through unchanged. Mirrored in vm-core.
+fn fp_round_one(bits: u64, double: bool, mode: u8) -> u64 {
+    if double {
+        let x = f64::from_bits(bits);
+        let r = match mode {
+            0 => x.round_ties_even(),
+            1 => x.floor(),
+            2 => x.ceil(),
+            _ => x.trunc(),
+        };
+        r.to_bits()
+    } else {
+        let x = f32::from_bits(bits as u32);
+        let r = match mode {
+            0 => x.round_ties_even(),
+            1 => x.floor(),
+            2 => x.ceil(),
+            _ => x.trunc(),
+        };
+        r.to_bits() as u64
+    }
+}
+
+/// ROUNDPS/ROUNDPD — round every FP lane of `v` by `mode`. Mirrored in vm-core.
+fn fp_round_packed(v: u128, double: bool, mode: u8) -> u128 {
+    let nbytes = if double { 8 } else { 4 };
+    let bits = nbytes as u32 * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / nbytes as u32;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let r = fp_round_one(((v >> shift) & lane_mask) as u64, double, mode);
+        out |= ((r as u128) & lane_mask) << shift;
     }
     out
 }
