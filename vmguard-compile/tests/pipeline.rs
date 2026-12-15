@@ -4177,6 +4177,51 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn pabs_ground_truth() {
+    // PABSB: abs of signed bytes. 0xFF(-1)->0x01; 0x80(-128)->0x80 (wraps);
+    // 0x7F(127)->0x7F; 0x00->0x00.
+    let b = asm(|a| a.pabsb(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pabsb should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_007F_80FFu128;
+    assert!(m.run(&l.ops));
+    // bytes [0xFF,0x80,0x7F,0x00] -> abs [0x01,0x80,0x7F,0x00] -> 0x007F_8001.
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0x007F_8001, "pabsb bytes");
+
+    // PABSD: abs of INT_MIN stays INT_MIN; abs of -5 = 5.
+    let b = asm(|a| a.pabsd(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_0000_0000_FFFF_FFFB_8000_0000u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & u128::from(u64::MAX), 0x0000_0005_8000_0000, "pabsd dwords");
+}
+
+#[test]
+fn pabs_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pabsb", |a| a.pabsb(xmm0, xmm1).map(|_| ())),
+        ("pabsw", |a| a.pabsw(xmm0, xmm1).map(|_| ())),
+        ("pabsd", |a| a.pabsd(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64));
+        for trial in 0..60 {
+            let mut xmm = [0u128; 16];
+            // PABS reads xmm1 into xmm0; seed xmm1 with the data.
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn pshufb_ground_truth() {
     // PSHUFB: output byte i = (ctrl[i] & 0x80) ? 0 : data[ctrl[i] & 0x0F].
     // data bytes 0..16 = 0x10,0x11,...,0x1F (byte j holds 0x10+j).

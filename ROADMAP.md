@@ -1813,6 +1813,25 @@ protect 8.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 51 — packed absolute value (PABSB/PABSW/PABSD, SSSE3)
+
+`Op::XmmPackedAbs { dst, src, lane_bytes }` — packed absolute value of
+the signed 1/2/4-byte lanes of `src` into `dst` (dst is write-only,
+unlike the arithmetic ops where it is also a source). Negative lanes are
+two's-complement negated within the lane, so `abs(INT_MIN)` wraps back
+to INT_MIN, matching x86. `src` is an XMM reg or m128. VM: `XMM_PABS_RR`
+(0x60) / `XMM_PABS_RM` (0x61); shared `packed_abs` helper.
+
+**Tests:** 2 new pipeline tests (145 total). `pabs_ground_truth` checks
+the sign cases and the INT_MIN wrap (PABSB `0x80`→`0x80`, PABSD
+`0x8000_0000`→`0x8000_0000`); `pabs_pipeline_agreement` sweeps all three
+widths over random inputs (seeded into `xmm1`, the read operand).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 145 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

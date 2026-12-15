@@ -1731,6 +1731,13 @@ impl Compiler {
                     self.b.xmm_pshufb_rm(*dst, addr);
                 }
             },
+            Op::XmmPackedAbs { dst, src, lane_bytes } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_pabs_rr(*dst, *s, *lane_bytes),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_pabs_rm(*dst, addr, *lane_bytes);
+                }
+            },
             Op::XmmMoveMask { dst, src, kind } => {
                 let k = match kind {
                     MaskKind::Byte => 0,

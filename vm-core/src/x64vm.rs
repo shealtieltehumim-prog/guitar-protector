@@ -316,6 +316,11 @@ pub const XMM_PSADBW_RM: u8 = 0x5D;
 pub const XMM_PSHUFB_RR: u8 = 0x5E;
 /// `XMM_PSHUFB_RM dst_xmm, addr_reg` — same, control vector from memory.
 pub const XMM_PSHUFB_RM: u8 = 0x5F;
+/// `XMM_PABS_RR dst_xmm, src_xmm, lane_bytes` — packed absolute value
+/// (PABSB/PABSW/PABSD); dst = abs(src) per lane.
+pub const XMM_PABS_RR: u8 = 0x60;
+/// `XMM_PABS_RM dst_xmm, addr_reg, lane_bytes` — same, src from memory.
+pub const XMM_PABS_RM: u8 = 0x61;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -601,6 +606,24 @@ fn shuffle_pshufb(data: u128, ctrl: u128) -> u128 {
             let byte = (data >> (idx * 8)) & 0xFF;
             out |= byte << (i * 8);
         }
+    }
+    out
+}
+
+/// PABSB/PABSW/PABSD — packed absolute value over `16/lane_bytes` lanes
+/// (1/2/4). Negative lanes are two's-complement negated within the lane
+/// (abs(INT_MIN) wraps to INT_MIN). Mirrors the lifter.
+fn packed_abs(v: u128, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / lane_bytes as u32;
+    let sign_bit = 1u128 << (bits - 1);
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let x = (v >> shift) & lane_mask;
+        let abs = if x & sign_bit != 0 { 0u128.wrapping_sub(x) & lane_mask } else { x };
+        out |= abs << shift;
     }
     out
 }
@@ -1379,6 +1402,18 @@ impl Builder {
         self.u8(XMM_PSHUFB_RM);
         self.u8(dst);
         self.r(addr);
+    }
+    pub fn xmm_pabs_rr(&mut self, dst: u8, src: u8, lane_bytes: u8) {
+        self.u8(XMM_PABS_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(lane_bytes);
+    }
+    pub fn xmm_pabs_rm(&mut self, dst: u8, addr: Reg, lane_bytes: u8) {
+        self.u8(XMM_PABS_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(lane_bytes);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -2597,6 +2632,17 @@ impl Vm {
                     let data = self.get_xmm(d);
                     let ctrl = self.load_mem128(addr, 16);
                     self.set_xmm(d, shuffle_pshufb(data, ctrl));
+                }
+                XMM_PABS_RR => {
+                    let (d, s, lane) = (c.xmm()?, c.xmm()?, c.lane()?);
+                    let v = self.get_xmm(s);
+                    self.set_xmm(d, packed_abs(v, lane));
+                }
+                XMM_PABS_RM => {
+                    let (d, addr_reg, lane) = (c.xmm()?, c.reg()?, c.lane()?);
+                    let addr = self.get(addr_reg)?;
+                    let v = self.load_mem128(addr, 16);
+                    self.set_xmm(d, packed_abs(v, lane));
                 }
                 BSF => {
                     let dst = c.reg()?;

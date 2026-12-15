@@ -670,6 +670,11 @@ pub enum Op {
     /// writes 0 when the control byte's high bit is set. `src` is an XMM reg
     /// or m128.
     XmmShuffleBytes { dst: u8, src: XmmMem },
+    /// PABSB/PABSW/PABSD — packed absolute value of the signed lanes of
+    /// `src` into `dst` (dst is write-only). `lane_bytes` is 1/2/4. The abs
+    /// of INT_MIN wraps back to INT_MIN (two's-complement negate). `src` is
+    /// an XMM reg or m128.
+    XmmPackedAbs { dst: u8, src: XmmMem, lane_bytes: u8 },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1190,6 +1195,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pmuludq => true,
         Psadbw => true,
         Pshufb => true,
+        Pabsb | Pabsw | Pabsd => true,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
@@ -1476,6 +1482,22 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmShuffleBytes { dst, src };
+        }
+        Pabsb | Pabsw | Pabsd => {
+            let lane_bytes = match instr.mnemonic() {
+                Pabsb => 1,
+                Pabsw => 2,
+                _ => 4, // Pabsd
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedAbs { dst, src, lane_bytes };
         }
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
             let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
@@ -2672,6 +2694,13 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = shuffle_pshufb(data, ctrl);
                 }
+                Op::XmmPackedAbs { dst, src, lane_bytes } => {
+                    let v = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_abs(v, *lane_bytes);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3477,6 +3506,24 @@ fn shuffle_pshufb(data: u128, ctrl: u128) -> u128 {
             let byte = (data >> (idx * 8)) & 0xFF;
             out |= byte << (i * 8);
         }
+    }
+    out
+}
+
+/// PABSB/PABSW/PABSD — packed absolute value over `16/lane_bytes` lanes
+/// (1/2/4). Negative lanes are two's-complement negated within the lane,
+/// so `abs(INT_MIN)` wraps back to INT_MIN. Mirrored in vm-core.
+fn packed_abs(v: u128, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / lane_bytes as u32;
+    let sign_bit = 1u128 << (bits - 1);
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let x = (v >> shift) & lane_mask;
+        let abs = if x & sign_bit != 0 { 0u128.wrapping_sub(x) & lane_mask } else { x };
+        out |= abs << shift;
     }
     out
 }
