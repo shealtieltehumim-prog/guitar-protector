@@ -1644,6 +1644,13 @@ impl Compiler {
                     self.b.xmm_padd_rm(*dst, addr, *sub, *lane_bytes);
                 }
             },
+            Op::XmmPackedCmp { gt, dst, src, lane_bytes } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_pcmp_rr(*dst, *s, *gt, *lane_bytes),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_pcmp_rm(*dst, addr, *gt, *lane_bytes);
+                }
+            },
             Op::SignExtendAx { dst_width } => {
                 let sw = match dst_width {
                     Width::W16 => Width::W8,

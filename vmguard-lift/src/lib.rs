@@ -546,6 +546,11 @@ pub enum Op {
     /// does `dst[i] = dst[i] ± src[i]` per lane with wraparound (modular, no
     /// saturation). `src` is an XMM reg or m128.
     XmmPackedAddSub { sub: bool, dst: u8, src: XmmMem, lane_bytes: u8 },
+    /// Packed integer compare: PCMPEQB/W/D (`gt`=false) and PCMPGTB/W/D
+    /// (`gt`=true, signed greater-than). Per lane of `lane_bytes` ∈ {1,2,4},
+    /// sets the lane to all-ones if the predicate holds, else all-zeros.
+    /// `src` is an XMM reg or m128.
+    XmmPackedCmp { gt: bool, dst: u8, src: XmmMem, lane_bytes: u8 },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1056,6 +1061,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pxor | Pand | Por | Pandn => true,
         Xorps | Xorpd | Andps | Andpd | Orps | Orpd | Andnps | Andnpd => true,
         Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq => true,
+        Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
     }
@@ -1202,6 +1208,23 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedAddSub { sub, dst, src, lane_bytes };
+        }
+        Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
+            let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
+            let lane_bytes = match instr.mnemonic() {
+                Pcmpeqb | Pcmpgtb => 1,
+                Pcmpeqw | Pcmpgtw => 2,
+                _ => 4, // Pcmpeqd | Pcmpgtd
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedCmp { gt, dst, src, lane_bytes };
         }
         _ => {}
     }
@@ -2135,6 +2158,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_addsub(a, b, *sub, *lane_bytes);
                 }
+                Op::XmmPackedCmp { gt, dst, src, lane_bytes } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_cmp(a, b, *gt, *lane_bytes);
+                }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {
                         Width::W16 => Width::W8,
@@ -2591,6 +2622,30 @@ fn packed_addsub(a: u128, b: u128, sub: bool, lane_bytes: u8) -> u128 {
             av.wrapping_add(bv)
         } & lane_mask;
         out |= rv << shift;
+    }
+    out
+}
+
+/// Packed integer compare over `16 / lane_bytes` lanes. `gt`=false → equality
+/// (PCMPEQ), `gt`=true → signed greater-than (PCMPGT). Each lane becomes
+/// all-ones when the predicate holds, else all-zeros. Mirrored in vm-core.
+fn packed_cmp(a: u128, b: u128, gt: bool, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let lanes = 16 / lane_bytes as u32;
+    let sxt = |v: u128| -> i128 {
+        let s = 128 - bits;
+        ((v << s) as i128) >> s
+    };
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = (a >> shift) & lane_mask;
+        let bv = (b >> shift) & lane_mask;
+        let cond = if gt { sxt(av) > sxt(bv) } else { av == bv };
+        if cond {
+            out |= lane_mask << shift;
+        }
     }
     out
 }

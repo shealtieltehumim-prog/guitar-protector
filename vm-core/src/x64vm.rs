@@ -232,6 +232,13 @@ pub const XMM_PADD_RR: u8 = 0x40;
 /// `XMM_PADD_RM dst_xmm, addr_reg, sub, lane_bytes` — same with a 128-bit
 /// memory source.
 pub const XMM_PADD_RM: u8 = 0x41;
+/// `XMM_PCMP_RR dst_xmm, src_xmm, gt, lane_bytes` — packed integer compare;
+/// `gt`=0 equality (PCMPEQ), `gt`=1 signed greater-than (PCMPGT). Each lane
+/// becomes all-ones when the predicate holds, else all-zeros.
+pub const XMM_PCMP_RR: u8 = 0x42;
+/// `XMM_PCMP_RM dst_xmm, addr_reg, gt, lane_bytes` — same with a 128-bit
+/// memory source.
+pub const XMM_PCMP_RM: u8 = 0x43;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,6 +368,30 @@ fn packed_addsub(a: u128, b: u128, sub: bool, lane_bytes: u8) -> u128 {
             av.wrapping_add(bv)
         } & lane_mask;
         out |= rv << shift;
+    }
+    out
+}
+
+/// Packed integer compare over `16/lane_bytes` lanes. `gt`=false equality,
+/// `gt`=true signed greater-than; each lane → all-ones or all-zeros. Mirrors
+/// the lifter's `packed_cmp`.
+fn packed_cmp(a: u128, b: u128, gt: bool, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let lanes = 16 / lane_bytes as u32;
+    let sxt = |v: u128| -> i128 {
+        let s = 128 - bits;
+        ((v << s) as i128) >> s
+    };
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = (a >> shift) & lane_mask;
+        let bv = (b >> shift) & lane_mask;
+        let cond = if gt { sxt(av) > sxt(bv) } else { av == bv };
+        if cond {
+            out |= lane_mask << shift;
+        }
     }
     out
 }
@@ -768,6 +799,20 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(sub as u8);
+        self.u8(lane_bytes);
+    }
+    pub fn xmm_pcmp_rr(&mut self, dst: u8, src: u8, gt: bool, lane_bytes: u8) {
+        self.u8(XMM_PCMP_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(gt as u8);
+        self.u8(lane_bytes);
+    }
+    pub fn xmm_pcmp_rm(&mut self, dst: u8, addr: Reg, gt: bool, lane_bytes: u8) {
+        self.u8(XMM_PCMP_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(gt as u8);
         self.u8(lane_bytes);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
@@ -1797,6 +1842,19 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, packed_addsub(a, b, sub, lane));
+                }
+                XMM_PCMP_RR => {
+                    let (d, s, gt, lane) = (c.xmm()?, c.xmm()?, c.u8()? != 0, c.lane()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, packed_cmp(a, b, gt, lane));
+                }
+                XMM_PCMP_RM => {
+                    let (d, addr_reg, gt, lane) = (c.xmm()?, c.reg()?, c.u8()? != 0, c.lane()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, packed_cmp(a, b, gt, lane));
                 }
                 BSF => {
                     let dst = c.reg()?;

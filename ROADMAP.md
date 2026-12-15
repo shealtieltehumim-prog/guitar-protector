@@ -1414,6 +1414,28 @@ compares (PCMPEQ*/PCMPGT*), and the SHUF/UNPCK/PSHUFD shuffles — after
 which the common SSE2 surface is largely covered. AVX/VEX (3-operand,
 256-bit) remains a candidate for a VM-exit fallback.
 
+### Increment 34 — packed integer compare (PCMPEQB/W/D, PCMPGTB/W/D)
+
+`Op::XmmPackedCmp { gt, dst, src, lane_bytes }`: per lane (1/2/4 bytes),
+set all-ones if the predicate holds, else all-zeros. `gt`=false is
+equality (PCMPEQ); `gt`=true is **signed** greater-than (PCMPGT). These
+are the basis of SIMD masking/branching (compare, then blend or
+MOVMSK). `src` is an XMM reg or m128. VM: `XMM_PCMP_RR` (0x42) /
+`XMM_PCMP_RM` (0x43); shared `packed_cmp` with per-lane sign extension.
+
+**Tests:** 3 new pipeline tests (110 total). `packed_cmp_rr` runs all
+six mnemonics with collision-biased inputs (so equal/gt lanes actually
+occur); `pcmpeqb_pcmpgtb_ground_truth` asserts exact results — matching
+bytes → 0xFF, and the signed subtlety `0x80(−128) > 0x7F(127)` is false
+→ 0x00; `pcmpeqd_mem_operand` the memory path.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 110 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next:** MOVMSKPS/MOVMSKPD/PMOVMSKB (extract per-lane sign bits to a
+GPR — the usual companion to PCMP for "did any lane match"), then
+packed shifts and the SHUF/UNPCK shuffles.
+
 ---
 
 # Roadmap, honestly

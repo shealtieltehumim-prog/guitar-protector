@@ -3453,3 +3453,87 @@ fn paddq_mem_operand() {
         compare_once_xmm("paddq_mem", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Packed integer compare (PCMPEQB/W/D, PCMPGTB/W/D)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_cmp_rr() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pcmpeqb", |a| a.pcmpeqb(xmm0, xmm1).map(|_| ())),
+        ("pcmpeqw", |a| a.pcmpeqw(xmm0, xmm1).map(|_| ())),
+        ("pcmpeqd", |a| a.pcmpeqd(xmm0, xmm1).map(|_| ())),
+        ("pcmpgtb", |a| a.pcmpgtb(xmm0, xmm1).map(|_| ())),
+        ("pcmpgtw", |a| a.pcmpgtw(xmm0, xmm1).map(|_| ())),
+        ("pcmpgtd", |a| a.pcmpgtd(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0xC117_0000 + name.len() as u64);
+        for trial in 0..60 {
+            let mut xmm = [0u128; 16];
+            // Bias toward collisions so equal/gt lanes actually occur: reuse
+            // some bytes between the two operands.
+            let base = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[0] = base;
+            xmm[1] = if trial % 3 == 0 {
+                base // all lanes equal
+            } else {
+                base ^ (((rng.next() as u128) << 64) | rng.next() as u128)
+            };
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
+fn pcmpeqb_pcmpgtb_ground_truth() {
+    // PCMPEQB: equal bytes -> 0xFF, unequal -> 0x00.
+    let beq = asm(|a| a.pcmpeqb(xmm0, xmm1).map(|_| ()));
+    let leq = lift(&beq, 0x1000);
+    assert!(leq.fully_supported);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x00112233_44556677_8899AABB_CCDDEEFFu128;
+    m.xmm[1] = 0x00112233_44556677_8899AABB_CCDD0000u128; // low 2 bytes differ
+    assert!(m.run(&leq.ops));
+    assert_eq!(
+        m.xmm[0], 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFF0000u128,
+        "PCMPEQB: matching bytes 0xFF, differing bytes 0x00"
+    );
+
+    // PCMPGTB signed: lane 0x02 > 0x01 -> 0xFF; 0x80(-128) > 0x7F(127) is
+    // false (signed) -> 0x00.
+    let bgt = asm(|a| a.pcmpgtb(xmm0, xmm1).map(|_| ()));
+    let lgt = lift(&bgt, 0x1000);
+    let mut m = Machine::new();
+    // byte 0: 0x02 vs 0x01 -> gt true. byte 1: 0x80 vs 0x7F -> signed false.
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_8002u128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_7F01u128;
+    assert!(m.run(&lgt.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x00FF, "byte0 gt -> 0xFF, byte1 signed-not-gt -> 0x00");
+}
+
+#[test]
+fn pcmpeqd_mem_operand() {
+    let bytes = asm(|a| a.pcmpeqd(xmm0, xmmword_ptr(rax)).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "pcmpeqd mem should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile pcmpeqd mem");
+    let mut rng = Rng(0xC117_7E57);
+    for trial in 0..60 {
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x80;
+        let base = ((rng.next() as u128) << 64) | rng.next() as u128;
+        let mut xmm = [0u128; 16];
+        xmm[0] = base;
+        let b = if trial % 2 == 0 { base } else { base ^ (rng.next() as u128) };
+        let mut seed = vec![0u8; 0xA0];
+        seed[0x80..0x90].copy_from_slice(&b.to_le_bytes());
+        compare_once_xmm("pcmpeqd_mem", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
+    }
+}
