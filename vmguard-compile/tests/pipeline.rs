@@ -3375,3 +3375,81 @@ fn pand_mem_operand() {
         compare_once_xmm("pand_mem", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Packed integer add/sub (PADDB/W/D/Q, PSUBB/W/D/Q), lane-wise wraparound
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_add_sub_rr() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("paddb", |a| a.paddb(xmm0, xmm1).map(|_| ())),
+        ("paddw", |a| a.paddw(xmm0, xmm1).map(|_| ())),
+        ("paddd", |a| a.paddd(xmm0, xmm1).map(|_| ())),
+        ("paddq", |a| a.paddq(xmm0, xmm1).map(|_| ())),
+        ("psubb", |a| a.psubb(xmm0, xmm1).map(|_| ())),
+        ("psubw", |a| a.psubw(xmm0, xmm1).map(|_| ())),
+        ("psubd", |a| a.psubd(xmm0, xmm1).map(|_| ())),
+        ("psubq", |a| a.psubq(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x9ADD_0000 + name.len() as u64);
+        for trial in 0..60 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
+fn paddb_lane_wraparound_ground_truth() {
+    // PADDB adds each byte lane mod 256. 0xFF + 0x02 = 0x01 per byte, with no
+    // carry crossing lane boundaries.
+    let bytes = asm(|a| a.paddb(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128;
+    m.xmm[1] = 0x0202_0202_0202_0202_0202_0202_0202_0202u128;
+    assert!(m.run(&lifted.ops));
+    assert_eq!(
+        m.xmm[0], 0x0101_0101_0101_0101_0101_0101_0101_0101u128,
+        "PADDB must wrap per byte without inter-lane carry"
+    );
+
+    // PADDW: 0xFFFF + 1 = 0x0000 per word (no carry into the next word).
+    let bytes = asm(|a| a.paddw(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128;
+    m.xmm[1] = 0x0001_0001_0001_0001_0001_0001_0001_0001u128;
+    assert!(m.run(&lifted.ops));
+    assert_eq!(m.xmm[0], 0, "PADDW must wrap per word");
+}
+
+#[test]
+fn paddq_mem_operand() {
+    // paddq xmm0, [rax] — two 64-bit lanes from memory.
+    let bytes = asm(|a| a.paddq(xmm0, xmmword_ptr(rax)).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "paddq mem should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile paddq mem");
+    let mut rng = Rng(0x9ADD_7E57);
+    for trial in 0..60 {
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x80;
+        let mut xmm = [0u128; 16];
+        xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        let b = ((rng.next() as u128) << 64) | rng.next() as u128;
+        let mut seed = vec![0u8; 0xA0];
+        seed[0x80..0x90].copy_from_slice(&b.to_le_bytes());
+        compare_once_xmm("paddq_mem", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
+    }
+}

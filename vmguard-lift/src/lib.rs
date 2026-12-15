@@ -541,6 +541,11 @@ pub enum Op {
     /// the whole 128-bit register: `dst = dst OP src`. `src` is an XMM reg or
     /// m128.
     XmmBitwise { kind: XmmBitKind, dst: u8, src: XmmMem },
+    /// Packed integer add/sub: PADDB/W/D/Q and PSUBB/W/D/Q. Splits the 128-bit
+    /// register into `16 / lane_bytes` lanes of `lane_bytes` ∈ {1,2,4,8} and
+    /// does `dst[i] = dst[i] ± src[i]` per lane with wraparound (modular, no
+    /// saturation). `src` is an XMM reg or m128.
+    XmmPackedAddSub { sub: bool, dst: u8, src: XmmMem, lane_bytes: u8 },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1050,6 +1055,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Minsd | Maxsd | Minss | Maxss => true,
         Pxor | Pand | Por | Pandn => true,
         Xorps | Xorpd | Andps | Andpd | Orps | Orpd | Andnps | Andnpd => true,
+        Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
     }
@@ -1178,6 +1184,24 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmBitwise { kind, dst, src };
+        }
+        Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq => {
+            let sub = matches!(instr.mnemonic(), Psubb | Psubw | Psubd | Psubq);
+            let lane_bytes = match instr.mnemonic() {
+                Paddb | Psubb => 1,
+                Paddw | Psubw => 2,
+                Paddd | Psubd => 4,
+                _ => 8, // Paddq | Psubq
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedAddSub { sub, dst, src, lane_bytes };
         }
         _ => {}
     }
@@ -2103,6 +2127,14 @@ impl Machine {
                         XmmBitKind::AndNot => !a & b,
                     };
                 }
+                Op::XmmPackedAddSub { sub, dst, src, lane_bytes } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_addsub(a, b, *sub, *lane_bytes);
+                }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {
                         Width::W16 => Width::W8,
@@ -2540,6 +2572,27 @@ fn fp_to_int(val: f64, truncate: bool, dst64: bool) -> u64 {
             (rounded as i32) as u32 as u64
         }
     }
+}
+
+/// Packed integer add/sub over `16 / lane_bytes` lanes, each modulo
+/// `2^(lane_bytes*8)` (wraparound, no saturation). Mirrored in vm-core.
+fn packed_addsub(a: u128, b: u128, sub: bool, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let lanes = 16 / lane_bytes as u32;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = (a >> shift) & lane_mask;
+        let bv = (b >> shift) & lane_mask;
+        let rv = if sub {
+            av.wrapping_sub(bv)
+        } else {
+            av.wrapping_add(bv)
+        } & lane_mask;
+        out |= rv << shift;
+    }
+    out
 }
 
 /// Scalar FP min/max (MINSS/SD, MAXSS/SD) on raw bits. Intel semantics:

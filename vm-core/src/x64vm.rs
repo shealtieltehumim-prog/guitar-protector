@@ -226,6 +226,12 @@ pub const XMM_BIT_RR: u8 = 0x3E;
 /// `XMM_BIT_RM dst_xmm, addr_reg, kind` — same but src is a 128-bit memory
 /// operand at `reg[addr_reg]`.
 pub const XMM_BIT_RM: u8 = 0x3F;
+/// `XMM_PADD_RR dst_xmm, src_xmm, sub, lane_bytes` — packed integer add/sub
+/// over `16/lane_bytes` lanes (`lane_bytes` ∈ {1,2,4,8}), wraparound.
+pub const XMM_PADD_RR: u8 = 0x40;
+/// `XMM_PADD_RM dst_xmm, addr_reg, sub, lane_bytes` — same with a 128-bit
+/// memory source.
+pub const XMM_PADD_RM: u8 = 0x41;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +342,27 @@ fn fp_to_int(val: f64, truncate: bool, dst64: bool) -> u64 {
             (rounded as i32) as u32 as u64
         }
     }
+}
+
+/// Packed integer add/sub over `16/lane_bytes` lanes, each modulo
+/// `2^(lane_bytes*8)` (wraparound). Mirrors the lifter's `packed_addsub`.
+fn packed_addsub(a: u128, b: u128, sub: bool, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let lanes = 16 / lane_bytes as u32;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = (a >> shift) & lane_mask;
+        let bv = (b >> shift) & lane_mask;
+        let rv = if sub {
+            av.wrapping_sub(bv)
+        } else {
+            av.wrapping_add(bv)
+        } & lane_mask;
+        out |= rv << shift;
+    }
+    out
 }
 
 /// 128-bit packed bitwise op: `kind` 0=and, 1=or, 2=xor, 3=andn (`!a & b`).
@@ -728,6 +755,20 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(kind);
+    }
+    pub fn xmm_padd_rr(&mut self, dst: u8, src: u8, sub: bool, lane_bytes: u8) {
+        self.u8(XMM_PADD_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(sub as u8);
+        self.u8(lane_bytes);
+    }
+    pub fn xmm_padd_rm(&mut self, dst: u8, addr: Reg, sub: bool, lane_bytes: u8) {
+        self.u8(XMM_PADD_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(sub as u8);
+        self.u8(lane_bytes);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -1177,6 +1218,15 @@ impl<'a> Cursor<'a> {
     fn fpw(&mut self) -> Result<u8, VmError> {
         let b = self.u8()?;
         if matches!(b, 4 | 8 | 16) {
+            Ok(b)
+        } else {
+            Err(VmError::BadWidth(b))
+        }
+    }
+    /// Read a packed-integer lane-width byte (1, 2, 4, or 8 bytes).
+    fn lane(&mut self) -> Result<u8, VmError> {
+        let b = self.u8()?;
+        if matches!(b, 1 | 2 | 4 | 8) {
             Ok(b)
         } else {
             Err(VmError::BadWidth(b))
@@ -1734,6 +1784,19 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, xmm_bitop(a, b, kind).ok_or(VmError::BadOpcode(kind))?);
+                }
+                XMM_PADD_RR => {
+                    let (d, s, sub, lane) = (c.xmm()?, c.xmm()?, c.u8()? != 0, c.lane()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, packed_addsub(a, b, sub, lane));
+                }
+                XMM_PADD_RM => {
+                    let (d, addr_reg, sub, lane) = (c.xmm()?, c.reg()?, c.u8()? != 0, c.lane()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, packed_addsub(a, b, sub, lane));
                 }
                 BSF => {
                     let dst = c.reg()?;

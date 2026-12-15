@@ -1390,6 +1390,30 @@ protect 7.  clippy clean; Windows check passes.
 PSUBB/W/D/Q, lane-wise with wraparound), packed shifts, MOVMSKPS/PD
 (sign-mask extraction to a GPR), and the SHUF/UNPCK shuffles.
 
+### Increment 33 — packed integer add/sub (PADDB/W/D/Q, PSUBB/W/D/Q)
+
+`Op::XmmPackedAddSub { sub, dst, src, lane_bytes }` splits the 128-bit
+register into `16/lane_bytes` lanes (`lane_bytes` ∈ {1,2,4,8}) and does
+`dst[i] = dst[i] ± src[i]` per lane with wraparound (modular, no
+saturation, no inter-lane carry). `src` is an XMM reg or m128. VM:
+`XMM_PADD_RR` (0x40) / `XMM_PADD_RM` (0x41) with a `sub` flag and a
+lane-width byte; shared `packed_addsub` helper on `u128`.
+
+**Tests:** 3 new pipeline tests (107 total). `packed_add_sub_rr` runs
+all eight mnemonics over random 128-bit inputs; `paddb_lane_wraparound_
+ground_truth` asserts the defining property — `0xFF+0x02 = 0x01` per
+byte and `0xFFFF+1 = 0x0000` per word, with **no carry crossing lane
+boundaries**; `paddq_mem_operand` covers the 128-bit memory source.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 107 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next:** packed shifts (PSLL/PSRL/PSRA by imm and by XMM count), the
+sign-mask extractors MOVMSKPS/MOVMSKPD/PMOVMSKB (→ GPR), packed
+compares (PCMPEQ*/PCMPGT*), and the SHUF/UNPCK/PSHUFD shuffles — after
+which the common SSE2 surface is largely covered. AVX/VEX (3-operand,
+256-bit) remains a candidate for a VM-exit fallback.
+
 ---
 
 # Roadmap, honestly
