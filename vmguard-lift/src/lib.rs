@@ -702,6 +702,10 @@ pub enum Op {
     /// lane if the `src` lane is negative, zero it if `src` is zero, else
     /// leave it. `src` is an XMM reg or m128.
     XmmPackedSign { lane_bytes: u8, dst: u8, src: XmmMem },
+    /// PMADDUBSW — multiply the unsigned bytes of `dst` by the signed bytes
+    /// of `src`, add adjacent products, and saturate each sum to a signed
+    /// 16-bit word (8 words out). `src` is an XMM reg or m128.
+    XmmPackedMaddUbsw { dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1237,6 +1241,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Ptest => instr.op_kind(1) == OpKind::Register,
         Phaddw | Phaddd | Phsubw | Phsubd => true,
         Psignb | Psignw | Psignd => true,
+        Pmaddubsw => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Movd | Movq => true,
@@ -1682,6 +1687,17 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedSign { lane_bytes, dst, src };
+        }
+        Pmaddubsw => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedMaddUbsw { dst, src };
         }
         Pmovmskb | Movmskps | Movmskpd => {
             let kind = match instr.mnemonic() {
@@ -2921,6 +2937,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_sign(d, s, *lane_bytes);
                 }
+                Op::XmmPackedMaddUbsw { dst, src } => {
+                    let d = self.xmm[*dst as usize];
+                    let s = match src {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_madd_ubsw(d, s);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3748,6 +3772,22 @@ fn packed_haddsub(d: u128, s: u128, sub: bool, lane_bytes: u8) -> u128 {
             out |= v << (out_idx * bits);
             out_idx += 1;
         }
+    }
+    out
+}
+
+/// PMADDUBSW — for each of 8 word lanes, multiply the unsigned byte of `d`
+/// by the signed byte of `s` for the two adjacent byte positions, add the
+/// two products, and saturate to a signed 16-bit word. Mirrored in vm-core.
+fn packed_madd_ubsw(d: u128, s: u128) -> u128 {
+    let ub = |v: u128, i: u32| -> i32 { ((v >> (i * 8)) & 0xFF) as i32 }; // unsigned byte
+    let sb = |v: u128, i: u32| -> i32 { ((v >> (i * 8)) & 0xFF) as u8 as i8 as i32 }; // signed byte
+    let mut out = 0u128;
+    for w in 0..8u32 {
+        let lo = ub(d, 2 * w) * sb(s, 2 * w);
+        let hi = ub(d, 2 * w + 1) * sb(s, 2 * w + 1);
+        let sum = (lo + hi).clamp(i16::MIN as i32, i16::MAX as i32);
+        out |= ((sum as u16) as u128) << (w * 16);
     }
     out
 }

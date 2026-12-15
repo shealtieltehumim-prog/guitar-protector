@@ -4177,6 +4177,50 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn pmaddubsw_ground_truth() {
+    // PMADDUBSW: word0 = sat16( u8(d0)*i8(s0) + u8(d1)*i8(s1) ).
+    let b = asm(|a| a.pmaddubsw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pmaddubsw should lift: {:?}", l.ops);
+    // d bytes 0,1 = 200, 100 (unsigned); s bytes 0,1 = 0x7F(127), 0xFF(-1).
+    // 200*127 + 100*(-1) = 25400 - 100 = 25300 = 0x62D4 (fits in i16).
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_64C8u128; // bytes: C8=200, 64=100
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_FF7Fu128; // bytes: 7F=127, FF=-1
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x62D4, "pmaddubsw word0 = 25300");
+
+    // Saturation: both products maximal positive: 255*127 + 255*127 = 64770 > 32767.
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_FFFFu128; // 255,255
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_7F7Fu128; // 127,127
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x7FFF, "pmaddubsw saturates to +32767");
+
+    // Negative saturation: 255*-128 + 255*-128 = -65280 < -32768.
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_FFFFu128; // 255,255
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_8080u128; // -128,-128
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x8000, "pmaddubsw saturates to -32768");
+}
+
+#[test]
+fn pmaddubsw_pipeline_agreement() {
+    let bytes = asm(|a| a.pmaddubsw(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "pmaddubsw should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile pmaddubsw: {e:?}"));
+    let mut rng = Rng(0x3000_0D01u64 ^ 0x7562_7377u64);
+    for trial in 0..80 {
+        let mut xmm = [0u128; 16];
+        xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        compare_once_xmm("pmaddubsw", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+    }
+}
+
+#[test]
 fn psign_ground_truth() {
     // PSIGNW: per word, sign of src applied to dst.
     let b = asm(|a| a.psignw(xmm0, xmm1).map(|_| ()));

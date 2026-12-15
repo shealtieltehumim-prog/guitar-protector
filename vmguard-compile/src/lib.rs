@@ -1774,6 +1774,13 @@ impl Compiler {
                     self.b.xmm_psign_rm(*dst, addr, *lane_bytes);
                 }
             },
+            Op::XmmPackedMaddUbsw { dst, src } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_pmaddubsw_rr(*dst, *s),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_pmaddubsw_rm(*dst, addr);
+                }
+            },
             Op::XmmPtest { dst, src } => {
                 self.b.xmm_ptest(*dst, *src, ZF, CF);
                 // PTEST clears OF/AF/PF/SF.

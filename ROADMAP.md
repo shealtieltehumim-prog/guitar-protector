@@ -2056,6 +2056,28 @@ protect 11.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 60 — multiply-add unsigned×signed bytes (PMADDUBSW, SSSE3)
+
+`Op::XmmPackedMaddUbsw { dst, src }` — for each of 8 output words,
+multiply the **unsigned** byte of `dst` by the **signed** byte of `src`
+at two adjacent positions, add the products, and saturate the sum to a
+signed 16-bit word. The mixed signedness and saturation are the whole
+point: `255·127 + 255·127 = 64770` clamps to `+32767`, `255·(-128)·2 =
+-65280` clamps to `-32768`. `src` is an XMM reg or m128. VM:
+`XMM_PMADDUBSW_RR` (0x6C) / `XMM_PMADDUBSW_RM` (0x6D); shared
+`packed_madd_ubsw` helper. This completes the SSSE3 integer set
+alongside PSHUFB/PABS/PALIGNR/PHADD-PHSUB/PSIGN.
+
+**Tests:** 2 new pipeline tests (161 total). `pmaddubsw_ground_truth`
+pins a mixed-sign non-saturating case (`200·127 + 100·(-1) = 25300`) and
+both saturation edges; `pmaddubsw_pipeline_agreement` sweeps 80 random
+trials.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 161 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly
