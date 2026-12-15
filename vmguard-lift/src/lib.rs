@@ -257,6 +257,17 @@ pub enum XmmBitKind {
     AndNot,
 }
 
+/// 64-bit lane move kind for the MOVQ-zero / MOVLHPS / MOVHLPS family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XmmLaneKind {
+    /// MOVQ xmm, xmm/m64: `dst[63:0] = src[63:0]`, `dst[127:64] = 0`.
+    MovqZx,
+    /// MOVLHPS: `dst[127:64] = src[63:0]`, `dst[63:0]` unchanged.
+    LowToHigh,
+    /// MOVHLPS: `dst[63:0] = src[127:64]`, `dst[127:64]` unchanged.
+    HighToLow,
+}
+
 /// Sign-mask extraction kind for MOVMSKPS/MOVMSKPD/PMOVMSKB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaskKind {
@@ -603,6 +614,9 @@ pub enum Op {
     /// `lane_bytes` ∈ {1,2,4,8}. Result lane `2i` ← dst lane, `2i+1` ← src
     /// lane. `src` is an XMM register.
     XmmUnpack { high: bool, dst: u8, src: u8, lane_bytes: u8 },
+    /// 64-bit lane move: MOVQ (zero-extend), MOVLHPS, MOVHLPS. `src` is an XMM
+    /// register (and, for `MovqZx`, possibly m64).
+    XmmLaneMove { kind: XmmLaneKind, dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1117,6 +1131,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Movd | Movq => true,
+        Movlhps | Movhlps => true,
         Pshufd | Shufps | Shufpd => true,
         Punpcklbw | Punpcklwd | Punpckldq | Punpcklqdq => true,
         Punpckhbw | Punpckhwd | Punpckhdq | Punpckhqdq => true,
@@ -1372,8 +1387,38 @@ fn lift_sse(instr: &Instruction) -> Op {
                 };
                 return Op::MovFromXmm { dst, src, width };
             }
-            // xmm<-xmm MOVQ (zero-extend) not handled in this slice yet.
+            // xmm <- xmm MOVQ: zero-extend the low 64 bits.
+            if o0_xmm && o1_xmm {
+                if let (Some(d), Some(s)) =
+                    (xmm_idx(instr.op_register(0)), xmm_idx(instr.op_register(1)))
+                {
+                    return Op::XmmLaneMove {
+                        kind: XmmLaneKind::MovqZx,
+                        dst: d,
+                        src: XmmMem::Xmm(s),
+                    };
+                }
+            }
             return unsupported(instr);
+        }
+        Movlhps | Movhlps => {
+            let kind = if instr.mnemonic() == Movlhps {
+                XmmLaneKind::LowToHigh
+            } else {
+                XmmLaneKind::HighToLow
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            return Op::XmmLaneMove { kind, dst, src: XmmMem::Xmm(src) };
         }
         Pshufd | Shufps | Shufpd => {
             // imm8 is op2 for PSHUFD (3 operands) and SHUFPS/PD (3 operands).
@@ -2396,6 +2441,34 @@ impl Machine {
                     let d = self.xmm[*dst as usize];
                     let s = self.xmm[*src as usize];
                     self.xmm[*dst as usize] = unpack_lanes(d, s, *high, *lane_bytes);
+                }
+                Op::XmmLaneMove { kind, dst, src } => {
+                    let lo_mask = u64::MAX as u128;
+                    let di = *dst as usize;
+                    let d = self.xmm[di];
+                    match kind {
+                        XmmLaneKind::MovqZx => {
+                            let s = match src {
+                                XmmMem::Xmm(s) => self.xmm[*s as usize] & lo_mask,
+                                XmmMem::Mem(m) => self.load_n(self.ea(m), 8),
+                            };
+                            self.xmm[di] = s & lo_mask;
+                        }
+                        XmmLaneKind::LowToHigh => {
+                            let s = match src {
+                                XmmMem::Xmm(s) => self.xmm[*s as usize],
+                                XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                            };
+                            self.xmm[di] = (d & lo_mask) | ((s & lo_mask) << 64);
+                        }
+                        XmmLaneKind::HighToLow => {
+                            let s = match src {
+                                XmmMem::Xmm(s) => self.xmm[*s as usize],
+                                XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                            };
+                            self.xmm[di] = (d & (lo_mask << 64)) | (s >> 64);
+                        }
+                    }
                 }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {

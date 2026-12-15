@@ -1593,6 +1593,32 @@ twelve mnemonics over random inputs.
 **Counts.** vmguard-lift 30 · vmguard-compile 123 · vm-core 196 ·
 protect 8.  clippy clean; Windows check passes.
 
+### Increment 41 — 64-bit lane moves (MOVQ-zero, MOVLHPS, MOVHLPS)
+
+Closes the deferred XMM↔XMM MOVQ gap from inc37 and adds the two
+move-shuffle hybrids. `Op::XmmLaneMove { kind, dst, src }` with
+`XmmLaneKind` ∈ {MovqZx (low 64 copied, upper zeroed), LowToHigh
+(MOVLHPS: dst high ← src low), HighToLow (MOVHLPS: dst low ← src
+high)}. VM: `XMM_LANEMOVE` (0x4D); shared `lane_move` helper.
+
+**Tests:** 2 new pipeline tests (125 total). `movq_xmm_xmm_zero_extends`
+asserts the upper half is cleared; `movlhps_movhlps_ground_truth`
+asserts the exact half-swaps, each with random-input VM agreement.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 125 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
+**SSE/SSE2 coverage (inc25–41) is now very broad** — the scalar surface
+in full, and the packed surface covering data movement, bitwise,
+add/sub, compare, shifts, sign-mask, shuffles, interleaves and the
+GPR↔XMM / lane moves, all virtualized, differentially tested bit-exact,
+and live end-to-end through the native stub. The long tail that remains
+(saturating packed add/sub, packed multiply/multiply-add, PACK*/
+PSHUF[LH]W, PALIGNR, the SSE4 dot-product and string-compare
+instructions, and all of AVX/AVX-512) is lower-frequency in
+compiler output and a natural fit for the VM-exit passthrough, now that
+the runtime carries XMM state.
+
 ---
 
 # Roadmap, honestly

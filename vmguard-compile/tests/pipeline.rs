@@ -3895,3 +3895,69 @@ fn unpack_pipeline_agreement() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 64-bit lane moves: MOVQ (zero-extend), MOVLHPS, MOVHLPS
+// ---------------------------------------------------------------------------
+
+#[test]
+fn movq_xmm_xmm_zero_extends() {
+    // movq xmm0, xmm1 — low 64 = xmm1 low, upper 64 cleared.
+    let bytes = asm(|a| a.movq(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "movq xmm,xmm should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile movq xmm,xmm");
+    let mut m = Machine::new();
+    m.xmm[0] = !0u128; // garbage to be cleared in the upper half
+    m.xmm[1] = 0x1111_2222_3333_4444_5555_6666_7777_8888u128;
+    assert!(m.run(&lifted.ops));
+    assert_eq!(m.xmm[0], 0x5555_6666_7777_8888u128, "movq zero-extends low 64");
+    let mut rng = Rng(0x3700_0001u64.wrapping_mul(3));
+    for trial in 0..60 {
+        let mut xmm = [0u128; 16];
+        xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        compare_once_xmm("movq_xx", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+    }
+}
+
+#[test]
+fn movlhps_movhlps_ground_truth() {
+    // movlhps xmm0, xmm1 — dst high 64 = src low 64; dst low unchanged.
+    let blh = asm(|a| a.movlhps(xmm0, xmm1).map(|_| ()));
+    let llh = lift(&blh, 0x1000);
+    assert!(llh.fully_supported, "movlhps should lift: {:?}", llh.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDDDD_DDDD_DDDD_DDDD_1111_1111_1111_1111u128;
+    m.xmm[1] = 0xEEEE_EEEE_EEEE_EEEE_2222_2222_2222_2222u128;
+    assert!(m.run(&llh.ops));
+    assert_eq!(
+        m.xmm[0], 0x2222_2222_2222_2222_1111_1111_1111_1111u128,
+        "movlhps sets high = src low, keeps dst low"
+    );
+
+    // movhlps xmm0, xmm1 — dst low 64 = src high 64; dst high unchanged.
+    let bhl = asm(|a| a.movhlps(xmm0, xmm1).map(|_| ()));
+    let lhl = lift(&bhl, 0x1000);
+    assert!(lhl.fully_supported, "movhlps should lift: {:?}", lhl.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDDDD_DDDD_DDDD_DDDD_1111_1111_1111_1111u128;
+    m.xmm[1] = 0xEEEE_EEEE_EEEE_EEEE_2222_2222_2222_2222u128;
+    assert!(m.run(&lhl.ops));
+    assert_eq!(
+        m.xmm[0], 0xDDDD_DDDD_DDDD_DDDD_EEEE_EEEE_EEEE_EEEEu128,
+        "movhlps sets low = src high, keeps dst high"
+    );
+
+    // VM agreement over random inputs.
+    let plh = compile(&llh).unwrap();
+    let phl = compile(&lhl).unwrap();
+    let mut rng = Rng(0x1_0147_0002);
+    for trial in 0..60 {
+        let mut xmm = [0u128; 16];
+        xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        compare_once_xmm("movlhps", trial, &llh, &plh, [0u64; 16], [false; 6], xmm, None);
+        compare_once_xmm("movhlps", trial, &lhl, &phl, [0u64; 16], [false; 6], xmm, None);
+    }
+}

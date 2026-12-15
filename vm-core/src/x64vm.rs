@@ -267,6 +267,9 @@ pub const XMM_SHUFP: u8 = 0x4B;
 /// `XMM_UNPCK dst_xmm, src_xmm, high, lane_bytes` — PUNPCK/UNPCK interleave of
 /// the low (`high`=0) or high (`high`=1) halves of dst/src.
 pub const XMM_UNPCK: u8 = 0x4C;
+/// `XMM_LANEMOVE dst_xmm, src_xmm, kind` — 64-bit lane move: 0=MOVQ zero-extend
+/// low 64, 1=MOVLHPS (dst high ← src low), 2=MOVHLPS (dst low ← src high).
+pub const XMM_LANEMOVE: u8 = 0x4D;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,6 +401,18 @@ fn packed_addsub(a: u128, b: u128, sub: bool, lane_bytes: u8) -> u128 {
         out |= rv << shift;
     }
     out
+}
+
+/// 64-bit lane move: `kind` 0=MOVQ zero-extend, 1=MOVLHPS, 2=MOVHLPS. `None`
+/// for a bad `kind`. Mirrors the lifter's `XmmLaneMove` semantics.
+fn lane_move(d: u128, s: u128, kind: u8) -> Option<u128> {
+    let lo = u64::MAX as u128;
+    Some(match kind {
+        0 => s & lo,
+        1 => (d & lo) | ((s & lo) << 64),
+        2 => (d & (lo << 64)) | (s >> 64),
+        _ => return None,
+    })
 }
 
 /// PUNPCK/UNPCK interleave of the low/high halves of `d` and `s`. Mirrors the
@@ -1001,6 +1016,12 @@ impl Builder {
         self.u8(src);
         self.u8(high as u8);
         self.u8(lane_bytes);
+    }
+    pub fn xmm_lanemove(&mut self, dst: u8, src: u8, kind: u8) {
+        self.u8(XMM_LANEMOVE);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(kind);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -2096,6 +2117,12 @@ impl Vm {
                     let dv = self.get_xmm(d);
                     let sv = self.get_xmm(s);
                     self.set_xmm(d, unpack_lanes(dv, sv, high, lane));
+                }
+                XMM_LANEMOVE => {
+                    let (d, s, kind) = (c.xmm()?, c.xmm()?, c.u8()?);
+                    let dv = self.get_xmm(d);
+                    let sv = self.get_xmm(s);
+                    self.set_xmm(d, lane_move(dv, sv, kind).ok_or(VmError::BadOpcode(kind))?);
                 }
                 BSF => {
                     let dst = c.reg()?;

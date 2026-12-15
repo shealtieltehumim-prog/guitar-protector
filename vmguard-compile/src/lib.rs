@@ -30,7 +30,7 @@ use vm_core::x64vm::Label;
 use vmguard_lift::{
     AluKind, AluSrc, BitCountKind, BitTestKind, Cc, ExtSrc, FpArithKind, Gpr, Lifted, MaskKind,
     MemRef, Op, Operand, RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind, StringKind,
-    UnKind, Width, XmmBitKind, XmmMem, XmmShiftCount,
+    UnKind, Width, XmmBitKind, XmmLaneKind, XmmMem, XmmShiftCount,
 };
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
@@ -1690,6 +1690,19 @@ impl Compiler {
             Op::Shufp { dst, src, imm, double } => self.b.xmm_shufp(*dst, *src, *imm, *double),
             Op::XmmUnpack { high, dst, src, lane_bytes } => {
                 self.b.xmm_unpck(*dst, *src, *high, *lane_bytes)
+            }
+            Op::XmmLaneMove { kind, dst, src } => {
+                let k = match kind {
+                    XmmLaneKind::MovqZx => 0,
+                    XmmLaneKind::LowToHigh => 1,
+                    XmmLaneKind::HighToLow => 2,
+                };
+                match src {
+                    XmmMem::Xmm(s) => self.b.xmm_lanemove(*dst, *s, k),
+                    XmmMem::Mem(_) => {
+                        return Err(CompileError::Unsupported("XMM lane-move from memory".into()))
+                    }
+                }
             }
             Op::XmmShift { kind, dst, count, lane_bytes } => {
                 let k = match kind {
