@@ -505,6 +505,13 @@ pub enum Op {
     /// (`to_double`=true). Converts `src`'s low bits (the opposite width) to
     /// `dst`'s low 64/32 bits, preserving the upper bits.
     CvtF2F { dst: u8, src: XmmMem, to_double: bool },
+    /// Scalar FP → signed-integer conversion: CVTTSD2SI/CVTTSS2SI (`truncate`)
+    /// and the rounding CVTSD2SI/CVTSS2SI. `src` is an XMM reg or m64/m32
+    /// (`from_double` selects the width); `dst` is a GPR (its `width` selects
+    /// a 32- or 64-bit result). Out-of-range or NaN inputs produce the x86
+    /// "integer indefinite" (INT_MIN of the destination width) — NOT Rust's
+    /// saturating `as`, which the reference `Machine` models explicitly.
+    CvtF2I { dst: Gpr, src: XmmMem, from_double: bool, truncate: bool },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1009,6 +1016,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Addsd | Subsd | Mulsd | Divsd | Addss | Subss | Mulss | Divss => true,
         Ucomisd | Ucomiss | Comisd | Comiss => true,
         Cvtsi2sd | Cvtsi2ss | Cvtsd2ss | Cvtss2sd => true,
+        Cvttsd2si | Cvttss2si | Cvtsd2si | Cvtss2si => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
     }
@@ -1081,6 +1089,19 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::CvtF2F { dst, src, to_double };
+        }
+        Cvttsd2si | Cvttss2si | Cvtsd2si | Cvtss2si => {
+            let from_double = matches!(instr.mnemonic(), Cvttsd2si | Cvtsd2si);
+            let truncate = matches!(instr.mnemonic(), Cvttsd2si | Cvttss2si);
+            let dst = match dst_reg(instr) {
+                Some(g) if matches!(g.width, Width::W32 | Width::W64) => g,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::CvtF2I { dst, src, from_double, truncate };
         }
         _ => {}
     }
@@ -1951,6 +1972,21 @@ impl Machine {
                     let di = *dst as usize;
                     self.xmm[di] = (self.xmm[di] & !mask) | ((bits as u128) & mask);
                 }
+                Op::CvtF2I { dst, src, from_double, truncate } => {
+                    let src_bytes: u8 = if *from_double { 8 } else { 4 };
+                    let bits = match src {
+                        XmmMem::Xmm(s) => (self.xmm[*s as usize] & xmm_mask(src_bytes)) as u64,
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), src_bytes) as u64,
+                    };
+                    let val = if *from_double {
+                        f64::from_bits(bits)
+                    } else {
+                        f32::from_bits(bits as u32) as f64
+                    };
+                    let dst64 = dst.width == Width::W64;
+                    let res = fp_to_int(val, *truncate, dst64);
+                    self.write(*dst, res);
+                }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {
                         Width::W16 => Width::W8,
@@ -2357,6 +2393,36 @@ fn fp_scalar(a: u64, b: u64, kind: FpArithKind, double: bool) -> u64 {
             FpArithKind::Div => x / y,
         };
         r.to_bits() as u64
+    }
+}
+
+/// Scalar FP → signed-integer conversion matching x86 CVT(T)SS/SD2SI. `val`
+/// is the source already widened to f64; `truncate` picks round-toward-zero
+/// (the CVTT forms) vs round-to-nearest-even (the default MXCSR rounding of
+/// the plain forms). The result is the destination-width integer's bit
+/// pattern; NaN, ±∞ and out-of-range values yield the x86 "integer
+/// indefinite" — INT_MIN of the destination width — which is where Rust's
+/// saturating `as` would otherwise diverge from the hardware.
+fn fp_to_int(val: f64, truncate: bool, dst64: bool) -> u64 {
+    if val.is_nan() {
+        return if dst64 { 0x8000_0000_0000_0000 } else { 0x8000_0000 };
+    }
+    let rounded = if truncate { val.trunc() } else { val.round_ties_even() };
+    if dst64 {
+        // i64::MIN (-2^63) is representable and valid; 2^63 and above overflow.
+        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+        if !(-TWO_POW_63..TWO_POW_63).contains(&rounded) {
+            0x8000_0000_0000_0000
+        } else {
+            (rounded as i64) as u64
+        }
+    } else {
+        const TWO_POW_31: f64 = 2_147_483_648.0;
+        if !(-TWO_POW_31..TWO_POW_31).contains(&rounded) {
+            0x8000_0000
+        } else {
+            (rounded as i32) as u32 as u64
+        }
     }
 }
 

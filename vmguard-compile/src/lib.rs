@@ -1595,6 +1595,19 @@ impl Compiler {
                     self.b.xmm_cvt_f2f_rm(*dst, addr, *to_double);
                 }
             },
+            Op::CvtF2I { dst, src, from_double, truncate } => {
+                let dst64 = dst.width == Width::W64;
+                let tmp = self.b.reg();
+                match src {
+                    XmmMem::Xmm(s) => self.b.xmm_cvt_f2i_rr(tmp, *s, *from_double, *truncate, dst64),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_cvt_f2i_rm(tmp, addr, *from_double, *truncate, dst64);
+                    }
+                }
+                // Apply GPR-width write semantics (a 32-bit dest zero-extends).
+                self.write_gpr(*dst, dst.width, tmp);
+            }
             Op::SignExtendAx { dst_width } => {
                 let sw = match dst_width {
                     Width::W16 => Width::W8,

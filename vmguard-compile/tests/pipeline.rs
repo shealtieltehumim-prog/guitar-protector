@@ -3015,3 +3015,127 @@ fn cvt_fp_to_fp() {
         compare_once_xmm("ss2sd_m", trial, &l_ss2sd_m, &p_ss2sd_m, gpr, [false; 6], xmm, Some(&seed));
     }
 }
+
+// ---------------------------------------------------------------------------
+// SSE2 conversions, part 2: float→int (CVTTSD2SI/CVTTSS2SI + rounding
+// CVTSD2SI/CVTSS2SI), including x86 "integer indefinite" edge cases.
+// ---------------------------------------------------------------------------
+
+/// Run only the reference Machine on a single-double-in-xmm1→rax conversion
+/// and return RAX, for asserting exact x86 ground-truth results.
+fn run_machine_f2i_double(lifted: &vmguard_lift::Lifted, input: f64) -> u64 {
+    let mut m = Machine::new();
+    m.xmm[1] = input.to_bits() as u128;
+    assert!(m.run(&lifted.ops), "machine should finish");
+    m.gpr[RAX as usize]
+}
+
+#[test]
+fn cvttsd2si_ground_truth() {
+    // cvttsd2si rax, xmm1 — truncating double→i64, exact x86 values.
+    let bytes = asm(|a| a.cvttsd2si(rax, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "CVTTSD2SI should lift: {:?}", lifted.ops);
+    let indef = 0x8000_0000_0000_0000u64;
+    let cases: [(f64, u64); 10] = [
+        (3.9, 3),
+        (-3.9, (-3i64) as u64),
+        (5.0, 5),
+        (0.0, 0),
+        (-0.0, 0),
+        (f64::NAN, indef),
+        (f64::INFINITY, indef),
+        (f64::NEG_INFINITY, indef),
+        (1e300, indef),                               // overflow
+        (-9_223_372_036_854_775_808.0, indef),        // -2^63 == i64::MIN bits
+    ];
+    for (input, expect) in cases {
+        let got = run_machine_f2i_double(&lifted, input);
+        assert_eq!(got, expect, "cvttsd2si({input}) = {got:#x}, want {expect:#x}");
+    }
+}
+
+#[test]
+fn cvtsd2si_rounds_ties_even() {
+    // cvtsd2si rax, xmm1 — rounding (not truncating) double→i64.
+    let bytes = asm(|a| a.cvtsd2si(rax, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "CVTSD2SI should lift: {:?}", lifted.ops);
+    let cases: [(f64, u64); 6] = [
+        (2.5, 2), // ties to even → 2
+        (3.5, 4), // ties to even → 4
+        (2.4, 2),
+        (2.6, 3),
+        (-2.5, (-2i64) as u64),
+        (-3.5, (-4i64) as u64),
+    ];
+    for (input, expect) in cases {
+        let got = run_machine_f2i_double(&lifted, input);
+        assert_eq!(got, expect, "cvtsd2si({input}) = {got:#x}, want {expect:#x}");
+    }
+}
+
+#[test]
+fn cvttss2si_r32_ground_truth() {
+    // cvttss2si eax, xmm1 — truncating single→i32; eax zero-extends to rax.
+    let bytes = asm(|a| a.cvttss2si(eax, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "CVTTSS2SI should lift: {:?}", lifted.ops);
+    let indef32 = 0x8000_0000u64; // zero-extended into the 64-bit reg
+    let cases: [(f32, u64); 7] = [
+        (3.9, 3),
+        (-3.9, (-3i32) as u32 as u64),
+        (100.0, 100),
+        (f32::NAN, indef32),
+        (f32::INFINITY, indef32),
+        (1e30, indef32),  // overflow for i32
+        (-1e30, indef32),
+    ];
+    for (input, expect) in cases {
+        let mut m = Machine::new();
+        m.xmm[1] = input.to_bits() as u128;
+        assert!(m.run(&lifted.ops));
+        assert_eq!(m.gpr[RAX as usize], expect, "cvttss2si({input})");
+    }
+}
+
+#[test]
+fn f2i_pipeline_agreement() {
+    // Machine-vs-VM agreement across all four float→int ops, reg and mem,
+    // over a mix of finite, fractional, out-of-range and NaN/inf inputs.
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let reg_ops: &[(&str, Build, bool)] = &[
+        ("cvttsd2si_r64", |a| a.cvttsd2si(rax, xmm1).map(|_| ()), true),
+        ("cvttss2si_r64", |a| a.cvttss2si(rax, xmm1).map(|_| ()), false),
+        ("cvtsd2si_r64", |a| a.cvtsd2si(rax, xmm1).map(|_| ()), true),
+        ("cvttsd2si_r32", |a| a.cvttsd2si(eax, xmm1).map(|_| ()), true),
+    ];
+    let inputs: [f64; 12] = [
+        0.0, -0.0, 1.5, -1.5, 2.5, 3.5, 42.0, -42.0, 1e300, -1e300, f64::NAN, f64::INFINITY,
+    ];
+    for (name, build, _dbl) in reg_ops {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        for (trial, &inp) in inputs.iter().enumerate() {
+            let mut xmm = [0u128; 16];
+            // Put the value in both interpretations; the op reads the width it needs.
+            xmm[1] = inp.to_bits() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+
+    // Memory operand path: cvttsd2si rax, [rax].
+    let bytes = asm(|a| a.cvttsd2si(rax, qword_ptr(rax)).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "CVTTSD2SI mem should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile cvttsd2si mem");
+    for (trial, &inp) in inputs.iter().enumerate() {
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x40;
+        let mut seed = vec![0u8; 0x60];
+        seed[0x40..0x48].copy_from_slice(&inp.to_bits().to_le_bytes());
+        compare_once_xmm("cvttsd2si_mem", trial, &lifted, &prog, gpr, [false; 6], [0u128; 16], Some(&seed));
+    }
+}

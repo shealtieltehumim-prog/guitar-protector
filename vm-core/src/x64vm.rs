@@ -200,6 +200,15 @@ pub const XMM_CVT_F2F_RR: u8 = 0x36;
 /// `XMM_CVT_F2F_RM dst_xmm, addr_reg, to_double` — same but the source float
 /// is loaded from memory at `reg[addr_reg]`.
 pub const XMM_CVT_F2F_RM: u8 = 0x37;
+/// `XMM_CVT_F2I_RR dst_reg, src_xmm, from_double, truncate, dst64` — convert
+/// `src_xmm`'s low float to a signed integer (x86 CVT(T)SS/SD2SI semantics,
+/// incl. the "integer indefinite" for NaN/∞/overflow) and write it to
+/// `reg[dst_reg]` masked to the destination width. The compiler then applies
+/// GPR-width semantics.
+pub const XMM_CVT_F2I_RR: u8 = 0x38;
+/// `XMM_CVT_F2I_RM dst_reg, addr_reg, from_double, truncate, dst64` — same but
+/// the source float is loaded from memory at `reg[addr_reg]`.
+pub const XMM_CVT_F2I_RM: u8 = 0x39;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,6 +294,31 @@ fn fp_scalar(a: u64, b: u64, kind: u8, dbl: bool) -> Option<u64> {
         };
         r.to_bits() as u64
     })
+}
+
+/// Scalar FP → signed-integer conversion matching x86 CVT(T)SS/SD2SI,
+/// including the "integer indefinite" (INT_MIN of the destination width) for
+/// NaN/∞/out-of-range. Mirrors the lifter's `fp_to_int`.
+fn fp_to_int(val: f64, truncate: bool, dst64: bool) -> u64 {
+    if val.is_nan() {
+        return if dst64 { 0x8000_0000_0000_0000 } else { 0x8000_0000 };
+    }
+    let rounded = if truncate { val.trunc() } else { val.round_ties_even() };
+    if dst64 {
+        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+        if !(-TWO_POW_63..TWO_POW_63).contains(&rounded) {
+            0x8000_0000_0000_0000
+        } else {
+            (rounded as i64) as u64
+        }
+    } else {
+        const TWO_POW_31: f64 = 2_147_483_648.0;
+        if !(-TWO_POW_31..TWO_POW_31).contains(&rounded) {
+            0x8000_0000
+        } else {
+            (rounded as i32) as u32 as u64
+        }
+    }
 }
 
 /// Scalar FP→FP conversion on raw bits → `(result_bits, dst_bytes)`.
@@ -588,6 +622,22 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(to_double as u8);
+    }
+    pub fn xmm_cvt_f2i_rr(&mut self, dst: Reg, src: u8, from_double: bool, truncate: bool, dst64: bool) {
+        self.u8(XMM_CVT_F2I_RR);
+        self.r(dst);
+        self.u8(src);
+        self.u8(from_double as u8);
+        self.u8(truncate as u8);
+        self.u8(dst64 as u8);
+    }
+    pub fn xmm_cvt_f2i_rm(&mut self, dst: Reg, addr: Reg, from_double: bool, truncate: bool, dst64: bool) {
+        self.u8(XMM_CVT_F2I_RM);
+        self.r(dst);
+        self.r(addr);
+        self.u8(from_double as u8);
+        self.u8(truncate as u8);
+        self.u8(dst64 as u8);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -1516,6 +1566,33 @@ impl Vm {
                     let mask = xmm_mask128(dst_bytes);
                     let cur = self.get_xmm(d);
                     self.set_xmm(d, (cur & !mask) | ((bits as u128) & mask));
+                }
+                XMM_CVT_F2I_RR => {
+                    let d = c.reg()?;
+                    let (s, from_double, truncate, dst64) =
+                        (c.xmm()?, c.u8()? != 0, c.u8()? != 0, c.u8()? != 0);
+                    let src_bytes = if from_double { 8 } else { 4 };
+                    let bits = (self.get_xmm(s) & xmm_mask128(src_bytes)) as u64;
+                    let val = if from_double {
+                        f64::from_bits(bits)
+                    } else {
+                        f32::from_bits(bits as u32) as f64
+                    };
+                    self.set(d, fp_to_int(val, truncate, dst64))?;
+                }
+                XMM_CVT_F2I_RM => {
+                    let d = c.reg()?;
+                    let (addr_reg, from_double, truncate, dst64) =
+                        (c.reg()?, c.u8()? != 0, c.u8()? != 0, c.u8()? != 0);
+                    let src_bytes = if from_double { 8 } else { 4 };
+                    let addr = self.get(addr_reg)?;
+                    let bits = self.load_mem128(addr, src_bytes) as u64;
+                    let val = if from_double {
+                        f64::from_bits(bits)
+                    } else {
+                        f32::from_bits(bits as u32) as f64
+                    };
+                    self.set(d, fp_to_int(val, truncate, dst64))?;
                 }
                 BSF => {
                     let dst = c.reg()?;

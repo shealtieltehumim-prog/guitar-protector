@@ -1274,6 +1274,41 @@ CVTTSS2SI, CVTSD2SI, CVTSS2SI) with explicit x86 "integer indefinite"
 modeling for out-of-range/NaN inputs, where Rust's `as` would instead
 saturate. Then SQRTSD/SQRTSS.
 
+### Increment 29 — SSE2 conversions, part 2 (float→int, the hazard case)
+
+`Op::CvtF2I { dst, src, from_double, truncate }` covers CVTTSD2SI/
+CVTTSS2SI (`truncate`, round-toward-zero — what a C `(int)` cast emits)
+and the rounding CVTSD2SI/CVTSS2SI. `src` is an XMM reg or m64/m32;
+`dst` is a GPR whose width selects a 32- or 64-bit result.
+
+**The bit-exactness hazard, handled.** Rust's `f64 as i64` *saturates*
+(clamps to i64::MIN/MAX, NaN→0); x86 instead produces the "integer
+indefinite" — INT_MIN of the destination width — for NaN, ±∞ and any
+out-of-range value. The shared `fp_to_int()` helper (mirrored in both
+crates) models x86 exactly: NaN → indefinite; else round (trunc or
+ties-to-even) and range-check against [−2^N⁻¹, 2^N⁻¹); out of range →
+indefinite; in range → the exact cast. The boundary is precise: −2^63
+is valid (== i64::MIN) while +2^63 overflows.
+
+**VM:** `XMM_CVT_F2I_RR` (0x38) / `XMM_CVT_F2I_RM` (0x39) write the raw
+integer to a register; the compiler then applies `write_gpr` so a
+32-bit destination zero-extends like every other 32-bit write.
+
+**Tests:** 4 new pipeline tests (97 total). Three assert **exact x86
+ground truth** (not just Machine-vs-VM agreement) — `cvttsd2si`
+(3.9→3, −3.9→−3, NaN/∞/1e300 → 0x8000000000000000, −2^63 → i64::MIN),
+`cvtsd2si` round-ties-even (2.5→2, 3.5→4), and `cvttss2si` to a 32-bit
+dest (overflow/NaN → 0x80000000 zero-extended). The fourth sweeps all
+four ops (reg and mem) for Machine-vs-VM agreement over finite,
+fractional, overflow and NaN/∞ inputs.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 97 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next:** SQRTSD/SQRTSS, then the packed (128-bit vector) SSE ops and
+AVX/VEX — or a VM-exit fallback for the long tail of rarer vector
+instructions.
+
 ---
 
 # Roadmap, honestly
