@@ -2100,6 +2100,25 @@ protect 11.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 62 — immediate blend (PBLENDW/BLENDPS/BLENDPD, SSE4.1)
+
+`Op::XmmBlendImm { lane_bytes, imm, dst, src }` — per `lane_bytes`
+(2 word / 4 dword / 8 qword) lane, bit `i` of the imm8 selects the `src`
+lane (1) or the `dst` lane (0). The compiler-emitted idiom for a
+constant-mask vector select. `src` is an XMM reg or m128. VM:
+`XMM_BLENDIMM_RR` (0x72) / `XMM_BLENDIMM_RM` (0x73); shared `blend_imm`
+helper.
+
+**Tests:** 2 new pipeline tests (165 total). `blendimm_ground_truth`
+pins a PBLENDW with a mixed mask (words 0,2,5,7 from src) and a BLENDPD
+selecting the high qword; `blendimm_pipeline_agreement` sweeps all three
+mnemonics over random inputs.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 165 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

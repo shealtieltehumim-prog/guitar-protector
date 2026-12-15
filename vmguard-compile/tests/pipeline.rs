@@ -4177,6 +4177,53 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn blendimm_ground_truth() {
+    // PBLENDW imm=0b10100101: words 0,2,5,7 from src; others from dst.
+    let b = asm(|a| a.pblendw(xmm0, xmm1, 0b1010_0101u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pblendw should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDDDD_DDDD_DDDD_DDDD_DDDD_DDDD_DDDD_DDDDu128; // dst = all D
+    m.xmm[1] = 0x5555_5555_5555_5555_5555_5555_5555_5555u128; // src = all 5
+    assert!(m.run(&l.ops));
+    // bit set (src=5) for word lanes 0,2,5,7; dst(D) for 1,3,4,6.
+    // words high->low (7..0): 5 D 5 D D 5 D 5
+    assert_eq!(m.xmm[0], 0x5555_DDDD_5555_DDDD_DDDD_5555_DDDD_5555u128, "pblendw mask");
+
+    // BLENDPD imm=0b10: qword1 from src, qword0 from dst.
+    let b = asm(|a| a.blendpd(xmm0, xmm1, 0b10u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x1111_1111_1111_1111_2222_2222_2222_2222u128;
+    m.xmm[1] = 0xAAAA_AAAA_AAAA_AAAA_BBBB_BBBB_BBBB_BBBBu128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0xAAAA_AAAA_AAAA_AAAA_2222_2222_2222_2222u128, "blendpd qword1=src");
+}
+
+#[test]
+fn blendimm_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pblendw", |a| a.pblendw(xmm0, xmm1, 0b1101_0010u32).map(|_| ())),
+        ("blendps", |a| a.blendps(xmm0, xmm1, 0b1010u32).map(|_| ())),
+        ("blendpd", |a| a.blendpd(xmm0, xmm1, 0b01u32).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 29));
+        for trial in 0..50 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn pmulhrsw_ground_truth() {
     // PMULHRSW: ((a*b >> 14) + 1) >> 1 per signed word.
     let b = asm(|a| a.pmulhrsw(xmm0, xmm1).map(|_| ()));

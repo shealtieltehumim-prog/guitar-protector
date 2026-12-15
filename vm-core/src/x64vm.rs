@@ -359,6 +359,11 @@ pub const XMM_PMADDUBSW_RM: u8 = 0x6D;
 pub const XMM_PMULHRSW_RR: u8 = 0x70;
 /// `XMM_PMULHRSW_RM dst_xmm, addr_reg` — same, src from memory.
 pub const XMM_PMULHRSW_RM: u8 = 0x71;
+/// `XMM_BLENDIMM_RR dst_xmm, src_xmm, imm, lane_bytes` — immediate blend
+/// (PBLENDW/BLENDPS/BLENDPD): per lane, imm bit i selects src (1) or dst (0).
+pub const XMM_BLENDIMM_RR: u8 = 0x72;
+/// `XMM_BLENDIMM_RM dst_xmm, addr_reg, imm, lane_bytes` — same, src from memory.
+pub const XMM_BLENDIMM_RM: u8 = 0x73;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -666,6 +671,22 @@ fn packed_haddsub(d: u128, s: u128, flags: u8, lane_bytes: u8) -> u128 {
             out |= v << (out_idx * bits);
             out_idx += 1;
         }
+    }
+    out
+}
+
+/// PBLENDW/BLENDPS/BLENDPD — per `lane_bytes` (2/4/8) lane, imm bit i selects
+/// `s` (1) or `d` (0). Mirrors the lifter.
+fn blend_imm(d: u128, s: u128, imm: u8, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let lanes = 16 / lane_bytes as u32;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let take_src = (imm >> i) & 1 != 0;
+        let lane = if take_src { (s >> shift) & lane_mask } else { (d >> shift) & lane_mask };
+        out |= lane << shift;
     }
     out
 }
@@ -1652,6 +1673,20 @@ impl Builder {
         self.u8(XMM_PMULHRSW_RM);
         self.u8(dst);
         self.r(addr);
+    }
+    pub fn xmm_blendimm_rr(&mut self, dst: u8, src: u8, imm: u8, lane_bytes: u8) {
+        self.u8(XMM_BLENDIMM_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(imm);
+        self.u8(lane_bytes);
+    }
+    pub fn xmm_blendimm_rm(&mut self, dst: u8, addr: Reg, imm: u8, lane_bytes: u8) {
+        self.u8(XMM_BLENDIMM_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(imm);
+        self.u8(lane_bytes);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -3001,6 +3036,19 @@ impl Vm {
                     let dv = self.get_xmm(d);
                     let sv = self.load_mem128(addr, 16);
                     self.set_xmm(d, packed_mulhrsw(dv, sv));
+                }
+                XMM_BLENDIMM_RR => {
+                    let (d, s, imm, lane) = (c.xmm()?, c.xmm()?, c.u8()?, c.lane()?);
+                    let dv = self.get_xmm(d);
+                    let sv = self.get_xmm(s);
+                    self.set_xmm(d, blend_imm(dv, sv, imm, lane));
+                }
+                XMM_BLENDIMM_RM => {
+                    let (d, addr_reg, imm, lane) = (c.xmm()?, c.reg()?, c.u8()?, c.lane()?);
+                    let addr = self.get(addr_reg)?;
+                    let dv = self.get_xmm(d);
+                    let sv = self.load_mem128(addr, 16);
+                    self.set_xmm(d, blend_imm(dv, sv, imm, lane));
                 }
                 BSF => {
                     let dst = c.reg()?;
