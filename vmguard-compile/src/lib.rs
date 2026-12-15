@@ -1608,6 +1608,13 @@ impl Compiler {
                 // Apply GPR-width write semantics (a 32-bit dest zero-extends).
                 self.write_gpr(*dst, dst.width, tmp);
             }
+            Op::XmmSqrt { dst, src, double } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_sqrt_rr(*dst, *s, *double),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_sqrt_rm(*dst, addr, *double);
+                }
+            },
             Op::SignExtendAx { dst_width } => {
                 let sw = match dst_width {
                     Width::W16 => Width::W8,

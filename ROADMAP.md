@@ -1309,6 +1309,31 @@ protect 7.  clippy clean; Windows check passes.
 AVX/VEX — or a VM-exit fallback for the long tail of rarer vector
 instructions.
 
+### Increment 30 — SSE2 scalar square root (SQRTSD/SQRTSS)
+
+`Op::XmmSqrt { dst, src, double }`: `dst[low] = sqrt(src[low])` on the
+low 64/32 bits, preserving dst's upper bits; `src` is an XMM reg or
+m64/m32. Unary (result depends on `src` alone). Rust's `f64::sqrt`/
+`f32::sqrt` lower to the SSE `sqrtsd`/`sqrtss`, so NaN and
+negative-input (→NaN) results match the hardware bit-for-bit. VM:
+`XMM_SQRT_RR` (0x3A) / `XMM_SQRT_RM` (0x3B); shared `fp_sqrt` helper.
+
+**Tests:** 2 new pipeline tests (99 total): SQRTSD reg over specials
+({0, −0, 1, 2, 4, 2.25, −1→NaN, ∞, NaN}) and random finite values;
+SQRTSS reg and SQRTSD-from-memory over random values — all preserving
+a nonzero XMM upper half.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 99 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Scalar SSE2 is now broadly covered:** moves, ADD/SUB/MUL/DIV,
+compares, int↔fp and fp↔fp conversions, float→int, and sqrt — enough
+to virtualize typical compiled scalar floating-point. **Next:** either
+MINSD/MAXSD/MINSS/MAXSS (note: x86 MIN/MAX are `(a<b)?a:b`, *not* IEEE
+minNum — a separate semantics hazard), or the packed/vector SSE and
+AVX/VEX families (a much larger surface the mandate permits handling
+via VM-exit).
+
 ---
 
 # Roadmap, honestly

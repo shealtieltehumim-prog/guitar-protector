@@ -209,6 +209,12 @@ pub const XMM_CVT_F2I_RR: u8 = 0x38;
 /// `XMM_CVT_F2I_RM dst_reg, addr_reg, from_double, truncate, dst64` — same but
 /// the source float is loaded from memory at `reg[addr_reg]`.
 pub const XMM_CVT_F2I_RM: u8 = 0x39;
+/// `XMM_SQRT_RR dst_xmm, src_xmm, dbl` — `dst[low] = sqrt(src[low])` on the
+/// low 64/32 bits, preserving dst's upper bits.
+pub const XMM_SQRT_RR: u8 = 0x3A;
+/// `XMM_SQRT_RM dst_xmm, addr_reg, dbl` — same but the source is loaded from
+/// memory at `reg[addr_reg]`.
+pub const XMM_SQRT_RM: u8 = 0x3B;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,6 +324,16 @@ fn fp_to_int(val: f64, truncate: bool, dst64: bool) -> u64 {
         } else {
             (rounded as i32) as u32 as u64
         }
+    }
+}
+
+/// Scalar square root on raw bits (SQRTSD/SQRTSS). Rust's `sqrt` lowers to
+/// the SSE instruction on x86-64, so NaN/negative results match the hardware.
+fn fp_sqrt(src_bits: u64, dbl: bool) -> u64 {
+    if dbl {
+        f64::from_bits(src_bits).sqrt().to_bits()
+    } else {
+        f32::from_bits(src_bits as u32).sqrt().to_bits() as u64
     }
 }
 
@@ -638,6 +654,18 @@ impl Builder {
         self.u8(from_double as u8);
         self.u8(truncate as u8);
         self.u8(dst64 as u8);
+    }
+    pub fn xmm_sqrt_rr(&mut self, dst: u8, src: u8, dbl: bool) {
+        self.u8(XMM_SQRT_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(dbl as u8);
+    }
+    pub fn xmm_sqrt_rm(&mut self, dst: u8, addr: Reg, dbl: bool) {
+        self.u8(XMM_SQRT_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(dbl as u8);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -1593,6 +1621,24 @@ impl Vm {
                         f32::from_bits(bits as u32) as f64
                     };
                     self.set(d, fp_to_int(val, truncate, dst64))?;
+                }
+                XMM_SQRT_RR => {
+                    let (d, s, dbl) = (c.xmm()?, c.xmm()?, c.u8()? != 0);
+                    let mask = xmm_mask128(if dbl { 8 } else { 4 });
+                    let src_bits = (self.get_xmm(s) & mask) as u64;
+                    let bits = fp_sqrt(src_bits, dbl);
+                    let cur = self.get_xmm(d);
+                    self.set_xmm(d, (cur & !mask) | ((bits as u128) & mask));
+                }
+                XMM_SQRT_RM => {
+                    let (d, addr_reg, dbl) = (c.xmm()?, c.reg()?, c.u8()? != 0);
+                    let nbytes = if dbl { 8 } else { 4 };
+                    let addr = self.get(addr_reg)?;
+                    let src_bits = self.load_mem128(addr, nbytes) as u64;
+                    let bits = fp_sqrt(src_bits, dbl);
+                    let mask = xmm_mask128(nbytes);
+                    let cur = self.get_xmm(d);
+                    self.set_xmm(d, (cur & !mask) | ((bits as u128) & mask));
                 }
                 BSF => {
                     let dst = c.reg()?;

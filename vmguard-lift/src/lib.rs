@@ -512,6 +512,11 @@ pub enum Op {
     /// "integer indefinite" (INT_MIN of the destination width) — NOT Rust's
     /// saturating `as`, which the reference `Machine` models explicitly.
     CvtF2I { dst: Gpr, src: XmmMem, from_double: bool, truncate: bool },
+    /// Scalar square root: SQRTSD/SQRTSS. `dst[low] = sqrt(src[low])` on the
+    /// low 64/32 bits (`double`), preserving `dst`'s upper bits. `src` is an
+    /// XMM reg or m64/m32. (Unary: unlike the arithmetic ops, the result is a
+    /// function of `src` alone, not of `dst`.)
+    XmmSqrt { dst: u8, src: XmmMem, double: bool },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1017,6 +1022,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Ucomisd | Ucomiss | Comisd | Comiss => true,
         Cvtsi2sd | Cvtsi2ss | Cvtsd2ss | Cvtss2sd => true,
         Cvttsd2si | Cvttss2si | Cvtsd2si | Cvtss2si => true,
+        Sqrtsd | Sqrtss => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
     }
@@ -1102,6 +1108,18 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::CvtF2I { dst, src, from_double, truncate };
+        }
+        Sqrtsd | Sqrtss => {
+            let double = instr.mnemonic() == Sqrtsd;
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmSqrt { dst, src, double };
         }
         _ => {}
     }
@@ -1986,6 +2004,21 @@ impl Machine {
                     let dst64 = dst.width == Width::W64;
                     let res = fp_to_int(val, *truncate, dst64);
                     self.write(*dst, res);
+                }
+                Op::XmmSqrt { dst, src, double } => {
+                    let nbytes: u8 = if *double { 8 } else { 4 };
+                    let mask = xmm_mask(nbytes);
+                    let src_bits = match src {
+                        XmmMem::Xmm(s) => (self.xmm[*s as usize] & mask) as u64,
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), nbytes) as u64,
+                    };
+                    let bits = if *double {
+                        f64::from_bits(src_bits).sqrt().to_bits()
+                    } else {
+                        f32::from_bits(src_bits as u32).sqrt().to_bits() as u64
+                    };
+                    let di = *dst as usize;
+                    self.xmm[di] = (self.xmm[di] & !mask) | ((bits as u128) & mask);
                 }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {

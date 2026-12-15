@@ -3139,3 +3139,64 @@ fn f2i_pipeline_agreement() {
         compare_once_xmm("cvttsd2si_mem", trial, &lifted, &prog, gpr, [false; 6], [0u128; 16], Some(&seed));
     }
 }
+
+// ---------------------------------------------------------------------------
+// SSE2 scalar square root (SQRTSD/SQRTSS)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sqrtsd_rr() {
+    // sqrtsd xmm0, xmm1 — dst = sqrt(src), upper of xmm0 preserved.
+    let bytes = asm(|a| a.sqrtsd(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "SQRTSD should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile sqrtsd");
+    let mut rng = Rng(0x5027_0001);
+    // Finite non-negative values, plus a few specials (incl. negative → NaN).
+    let specials = [0.0f64, 1.0, 2.0, 4.0, 2.25, -1.0, f64::INFINITY, f64::NAN, -0.0];
+    for (trial, &v) in specials.iter().enumerate() {
+        let mut xmm = [0u128; 16];
+        xmm[1] = xmm_with_low(v.to_bits(), &mut rng);
+        xmm[0] = xmm_with_low(0xABCD_1234_5678_9ABC, &mut rng); // upper must survive
+        compare_once_xmm("sqrtsd_rr_special", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+    }
+    for trial in 0..100 {
+        let v = (rng.next() % 1_000_000) as f64 + (rng.next() % 1000) as f64 / 1000.0;
+        let mut xmm = [0u128; 16];
+        xmm[1] = xmm_with_low(v.to_bits(), &mut rng);
+        xmm[0] = xmm_with_low(rng.next(), &mut rng);
+        compare_once_xmm("sqrtsd_rr", 100 + trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+    }
+}
+
+#[test]
+fn sqrtss_rr_and_mem() {
+    // sqrtss xmm0, xmm1 (reg) and sqrtsd xmm0, [rax] (mem).
+    let ss_rr = asm(|a| a.sqrtss(xmm0, xmm1).map(|_| ()));
+    let sd_mem = asm(|a| a.sqrtsd(xmm0, qword_ptr(rax)).map(|_| ()));
+    let l_ss = lift(&ss_rr, 0x1000);
+    let l_sd = lift(&sd_mem, 0x1000);
+    assert!(l_ss.fully_supported, "SQRTSS should lift: {:?}", l_ss.ops);
+    assert!(l_sd.fully_supported, "SQRTSD mem should lift: {:?}", l_sd.ops);
+    let p_ss = compile(&l_ss).unwrap();
+    let p_sd = compile(&l_sd).unwrap();
+    let mut rng = Rng(0x5027_0002);
+    for trial in 0..100 {
+        // SQRTSS reg
+        let fv = ((rng.next() % 100_000) as f32) + 0.5;
+        let mut xmm = [0u128; 16];
+        xmm[1] = xmm_with_low(fv.to_bits() as u64, &mut rng);
+        xmm[0] = xmm_with_low(rng.next(), &mut rng);
+        compare_once_xmm("sqrtss_rr", trial, &l_ss, &p_ss, [0u64; 16], [false; 6], xmm, None);
+
+        // SQRTSD mem
+        let dv = (rng.next() % 1_000_000) as f64 + 0.25;
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x40;
+        let mut xmm = [0u128; 16];
+        xmm[0] = xmm_with_low(rng.next(), &mut rng);
+        let mut seed = vec![0u8; 0x60];
+        seed[0x40..0x48].copy_from_slice(&dv.to_bits().to_le_bytes());
+        compare_once_xmm("sqrtsd_mem", trial, &l_sd, &p_sd, gpr, [false; 6], xmm, Some(&seed));
+    }
+}
