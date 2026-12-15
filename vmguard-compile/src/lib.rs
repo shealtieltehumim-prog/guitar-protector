@@ -1615,6 +1615,13 @@ impl Compiler {
                     self.b.xmm_sqrt_rm(*dst, addr, *double);
                 }
             },
+            Op::XmmMinMax { dst, src, is_max, double } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_minmax_rr(*dst, *s, *is_max, *double),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_minmax_rm(*dst, addr, *is_max, *double);
+                }
+            },
             Op::SignExtendAx { dst_width } => {
                 let sw = match dst_width {
                     Width::W16 => Width::W8,

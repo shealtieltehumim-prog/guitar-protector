@@ -3200,3 +3200,104 @@ fn sqrtss_rr_and_mem() {
         compare_once_xmm("sqrtsd_mem", trial, &l_sd, &p_sd, gpr, [false; 6], xmm, Some(&seed));
     }
 }
+
+// ---------------------------------------------------------------------------
+// SSE2 scalar min/max (MINSD/MAXSD/MINSS/MAXSS) — Intel (a OP b)?a:b
+// semantics, NOT IEEE minNum/maxNum.
+// ---------------------------------------------------------------------------
+
+/// Run only the Machine on `op xmm0, xmm1` with given dst(xmm0)/src(xmm1)
+/// low-64 payloads, and return xmm0's low 64 bits.
+fn run_machine_minmax(lifted: &vmguard_lift::Lifted, dst: f64, src: f64) -> u64 {
+    let mut m = Machine::new();
+    m.xmm[0] = dst.to_bits() as u128;
+    m.xmm[1] = src.to_bits() as u128;
+    assert!(m.run(&lifted.ops));
+    (m.xmm[0] & 0xFFFF_FFFF_FFFF_FFFF) as u64
+}
+
+#[test]
+fn minsd_maxsd_x86_semantics() {
+    // Ground-truth: x86 MIN/MAXSD return SRC on NaN-either-operand and on
+    // equal (incl. +0/-0), diverging from IEEE minNum.
+    let lmin = {
+        let b = asm(|a| a.minsd(xmm0, xmm1).map(|_| ()));
+        lift(&b, 0x1000)
+    };
+    let lmax = {
+        let b = asm(|a| a.maxsd(xmm0, xmm1).map(|_| ()));
+        lift(&b, 0x1000)
+    };
+    assert!(lmin.fully_supported && lmax.fully_supported);
+
+    // normal ordered: min(2,5)=2, max(2,5)=5
+    assert_eq!(run_machine_minmax(&lmin, 2.0, 5.0), 2.0f64.to_bits());
+    assert_eq!(run_machine_minmax(&lmax, 2.0, 5.0), 5.0f64.to_bits());
+    assert_eq!(run_machine_minmax(&lmin, 5.0, 2.0), 2.0f64.to_bits());
+    assert_eq!(run_machine_minmax(&lmax, 5.0, 2.0), 5.0f64.to_bits());
+
+    // dst is NaN -> result is src (the comparison is false).
+    assert_eq!(run_machine_minmax(&lmin, f64::NAN, 3.0), 3.0f64.to_bits());
+    assert_eq!(run_machine_minmax(&lmax, f64::NAN, 3.0), 3.0f64.to_bits());
+    // src is NaN -> result is src (NaN), since the comparison is also false.
+    assert_eq!(run_machine_minmax(&lmin, 3.0, f64::NAN), f64::NAN.to_bits());
+    assert_eq!(run_machine_minmax(&lmax, 3.0, f64::NAN), f64::NAN.to_bits());
+
+    // equal but different-signed zeros: +0 vs -0 -> src (because !(a<b)).
+    // minsd(+0,-0): a<b is false (0<0) -> src = -0.
+    assert_eq!(run_machine_minmax(&lmin, 0.0, -0.0), (-0.0f64).to_bits());
+    // minsd(-0,+0): -0<+0 false -> src = +0.
+    assert_eq!(run_machine_minmax(&lmin, -0.0, 0.0), (0.0f64).to_bits());
+}
+
+#[test]
+fn minmax_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let reg_ops: &[(&str, Build)] = &[
+        ("minsd", |a| a.minsd(xmm0, xmm1).map(|_| ())),
+        ("maxsd", |a| a.maxsd(xmm0, xmm1).map(|_| ())),
+        ("minss", |a| a.minss(xmm0, xmm1).map(|_| ())),
+        ("maxss", |a| a.maxss(xmm0, xmm1).map(|_| ())),
+    ];
+    let vals = [0.0f64, -0.0, 1.0, -1.0, 2.5, -2.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    for (name, build) in reg_ops {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let is_single = name.ends_with("ss");
+        let mut rng = Rng(0x3131_0000 + name.len() as u64);
+        let mut trial = 0;
+        for &a in &vals {
+            for &b in &vals {
+                let mut xmm = [0u128; 16];
+                if is_single {
+                    xmm[0] = xmm_with_low((a as f32).to_bits() as u64, &mut rng);
+                    xmm[1] = xmm_with_low((b as f32).to_bits() as u64, &mut rng);
+                } else {
+                    xmm[0] = xmm_with_low(a.to_bits(), &mut rng);
+                    xmm[1] = xmm_with_low(b.to_bits(), &mut rng);
+                }
+                compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+                trial += 1;
+            }
+        }
+    }
+
+    // Memory operand path: maxsd xmm0, [rax].
+    let bytes = asm(|a| a.maxsd(xmm0, qword_ptr(rax)).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported);
+    let prog = compile(&lifted).unwrap();
+    let mut rng = Rng(0x3131_FFFF);
+    for (trial, &a) in vals.iter().enumerate() {
+        let b = vals[(trial + 3) % vals.len()];
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x40;
+        let mut xmm = [0u128; 16];
+        xmm[0] = xmm_with_low(a.to_bits(), &mut rng);
+        let mut seed = vec![0u8; 0x60];
+        seed[0x40..0x48].copy_from_slice(&b.to_bits().to_le_bytes());
+        compare_once_xmm("maxsd_mem", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
+    }
+}

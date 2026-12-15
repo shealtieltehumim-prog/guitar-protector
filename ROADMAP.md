@@ -1334,6 +1334,37 @@ minNum — a separate semantics hazard), or the packed/vector SSE and
 AVX/VEX families (a much larger surface the mandate permits handling
 via VM-exit).
 
+### Increment 31 — SSE2 scalar min/max (MINSD/MAXSD/MINSS/MAXSS)
+
+`Op::XmmMinMax { dst, src, is_max, double }`. The semantics hazard,
+handled: x86 MIN/MAX are `dst = (dst OP src) ? dst : src` (`<` for min,
+`>` for max) — **not** IEEE minNum/maxNum. The shared `fp_minmax()`
+returns the chosen operand's *exact bits*, and because the float
+comparison is false whenever a NaN is involved or the values are equal,
+those cases return `src` — exactly matching the hardware. VM:
+`XMM_MINMAX_RR` (0x3C) / `XMM_MINMAX_RM` (0x3D).
+
+**Tests:** 2 new pipeline tests (101 total). `minsd_maxsd_x86_semantics`
+asserts **exact x86 ground truth** for the divergent cases — dst=NaN →
+src, src=NaN → NaN(src), and +0/−0 equality returning src (not the
+IEEE answer); `minmax_pipeline_agreement` sweeps a 9×9 value cross
+(incl. ±0, ±∞, NaN) through all four ops plus the memory path for
+Machine-vs-VM agreement.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 101 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Scalar SSE2 is now essentially complete** for compiled C/C++ FP:
+moves, the four arithmetic ops, min/max, sqrt, compares, and the full
+conversion matrix. **Next:** the packed/vector SSE and AVX/VEX
+families — a much larger surface. Options under consideration: (a)
+virtualize the common packed integer/float ops (PADD*, PXOR, packed
+ADD/MUL, shuffles) the same way; (b) a generic **VM-exit passthrough**
+for unhandled SSE/AVX (the mandate's "או VM-exit"), which needs the
+enter/exit stub to transfer XMM state across the boundary — the one
+remaining runtime gap. A decision point worth raising with the
+orchestrator.
+
 ---
 
 # Roadmap, honestly

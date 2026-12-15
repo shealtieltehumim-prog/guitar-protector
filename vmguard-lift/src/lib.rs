@@ -517,6 +517,13 @@ pub enum Op {
     /// XMM reg or m64/m32. (Unary: unlike the arithmetic ops, the result is a
     /// function of `src` alone, not of `dst`.)
     XmmSqrt { dst: u8, src: XmmMem, double: bool },
+    /// Scalar FP min/max: MINSD/MAXSD/MINSS/MAXSS. Intel semantics are
+    /// `dst = (dst OP src) ? dst : src` with OP being `<` (min) or `>` (max)
+    /// — NOT IEEE minNum/maxNum. Consequences the model reproduces: if either
+    /// operand is NaN, or they are equal (including +0 vs −0), the result is
+    /// `src`. Operates on the low 64/32 bits (`double`), preserving `dst`'s
+    /// upper bits. `src` is an XMM reg or m64/m32.
+    XmmMinMax { dst: u8, src: XmmMem, is_max: bool, double: bool },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1023,6 +1030,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Cvtsi2sd | Cvtsi2ss | Cvtsd2ss | Cvtss2sd => true,
         Cvttsd2si | Cvttss2si | Cvtsd2si | Cvtss2si => true,
         Sqrtsd | Sqrtss => true,
+        Minsd | Maxsd | Minss | Maxss => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
     }
@@ -1120,6 +1128,19 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmSqrt { dst, src, double };
+        }
+        Minsd | Maxsd | Minss | Maxss => {
+            let is_max = matches!(instr.mnemonic(), Maxsd | Maxss);
+            let double = matches!(instr.mnemonic(), Minsd | Maxsd);
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmMinMax { dst, src, is_max, double };
         }
         _ => {}
     }
@@ -2020,6 +2041,18 @@ impl Machine {
                     let di = *dst as usize;
                     self.xmm[di] = (self.xmm[di] & !mask) | ((bits as u128) & mask);
                 }
+                Op::XmmMinMax { dst, src, is_max, double } => {
+                    let nbytes: u8 = if *double { 8 } else { 4 };
+                    let mask = xmm_mask(nbytes);
+                    let a = (self.xmm[*dst as usize] & mask) as u64;
+                    let b = match src {
+                        XmmMem::Xmm(s) => (self.xmm[*s as usize] & mask) as u64,
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), nbytes) as u64,
+                    };
+                    let bits = fp_minmax(a, b, *is_max, *double);
+                    let di = *dst as usize;
+                    self.xmm[di] = (self.xmm[di] & !mask) | ((bits as u128) & mask);
+                }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {
                         Width::W16 => Width::W8,
@@ -2457,6 +2490,23 @@ fn fp_to_int(val: f64, truncate: bool, dst64: bool) -> u64 {
             (rounded as i32) as u32 as u64
         }
     }
+}
+
+/// Scalar FP min/max (MINSS/SD, MAXSS/SD) on raw bits. Intel semantics:
+/// `(a OP b) ? a : b` with OP `<` (min) or `>` (max). Returns the chosen
+/// operand's *exact bits* (so signed zeros and NaN payloads are whatever the
+/// kept operand held). Because the comparison is false whenever a NaN is
+/// involved or the values are equal, those cases return `b` (the src), which
+/// is exactly what the hardware does.
+fn fp_minmax(a: u64, b: u64, is_max: bool, double: bool) -> u64 {
+    let take_a = if double {
+        let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+        if is_max { x > y } else { x < y }
+    } else {
+        let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+        if is_max { x > y } else { x < y }
+    };
+    if take_a { a } else { b }
 }
 
 /// Scalar FP compare (UCOMIS/COMIS) → `(ZF, PF, CF)`. Unordered (either

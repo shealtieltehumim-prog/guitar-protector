@@ -215,6 +215,11 @@ pub const XMM_SQRT_RR: u8 = 0x3A;
 /// `XMM_SQRT_RM dst_xmm, addr_reg, dbl` — same but the source is loaded from
 /// memory at `reg[addr_reg]`.
 pub const XMM_SQRT_RM: u8 = 0x3B;
+/// `XMM_MINMAX_RR dst_xmm, src_xmm, is_max, dbl` — scalar FP min/max with
+/// Intel `(dst OP src) ? dst : src` semantics (returns src on NaN/equal).
+pub const XMM_MINMAX_RR: u8 = 0x3C;
+/// `XMM_MINMAX_RM dst_xmm, addr_reg, is_max, dbl` — same but src from memory.
+pub const XMM_MINMAX_RM: u8 = 0x3D;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +330,19 @@ fn fp_to_int(val: f64, truncate: bool, dst64: bool) -> u64 {
             (rounded as i32) as u32 as u64
         }
     }
+}
+
+/// Scalar FP min/max on raw bits (MINSS/SD, MAXSS/SD). Intel `(a OP b)?a:b`
+/// semantics; returns the chosen operand's exact bits. Mirrors the lifter.
+fn fp_minmax(a: u64, b: u64, is_max: bool, dbl: bool) -> u64 {
+    let take_a = if dbl {
+        let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+        if is_max { x > y } else { x < y }
+    } else {
+        let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+        if is_max { x > y } else { x < y }
+    };
+    if take_a { a } else { b }
 }
 
 /// Scalar square root on raw bits (SQRTSD/SQRTSS). Rust's `sqrt` lowers to
@@ -665,6 +683,20 @@ impl Builder {
         self.u8(XMM_SQRT_RM);
         self.u8(dst);
         self.r(addr);
+        self.u8(dbl as u8);
+    }
+    pub fn xmm_minmax_rr(&mut self, dst: u8, src: u8, is_max: bool, dbl: bool) {
+        self.u8(XMM_MINMAX_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(is_max as u8);
+        self.u8(dbl as u8);
+    }
+    pub fn xmm_minmax_rm(&mut self, dst: u8, addr: Reg, is_max: bool, dbl: bool) {
+        self.u8(XMM_MINMAX_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(is_max as u8);
         self.u8(dbl as u8);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
@@ -1637,6 +1669,26 @@ impl Vm {
                     let src_bits = self.load_mem128(addr, nbytes) as u64;
                     let bits = fp_sqrt(src_bits, dbl);
                     let mask = xmm_mask128(nbytes);
+                    let cur = self.get_xmm(d);
+                    self.set_xmm(d, (cur & !mask) | ((bits as u128) & mask));
+                }
+                XMM_MINMAX_RR => {
+                    let (d, s, is_max, dbl) = (c.xmm()?, c.xmm()?, c.u8()? != 0, c.u8()? != 0);
+                    let mask = xmm_mask128(if dbl { 8 } else { 4 });
+                    let a = (self.get_xmm(d) & mask) as u64;
+                    let b = (self.get_xmm(s) & mask) as u64;
+                    let bits = fp_minmax(a, b, is_max, dbl);
+                    let cur = self.get_xmm(d);
+                    self.set_xmm(d, (cur & !mask) | ((bits as u128) & mask));
+                }
+                XMM_MINMAX_RM => {
+                    let (d, addr_reg, is_max, dbl) = (c.xmm()?, c.reg()?, c.u8()? != 0, c.u8()? != 0);
+                    let nbytes = if dbl { 8 } else { 4 };
+                    let addr = self.get(addr_reg)?;
+                    let mask = xmm_mask128(nbytes);
+                    let a = (self.get_xmm(d) & mask) as u64;
+                    let b = (self.load_mem128(addr, nbytes) & mask) as u64;
+                    let bits = fp_minmax(a, b, is_max, dbl);
                     let cur = self.get_xmm(d);
                     self.set_xmm(d, (cur & !mask) | ((bits as u128) & mask));
                 }
