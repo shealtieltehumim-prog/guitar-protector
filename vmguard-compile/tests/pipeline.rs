@@ -2876,3 +2876,142 @@ fn ucomisd_mem_operand() {
         compare_once_xmm("ucomisd_mem", trial, &lifted, &prog, gpr, [true; 6], xmm, Some(&seed));
     }
 }
+
+// ---------------------------------------------------------------------------
+// SSE2 conversions without the float→int hazard: CVTSI2SD/SS (int→fp) and
+// CVTSD2SS/CVTSS2SD (fp→fp).
+// ---------------------------------------------------------------------------
+
+const INT64_CASES: [i64; 12] = [
+    0, 1, -1, 2, -2, 1000, -1000, i32::MAX as i64, i32::MIN as i64,
+    i64::MAX, i64::MIN, 9_007_199_254_740_993, // 2^53+1: needs rounding in f64
+];
+
+#[test]
+fn cvtsi2sd_r64() {
+    let bytes = asm(|a| a.cvtsi2sd(xmm0, rax).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "CVTSI2SD r64 should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile cvtsi2sd r64");
+    let mut rng = Rng(0xC071_0001);
+    for (trial, &v) in INT64_CASES.iter().enumerate() {
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = v as u64;
+        let mut xmm = [0u128; 16];
+        xmm[0] = xmm_with_low(0xAAAA_BBBB_CCCC_DDDD, &mut rng); // upper must survive
+        compare_once_xmm("cvtsi2sd_r64", trial, &lifted, &prog, gpr, [false; 6], xmm, None);
+    }
+}
+
+#[test]
+fn cvtsi2ss_r64() {
+    let bytes = asm(|a| a.cvtsi2ss(xmm0, rax).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "CVTSI2SS r64 should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile cvtsi2ss r64");
+    let mut rng = Rng(0xC071_0002);
+    for (trial, &v) in INT64_CASES.iter().enumerate() {
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = v as u64;
+        let mut xmm = [0u128; 16];
+        xmm[0] = xmm_with_low(0x1122_3344_5566_7788, &mut rng);
+        compare_once_xmm("cvtsi2ss_r64", trial, &lifted, &prog, gpr, [false; 6], xmm, None);
+    }
+}
+
+#[test]
+fn cvtsi2sd_r32() {
+    // cvtsi2sd xmm0, eax — eax is interpreted as a signed 32-bit integer.
+    let bytes = asm(|a| a.cvtsi2sd(xmm0, eax).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "CVTSI2SD r32 should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile cvtsi2sd r32");
+    let cases: [i32; 8] = [0, 1, -1, 1234, -1234, i32::MAX, i32::MIN, -7];
+    let mut rng = Rng(0xC071_0003);
+    for (trial, &v) in cases.iter().enumerate() {
+        let mut gpr = [0u64; 16];
+        // Upper 32 bits of RAX are irrelevant (EAX reads low 32); set some.
+        gpr[RAX as usize] = 0xDEAD_0000_0000_0000 | (v as u32 as u64);
+        let mut xmm = [0u128; 16];
+        xmm[0] = xmm_with_low(0x9999_8888_7777_6666, &mut rng);
+        compare_once_xmm("cvtsi2sd_r32", trial, &lifted, &prog, gpr, [false; 6], xmm, None);
+    }
+}
+
+#[test]
+fn cvtsi2sd_mem() {
+    // cvtsi2sd xmm0, qword [rax].
+    let bytes = asm(|a| a.cvtsi2sd(xmm0, qword_ptr(rax)).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "CVTSI2SD mem should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile cvtsi2sd mem");
+    let mut rng = Rng(0xC071_0004);
+    for (trial, &v) in INT64_CASES.iter().enumerate() {
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x40;
+        let mut xmm = [0u128; 16];
+        xmm[0] = xmm_with_low(0x0102_0304_0506_0708, &mut rng);
+        let mut seed = vec![0u8; 0x60];
+        seed[0x40..0x48].copy_from_slice(&(v as u64).to_le_bytes());
+        compare_once_xmm("cvtsi2sd_mem", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
+    }
+}
+
+#[test]
+fn cvt_fp_to_fp() {
+    // cvtsd2ss (double→single) and cvtss2sd (single→double), reg and mem.
+    let sd2ss_rr = asm(|a| a.cvtsd2ss(xmm0, xmm1).map(|_| ()));
+    let ss2sd_rr = asm(|a| a.cvtss2sd(xmm0, xmm1).map(|_| ()));
+    let sd2ss_m = asm(|a| a.cvtsd2ss(xmm0, qword_ptr(rax)).map(|_| ()));
+    let ss2sd_m = asm(|a| a.cvtss2sd(xmm0, dword_ptr(rax)).map(|_| ()));
+    let l_sd2ss_rr = lift(&sd2ss_rr, 0x1000);
+    let l_ss2sd_rr = lift(&ss2sd_rr, 0x1000);
+    let l_sd2ss_m = lift(&sd2ss_m, 0x1000);
+    let l_ss2sd_m = lift(&ss2sd_m, 0x1000);
+    for (n, l) in [
+        ("sd2ss_rr", &l_sd2ss_rr), ("ss2sd_rr", &l_ss2sd_rr),
+        ("sd2ss_m", &l_sd2ss_m), ("ss2sd_m", &l_ss2sd_m),
+    ] {
+        assert!(l.fully_supported, "{n} should lift: {:?}", l.ops);
+    }
+    let p_sd2ss_rr = compile(&l_sd2ss_rr).unwrap();
+    let p_ss2sd_rr = compile(&l_ss2sd_rr).unwrap();
+    let p_sd2ss_m = compile(&l_sd2ss_m).unwrap();
+    let p_ss2sd_m = compile(&l_ss2sd_m).unwrap();
+
+    let mut rng = Rng(0xC0F2_F000);
+    for trial in 0..100 {
+        let d = rand_f64(&mut rng);
+        let s = rand_f64(&mut rng) as f32;
+
+        // double→single, reg
+        let mut xmm = [0u128; 16];
+        xmm[1] = xmm_with_low(d.to_bits(), &mut rng);
+        xmm[0] = xmm_with_low(0x5A5A_5A5A_5A5A_5A5A, &mut rng); // upper must survive
+        compare_once_xmm("sd2ss_rr", trial, &l_sd2ss_rr, &p_sd2ss_rr, [0u64; 16], [false; 6], xmm, None);
+
+        // single→double, reg
+        let mut xmm = [0u128; 16];
+        xmm[1] = xmm_with_low(s.to_bits() as u64, &mut rng);
+        xmm[0] = xmm_with_low(0x3C3C_3C3C_3C3C_3C3C, &mut rng);
+        compare_once_xmm("ss2sd_rr", trial, &l_ss2sd_rr, &p_ss2sd_rr, [0u64; 16], [false; 6], xmm, None);
+
+        // double→single, mem
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x40;
+        let mut xmm = [0u128; 16];
+        xmm[0] = xmm_with_low(0x1111_2222_3333_4444, &mut rng);
+        let mut seed = vec![0u8; 0x60];
+        seed[0x40..0x48].copy_from_slice(&d.to_bits().to_le_bytes());
+        compare_once_xmm("sd2ss_m", trial, &l_sd2ss_m, &p_sd2ss_m, gpr, [false; 6], xmm, Some(&seed));
+
+        // single→double, mem
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x40;
+        let mut xmm = [0u128; 16];
+        xmm[0] = xmm_with_low(0x5555_6666_7777_8888, &mut rng);
+        let mut seed = vec![0u8; 0x60];
+        seed[0x40..0x44].copy_from_slice(&s.to_bits().to_le_bytes());
+        compare_once_xmm("ss2sd_m", trial, &l_ss2sd_m, &p_ss2sd_m, gpr, [false; 6], xmm, Some(&seed));
+    }
+}

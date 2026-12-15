@@ -1575,6 +1575,26 @@ impl Compiler {
                 self.clear_flag(SF);
                 self.clear_flag(AF);
             }
+            Op::CvtI2F { dst, src, src64, to_double } => {
+                let iwidth = if *src64 { Width::W64 } else { Width::W32 };
+                let src_reg = match src {
+                    Rm::Reg(g) => self.read_gpr(*g, iwidth),
+                    Rm::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        let tmp = self.b.reg();
+                        self.b.load(tmp, addr, mem_width(iwidth), false);
+                        tmp
+                    }
+                };
+                self.b.xmm_cvt_i2f(*dst, src_reg, *src64, *to_double);
+            }
+            Op::CvtF2F { dst, src, to_double } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_cvt_f2f_rr(*dst, *s, *to_double),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_cvt_f2f_rm(*dst, addr, *to_double);
+                }
+            },
             Op::SignExtendAx { dst_width } => {
                 let sw = match dst_width {
                     Width::W16 => Width::W8,

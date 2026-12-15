@@ -1239,6 +1239,41 @@ out-of-range/NaN float→int that Rust's saturating `as` does *not*
 reproduce — so the reference `Machine` must model it explicitly, a
 noted bit-exactness hazard to handle carefully. Then SQRTSD/SQRTSS.
 
+### Increment 28 — SSE2 conversions, part 1 (int→fp and fp↔fp)
+
+The conversions with no float→int hazard. `Op::CvtI2F { dst, src,
+src64, to_double }` is CVTSI2SD/CVTSI2SS (signed int in a GPR or
+m32/m64 → f64/f32 in dst's low bits, upper preserved); `Op::CvtF2F
+{ dst, src, to_double }` is CVTSD2SS/CVTSS2SD. Both land in an XMM
+destination, so flag handling is uniform (none) and the result is
+always exact-or-correctly-rounded — Rust's `i64 as f64`, `f64 as f32`
+etc. round-to-nearest-even and match the SSE instructions bit-for-bit
+(no saturation involved on this side).
+
+**VM:** `XMM_CVT_I2F` (0x35) reads the integer from a register (the
+compiler loads a memory source into a scratch register first, so one
+opcode covers both reg and mem forms); `XMM_CVT_F2F_RR` (0x36) /
+`XMM_CVT_F2F_RM` (0x37) for the fp↔fp forms. New `fp_cvt_f2f` helper
+mirrored in both crates.
+
+**Compiler:** CvtI2F reads the GPR via `read_gpr` or loads memory into
+a fresh register; CvtF2F picks RR/RM by operand.
+
+**Tests:** 5 new pipeline tests (93 total). `cvtsi2sd_r64`/
+`cvtsi2ss_r64`/`cvtsi2sd_r32`/`cvtsi2sd_mem` run a 12-value integer set
+including i64::MIN/MAX, i32::MIN/MAX and 2^53+1 (which forces f64
+round-to-nearest-even), each preserving a nonzero XMM upper half;
+`cvt_fp_to_fp` exercises CVTSD2SS/CVTSS2SD reg and mem over randomized
+values.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 93 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next:** conversions part 2 — the float→int family (CVTTSD2SI,
+CVTTSS2SI, CVTSD2SI, CVTSS2SI) with explicit x86 "integer indefinite"
+modeling for out-of-range/NaN inputs, where Rust's `as` would instead
+saturate. Then SQRTSD/SQRTSS.
+
 ---
 
 # Roadmap, honestly

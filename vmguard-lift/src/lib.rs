@@ -495,6 +495,16 @@ pub enum Op {
     /// signaling-NaN exceptions, which this model (no MXCSR) does not raise,
     /// so both lift here identically.
     XmmCompare { src1: u8, src2: XmmMem, double: bool },
+    /// Integer → scalar FP conversion: CVTSI2SD/CVTSI2SS. Converts the signed
+    /// integer in `src` (a GPR or m32/m64; `src64` selects the 64-bit form)
+    /// to `to_double`?f64:f32 and writes it to `dst`'s low 64/32 bits,
+    /// preserving the upper bits. Round-to-nearest-even (default MXCSR);
+    /// never overflows (every int fits the FP exponent range).
+    CvtI2F { dst: u8, src: Rm, src64: bool, to_double: bool },
+    /// Scalar FP → FP conversion: CVTSD2SS (`to_double`=false) and CVTSS2SD
+    /// (`to_double`=true). Converts `src`'s low bits (the opposite width) to
+    /// `dst`'s low 64/32 bits, preserving the upper bits.
+    CvtF2F { dst: u8, src: XmmMem, to_double: bool },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -998,6 +1008,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Movss | Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu => true,
         Addsd | Subsd | Mulsd | Divsd | Addss | Subss | Mulss | Divss => true,
         Ucomisd | Ucomiss | Comisd | Comiss => true,
+        Cvtsi2sd | Cvtsi2ss | Cvtsd2ss | Cvtss2sd => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
     }
@@ -1032,6 +1043,46 @@ fn lift_sse(instr: &Instruction) -> Op {
             None => return unsupported(instr),
         };
         return Op::XmmCompare { src1, src2, double };
+    }
+
+    // Conversions.
+    match instr.mnemonic() {
+        Cvtsi2sd | Cvtsi2ss => {
+            let to_double = instr.mnemonic() == Cvtsi2sd;
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let (src, src64) = match instr.op_kind(1) {
+                OpKind::Register => match map_reg(instr.op_register(1)) {
+                    Some(g) if matches!(g.width, Width::W32 | Width::W64) => {
+                        (Rm::Reg(g), g.width == Width::W64)
+                    }
+                    _ => return unsupported(instr),
+                },
+                OpKind::Memory => match (mem_ref(instr), mem_width(instr)) {
+                    (Some(m), Some(w)) if matches!(w, Width::W32 | Width::W64) => {
+                        (Rm::Mem(m), w == Width::W64)
+                    }
+                    _ => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            return Op::CvtI2F { dst, src, src64, to_double };
+        }
+        Cvtsd2ss | Cvtss2sd => {
+            let to_double = instr.mnemonic() == Cvtss2sd;
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::CvtF2F { dst, src, to_double };
+        }
+        _ => {}
     }
 
     // Scalar arithmetic: dst is an XMM register, src is XMM reg or memory.
@@ -1867,6 +1918,38 @@ impl Machine {
                     self.of = false;
                     self.sf = false;
                     self.af = false;
+                }
+                Op::CvtI2F { dst, src, src64, to_double } => {
+                    let raw = self.read_rm(*src, if *src64 { Width::W64 } else { Width::W32 });
+                    let ival: i64 = if *src64 {
+                        raw as i64
+                    } else {
+                        (raw as u32) as i32 as i64
+                    };
+                    let (bits, nbytes) = if *to_double {
+                        ((ival as f64).to_bits(), 8u8)
+                    } else {
+                        ((ival as f32).to_bits() as u64, 4u8)
+                    };
+                    let mask = xmm_mask(nbytes);
+                    let di = *dst as usize;
+                    self.xmm[di] = (self.xmm[di] & !mask) | ((bits as u128) & mask);
+                }
+                Op::CvtF2F { dst, src, to_double } => {
+                    // Source width is the opposite of the destination.
+                    let src_bytes: u8 = if *to_double { 4 } else { 8 };
+                    let src_bits = match src {
+                        XmmMem::Xmm(s) => (self.xmm[*s as usize] & xmm_mask(src_bytes)) as u64,
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), src_bytes) as u64,
+                    };
+                    let (bits, dst_bytes) = if *to_double {
+                        (f64::from(f32::from_bits(src_bits as u32)).to_bits(), 8u8)
+                    } else {
+                        ((f64::from_bits(src_bits) as f32).to_bits() as u64, 4u8)
+                    };
+                    let mask = xmm_mask(dst_bytes);
+                    let di = *dst as usize;
+                    self.xmm[di] = (self.xmm[di] & !mask) | ((bits as u128) & mask);
                 }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {

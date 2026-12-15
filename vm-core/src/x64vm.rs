@@ -189,6 +189,17 @@ pub const XMM_CMP_RR: u8 = 0x33;
 /// `XMM_CMP_RM cf_reg, pf_reg, zf_reg, src1_xmm, addr_reg, dbl` — same as
 /// `XMM_CMP_RR` but the right operand is loaded from memory.
 pub const XMM_CMP_RM: u8 = 0x34;
+/// `XMM_CVT_I2F dst_xmm, src_reg, src64, to_double` — convert the signed
+/// integer in `reg[src_reg]` (low 32 bits unless `src64`) to f64/f32 and
+/// write it to `dst_xmm`'s low bits, preserving the upper bits. The compiler
+/// loads a memory source into a scratch register first.
+pub const XMM_CVT_I2F: u8 = 0x35;
+/// `XMM_CVT_F2F_RR dst_xmm, src_xmm, to_double` — convert `src_xmm`'s low
+/// bits (the opposite width) to `dst_xmm`'s low bits, preserving upper bits.
+pub const XMM_CVT_F2F_RR: u8 = 0x36;
+/// `XMM_CVT_F2F_RM dst_xmm, addr_reg, to_double` — same but the source float
+/// is loaded from memory at `reg[addr_reg]`.
+pub const XMM_CVT_F2F_RM: u8 = 0x37;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,6 +285,17 @@ fn fp_scalar(a: u64, b: u64, kind: u8, dbl: bool) -> Option<u64> {
         };
         r.to_bits() as u64
     })
+}
+
+/// Scalar FP→FP conversion on raw bits → `(result_bits, dst_bytes)`.
+/// `to_double`=true widens single→double (exact); false narrows double→single
+/// (round-to-nearest). Matches the lifter's `Machine`.
+fn fp_cvt_f2f(src_bits: u64, to_double: bool) -> (u64, u8) {
+    if to_double {
+        (f64::from(f32::from_bits(src_bits as u32)).to_bits(), 8)
+    } else {
+        ((f64::from_bits(src_bits) as f32).to_bits() as u64, 4)
+    }
 }
 
 /// Scalar FP compare (UCOMIS/COMIS) → `(zf, pf, cf)` as 0/1 words. Matches
@@ -547,6 +569,25 @@ impl Builder {
         self.u8(src1);
         self.r(addr);
         self.u8(dbl as u8);
+    }
+    pub fn xmm_cvt_i2f(&mut self, dst: u8, src: Reg, src64: bool, to_double: bool) {
+        self.u8(XMM_CVT_I2F);
+        self.u8(dst);
+        self.r(src);
+        self.u8(src64 as u8);
+        self.u8(to_double as u8);
+    }
+    pub fn xmm_cvt_f2f_rr(&mut self, dst: u8, src: u8, to_double: bool) {
+        self.u8(XMM_CVT_F2F_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(to_double as u8);
+    }
+    pub fn xmm_cvt_f2f_rm(&mut self, dst: u8, addr: Reg, to_double: bool) {
+        self.u8(XMM_CVT_F2F_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(to_double as u8);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -1438,6 +1479,43 @@ impl Vm {
                     self.set(zf, z)?;
                     self.set(pf, p)?;
                     self.set(cf, cy)?;
+                }
+                XMM_CVT_I2F => {
+                    let (d, src_reg, src64, to_double) =
+                        (c.xmm()?, c.reg()?, c.u8()? != 0, c.u8()? != 0);
+                    let raw = self.get(src_reg)?;
+                    let ival: i64 = if src64 {
+                        raw as i64
+                    } else {
+                        (raw as u32) as i32 as i64
+                    };
+                    let (bits, nbytes) = if to_double {
+                        ((ival as f64).to_bits(), 8u8)
+                    } else {
+                        ((ival as f32).to_bits() as u64, 4u8)
+                    };
+                    let mask = xmm_mask128(nbytes);
+                    let cur = self.get_xmm(d);
+                    self.set_xmm(d, (cur & !mask) | ((bits as u128) & mask));
+                }
+                XMM_CVT_F2F_RR => {
+                    let (d, s, to_double) = (c.xmm()?, c.xmm()?, c.u8()? != 0);
+                    let src_bytes = if to_double { 4 } else { 8 };
+                    let src_bits = (self.get_xmm(s) & xmm_mask128(src_bytes)) as u64;
+                    let (bits, dst_bytes) = fp_cvt_f2f(src_bits, to_double);
+                    let mask = xmm_mask128(dst_bytes);
+                    let cur = self.get_xmm(d);
+                    self.set_xmm(d, (cur & !mask) | ((bits as u128) & mask));
+                }
+                XMM_CVT_F2F_RM => {
+                    let (d, addr_reg, to_double) = (c.xmm()?, c.reg()?, c.u8()? != 0);
+                    let src_bytes = if to_double { 4 } else { 8 };
+                    let addr = self.get(addr_reg)?;
+                    let src_bits = self.load_mem128(addr, src_bytes) as u64;
+                    let (bits, dst_bytes) = fp_cvt_f2f(src_bits, to_double);
+                    let mask = xmm_mask128(dst_bytes);
+                    let cur = self.get_xmm(d);
+                    self.set_xmm(d, (cur & !mask) | ((bits as u128) & mask));
                 }
                 BSF => {
                     let dst = c.reg()?;
