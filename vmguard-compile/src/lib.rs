@@ -28,8 +28,9 @@
 use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
 use vmguard_lift::{
-    AluKind, AluSrc, BitCountKind, BitTestKind, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand,
-    RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind, StringKind, UnKind, Width, XmmMem,
+    AluKind, AluSrc, BitCountKind, BitTestKind, Cc, ExtSrc, FpArithKind, Gpr, Lifted, MemRef, Op,
+    Operand, RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind, StringKind, UnKind, Width,
+    XmmMem,
 };
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
@@ -1543,6 +1544,21 @@ impl Compiler {
                     }
                     (XmmMem::Mem(_), XmmMem::Mem(_)) => {
                         return Err(CompileError::Unsupported("XMM mem→mem move".into()));
+                    }
+                }
+            }
+            Op::XmmArith { kind, dst, src, double } => {
+                let k = match kind {
+                    FpArithKind::Add => 0,
+                    FpArithKind::Sub => 1,
+                    FpArithKind::Mul => 2,
+                    FpArithKind::Div => 3,
+                };
+                match src {
+                    XmmMem::Xmm(s) => self.b.xmm_arith_rr(*dst, *s, k, *double),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_arith_rm(*dst, addr, k, *double);
                     }
                 }
             }

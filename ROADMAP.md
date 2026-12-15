@@ -1165,6 +1165,48 @@ cover).
 variants (needs new FP-arithmetic VM opcodes that interpret register
 bits as f64/f32).
 
+### Increment 26 — SSE2 scalar arithmetic (ADD/SUB/MUL/DIV SS/SD)
+
+Builds on the inc25 XMM bank with the first *computational* FP ops.
+`Op::XmmArith { kind, dst, src, double }` covers ADDSD/SUBSD/MULSD/
+DIVSD (`double`) and ADDSS/SUBSS/MULSS/DIVSS, with `src` an XMM
+register or m64/m32. Semantics: `dst[low] = dst[low] OP src[low]` on
+the low 64/32 bits interpreted as IEEE-754, preserving dst's upper
+bits.
+
+**Bit-exactness.** Both the `Machine` and the VM compute via Rust's
+native `f64`/`f32` operators, which on x86-64 lower to the identical
+`addsd`/`subsd`/`mulsd`/`divsd` (and SS) instructions — so the
+software model is bit-for-bit faithful to the hardware, NaN payloads,
+signed zeros, denormals and all. A new `fp_scalar()` helper (mirrored
+in both crates) does the bit-pattern → float → op → bit-pattern round
+trip.
+
+**VM:** two opcodes, `XMM_ARITH_RR` (0x31) and `XMM_ARITH_RM` (0x32,
+right operand from memory), each carrying a 1-byte `kind` (0=add,
+1=sub, 2=mul, 3=div) and a `double` flag. The RM form reuses the
+128-bit memory loader.
+
+**Compiler:** `Op::XmmArith` lowers to RR or RM depending on `src`;
+the memory form reuses `effective_addr`.
+
+**Tests:** 5 new pipeline tests (14 op-variants in total across them):
+`sse_double_arith_rr` and `sse_single_arith_rr` (all four ops each,
+100 randomized finite trials preserving a random upper half),
+`addsd_mem_operand` / `mulss_mem_operand` (the RM path), and
+`sse_arith_special_values` — a full 7×7 cross of {0, −0, +∞, −∞, NaN,
+smallest denormal, 1.5} through all four double ops, asserting the VM
+reproduces the Machine's exact result bits including NaN patterns and
+signed zeros.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 85 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next:** more SSE2 — comparisons (UCOMISD/COMISD set EFLAGS; CMPSD/SS
+with predicates), conversions (CVTSI2SD, CVTTSD2SI, CVTSD2SS, …), and
+SQRTSD/SQRTSS; then packed (SSE) and AVX/VEX, or VM-exit for the long
+tail.
+
 ---
 
 # Roadmap, honestly

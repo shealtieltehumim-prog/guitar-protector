@@ -227,6 +227,15 @@ pub enum XmmMem {
     Mem(MemRef),
 }
 
+/// Scalar floating-point arithmetic kind (ADDSS/SD, SUBSS/SD, …).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpArithKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
 /// Bit-counting variant: POPCNT, LZCNT, or TZCNT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitCountKind {
@@ -474,6 +483,11 @@ pub enum Op {
     /// destination's upper bits zeroed. For reg→mem, the low bits are stored.
     /// (No alignment faults are modeled — MOVAPS and MOVUPS lift identically.)
     XmmMov { dst: XmmMem, src: XmmMem, width: XmmWidth },
+    /// Scalar floating-point arithmetic: ADDSD/SUBSD/MULSD/DIVSD (`double`)
+    /// and ADDSS/SUBSS/MULSS/DIVSS. Computes `dst[low] = dst[low] OP src[low]`
+    /// on the low 64 (double) or 32 (single) bits, interpreted as IEEE-754,
+    /// preserving `dst`'s upper bits. `src` is an XMM register or m64/m32.
+    XmmArith { kind: FpArithKind, dst: u8, src: XmmMem, double: bool },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -968,12 +982,14 @@ fn lift_bitscan(instr: &Instruction, reverse: bool) -> Op {
     Op::BitScan { reverse, dst, src, width: dst.width }
 }
 
-/// True for the XMM data-move instructions this slice lifts. For `Movsd`
-/// (shared with the string MOVSD in iced) only the XMM-operand form counts.
-fn is_sse_move(instr: &Instruction) -> bool {
+/// True for the SSE instructions this slice lifts (data moves and scalar
+/// arithmetic). For `Movsd` (shared with the string MOVSD in iced) only the
+/// XMM-operand form counts.
+fn is_sse(instr: &Instruction) -> bool {
     use Mnemonic::*;
     match instr.mnemonic() {
         Movss | Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu => true,
+        Addsd | Subsd | Mulsd | Divsd | Addss | Subss | Mulss | Divss => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
     }
@@ -988,8 +1004,34 @@ fn xmm_operand(instr: &Instruction, i: u32) -> Option<XmmMem> {
     }
 }
 
-fn lift_sse_move(instr: &Instruction) -> Op {
+/// Lift any SSE instruction accepted by [`is_sse`] into its IR op.
+fn lift_sse(instr: &Instruction) -> Op {
     use Mnemonic::*;
+    // Scalar arithmetic: dst is an XMM register, src is XMM reg or memory.
+    let arith = match instr.mnemonic() {
+        Addsd => Some((FpArithKind::Add, true)),
+        Subsd => Some((FpArithKind::Sub, true)),
+        Mulsd => Some((FpArithKind::Mul, true)),
+        Divsd => Some((FpArithKind::Div, true)),
+        Addss => Some((FpArithKind::Add, false)),
+        Subss => Some((FpArithKind::Sub, false)),
+        Mulss => Some((FpArithKind::Mul, false)),
+        Divss => Some((FpArithKind::Div, false)),
+        _ => None,
+    };
+    if let Some((kind, double)) = arith {
+        let dst = match xmm_operand(instr, 0) {
+            Some(XmmMem::Xmm(d)) => d,
+            _ => return unsupported(instr),
+        };
+        let src = match xmm_operand(instr, 1) {
+            Some(x) => x,
+            None => return unsupported(instr),
+        };
+        return Op::XmmArith { kind, dst, src, double };
+    }
+
+    // Data moves.
     let width = match instr.mnemonic() {
         Movss => XmmWidth::W32,
         Movsd => XmmWidth::W64,
@@ -1034,12 +1076,12 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
     if instr.mnemonic() == Mnemonic::Call {
         return lift_call(instr);
     }
-    // SSE/scalar-FP data moves. This must run before the big mnemonic match:
-    // iced shares `Mnemonic::Movsd` between the string MOVSD (handled as a
-    // string op below) and the SSE scalar MOVSD, so the SSE form is detected
-    // here by its XMM operands first.
-    if is_sse_move(instr) {
-        return lift_sse_move(instr);
+    // SSE data moves and scalar FP arithmetic. This must run before the big
+    // mnemonic match: iced shares `Mnemonic::Movsd` between the string MOVSD
+    // (handled as a string op below) and the SSE scalar MOVSD, so the SSE
+    // form is detected here by its XMM operands first.
+    if is_sse(instr) {
+        return lift_sse(instr);
     }
     // SETcc / CMOVcc share iced's condition_code() with Jcc (handled above).
     let cc_code = instr.condition_code();
@@ -1771,6 +1813,18 @@ impl Machine {
                         }
                     }
                 }
+                Op::XmmArith { kind, dst, src, double } => {
+                    let nbytes = if *double { 8 } else { 4 };
+                    let mask = xmm_mask(nbytes);
+                    let a = (self.xmm[*dst as usize] & mask) as u64;
+                    let b = match src {
+                        XmmMem::Xmm(s) => (self.xmm[*s as usize] & mask) as u64,
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), nbytes) as u64,
+                    };
+                    let r = fp_scalar(a, b, *kind, *double);
+                    let di = *dst as usize;
+                    self.xmm[di] = (self.xmm[di] & !mask) | ((r as u128) & mask);
+                }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {
                         Width::W16 => Width::W8,
@@ -2149,5 +2203,33 @@ fn xmm_mask(nbytes: u8) -> u128 {
         u128::MAX
     } else {
         (1u128 << (nbytes as u32 * 8)) - 1
+    }
+}
+
+/// Scalar IEEE-754 arithmetic on raw bit patterns. `double` selects f64 (the
+/// low 64 bits of `a`/`b`) vs f32 (the low 32 bits); the result is returned
+/// as its bit pattern. Rust's f64/f32 ops lower to the exact SSE scalar
+/// instructions on x86-64, so this matches hardware bit-for-bit.
+fn fp_scalar(a: u64, b: u64, kind: FpArithKind, double: bool) -> u64 {
+    if double {
+        let x = f64::from_bits(a);
+        let y = f64::from_bits(b);
+        let r = match kind {
+            FpArithKind::Add => x + y,
+            FpArithKind::Sub => x - y,
+            FpArithKind::Mul => x * y,
+            FpArithKind::Div => x / y,
+        };
+        r.to_bits()
+    } else {
+        let x = f32::from_bits(a as u32);
+        let y = f32::from_bits(b as u32);
+        let r = match kind {
+            FpArithKind::Add => x + y,
+            FpArithKind::Sub => x - y,
+            FpArithKind::Mul => x * y,
+            FpArithKind::Div => x / y,
+        };
+        r.to_bits() as u64
     }
 }

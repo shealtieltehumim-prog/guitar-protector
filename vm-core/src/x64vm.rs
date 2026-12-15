@@ -174,6 +174,13 @@ pub const XMM_LOAD: u8 = 0x2F;
 /// `XMM_STORE addr_reg, src_xmm, fpw` — store the low `fpw` bytes of
 /// `src_xmm` to memory at `reg[addr_reg]`.
 pub const XMM_STORE: u8 = 0x30;
+/// `XMM_ARITH_RR dst_xmm, src_xmm, kind, dbl` — scalar FP arithmetic
+/// `dst = dst OP src` on the low 64 (`dbl`=1) or 32 (`dbl`=0) bits,
+/// preserving dst's upper bits. `kind` is 0=add, 1=sub, 2=mul, 3=div.
+pub const XMM_ARITH_RR: u8 = 0x31;
+/// `XMM_ARITH_RM dst_xmm, addr_reg, kind, dbl` — same as `XMM_ARITH_RR` but
+/// the right operand is loaded from memory at `reg[addr_reg]`.
+pub const XMM_ARITH_RM: u8 = 0x32;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +235,37 @@ fn xmm_mask128(nbytes: u8) -> u128 {
     } else {
         (1u128 << (nbytes as u32 * 8)) - 1
     }
+}
+
+/// Scalar IEEE-754 arithmetic on raw bit patterns: `kind` is 0=add, 1=sub,
+/// 2=mul, 3=div; `dbl` selects f64 (low 64 bits) vs f32 (low 32 bits). The
+/// result is returned as its bit pattern. `None` for an out-of-range `kind`
+/// (malformed bytecode). Rust's f64/f32 ops lower to the exact SSE scalar
+/// instructions on x86-64, matching the lifter's reference `Machine`.
+fn fp_scalar(a: u64, b: u64, kind: u8, dbl: bool) -> Option<u64> {
+    Some(if dbl {
+        let x = f64::from_bits(a);
+        let y = f64::from_bits(b);
+        let r = match kind {
+            0 => x + y,
+            1 => x - y,
+            2 => x * y,
+            3 => x / y,
+            _ => return None,
+        };
+        r.to_bits()
+    } else {
+        let x = f32::from_bits(a as u32);
+        let y = f32::from_bits(b as u32);
+        let r = match kind {
+            0 => x + y,
+            1 => x - y,
+            2 => x * y,
+            3 => x / y,
+            _ => return None,
+        };
+        r.to_bits() as u64
+    })
 }
 /// x86 shift-count mask: 6 bits for 64-bit operands, 5 bits otherwise.
 fn cmask(bytes: u8) -> u64 {
@@ -444,6 +482,20 @@ impl Builder {
         self.r(addr);
         self.u8(src);
         self.u8(fpw);
+    }
+    pub fn xmm_arith_rr(&mut self, dst: u8, src: u8, kind: u8, dbl: bool) {
+        self.u8(XMM_ARITH_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(kind);
+        self.u8(dbl as u8);
+    }
+    pub fn xmm_arith_rm(&mut self, dst: u8, addr: Reg, kind: u8, dbl: bool) {
+        self.u8(XMM_ARITH_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(kind);
+        self.u8(dbl as u8);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -1290,6 +1342,27 @@ impl Vm {
                     let addr = self.get(addr_reg)?;
                     let val = self.get_xmm(s);
                     self.store_mem128(addr, w, val);
+                }
+                XMM_ARITH_RR => {
+                    let (d, s, kind, dbl) = (c.xmm()?, c.xmm()?, c.u8()?, c.u8()? != 0);
+                    let nbytes = if dbl { 8 } else { 4 };
+                    let mask = xmm_mask128(nbytes);
+                    let a = (self.get_xmm(d) & mask) as u64;
+                    let b = (self.get_xmm(s) & mask) as u64;
+                    let r = fp_scalar(a, b, kind, dbl).ok_or(VmError::BadOpcode(kind))?;
+                    let cur = self.get_xmm(d);
+                    self.set_xmm(d, (cur & !mask) | ((r as u128) & mask));
+                }
+                XMM_ARITH_RM => {
+                    let (d, addr_reg, kind, dbl) = (c.xmm()?, c.reg()?, c.u8()?, c.u8()? != 0);
+                    let nbytes = if dbl { 8 } else { 4 };
+                    let addr = self.get(addr_reg)?;
+                    let mask = xmm_mask128(nbytes);
+                    let a = (self.get_xmm(d) & mask) as u64;
+                    let b = (self.load_mem128(addr, nbytes) & mask) as u64;
+                    let r = fp_scalar(a, b, kind, dbl).ok_or(VmError::BadOpcode(kind))?;
+                    let cur = self.get_xmm(d);
+                    self.set_xmm(d, (cur & !mask) | ((r as u128) & mask));
                 }
                 BSF => {
                     let dst = c.reg()?;

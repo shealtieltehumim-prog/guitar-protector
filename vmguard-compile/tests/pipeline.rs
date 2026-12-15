@@ -2639,3 +2639,157 @@ fn movups_movapd_movupd_movdqa_movdqu_rr() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// SSE2 scalar arithmetic (ADDSD/SUBSD/MULSD/DIVSD + SS variants). Verified
+// bit-exactly against the Machine; both use Rust's f64/f32 ops, which lower
+// to the identical SSE scalar instructions on x86-64.
+// ---------------------------------------------------------------------------
+
+/// A finite (non-NaN, non-inf) double built from the RNG, with a random sign.
+fn rand_f64(rng: &mut Rng) -> f64 {
+    let sign = if rng.next() & 1 == 0 { 1.0 } else { -1.0 };
+    let int = (rng.next() % 1_000_000) as f64;
+    let frac = (rng.next() % 1_000_000) as f64 / 1_000_000.0;
+    sign * (int + frac)
+}
+
+/// Build an XMM value from a 64-bit low payload and a random upper 64 bits
+/// (so tests can confirm the upper bits are preserved).
+fn xmm_with_low(low: u64, rng: &mut Rng) -> u128 {
+    ((rng.next() as u128) << 64) | low as u128
+}
+
+#[test]
+fn sse_double_arith_rr() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("addsd", |a| a.addsd(xmm0, xmm1).map(|_| ())),
+        ("subsd", |a| a.subsd(xmm0, xmm1).map(|_| ())),
+        ("mulsd", |a| a.mulsd(xmm0, xmm1).map(|_| ())),
+        ("divsd", |a| a.divsd(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0xF64A_0000 + name.len() as u64);
+        for trial in 0..100 {
+            let a = rand_f64(&mut rng);
+            let b = rand_f64(&mut rng);
+            let mut xmm = [0u128; 16];
+            xmm[0] = xmm_with_low(a.to_bits(), &mut rng);
+            xmm[1] = xmm_with_low(b.to_bits(), &mut rng);
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
+fn sse_single_arith_rr() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("addss", |a| a.addss(xmm0, xmm1).map(|_| ())),
+        ("subss", |a| a.subss(xmm0, xmm1).map(|_| ())),
+        ("mulss", |a| a.mulss(xmm0, xmm1).map(|_| ())),
+        ("divss", |a| a.divss(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0xF325_0000 + name.len() as u64);
+        for trial in 0..100 {
+            let a = rand_f64(&mut rng) as f32;
+            let b = rand_f64(&mut rng) as f32;
+            let mut xmm = [0u128; 16];
+            xmm[0] = xmm_with_low(a.to_bits() as u64, &mut rng);
+            xmm[1] = xmm_with_low(b.to_bits() as u64, &mut rng);
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
+fn addsd_mem_operand() {
+    // addsd xmm0, [rax] — the memory-source (RM) path.
+    let bytes = asm(|a| a.addsd(xmm0, qword_ptr(rax)).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "ADDSD mem should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile addsd mem");
+
+    let mut rng = Rng(0xF64A_7E57);
+    for trial in 0..100 {
+        let a = rand_f64(&mut rng);
+        let b = rand_f64(&mut rng);
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x40;
+        let mut xmm = [0u128; 16];
+        xmm[0] = xmm_with_low(a.to_bits(), &mut rng);
+        let mut seed = vec![0u8; 0x60];
+        seed[0x40..0x48].copy_from_slice(&b.to_bits().to_le_bytes());
+        compare_once_xmm("addsd_mem", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
+    }
+}
+
+#[test]
+fn mulss_mem_operand() {
+    // mulss xmm0, [rax] — the 32-bit memory-source (RM) path.
+    let bytes = asm(|a| a.mulss(xmm0, dword_ptr(rax)).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "MULSS mem should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile mulss mem");
+
+    let mut rng = Rng(0xF325_7E57);
+    for trial in 0..100 {
+        let a = rand_f64(&mut rng) as f32;
+        let b = rand_f64(&mut rng) as f32;
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x40;
+        let mut xmm = [0u128; 16];
+        xmm[0] = xmm_with_low(a.to_bits() as u64, &mut rng);
+        let mut seed = vec![0u8; 0x60];
+        seed[0x40..0x44].copy_from_slice(&b.to_bits().to_le_bytes());
+        compare_once_xmm("mulss_mem", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
+    }
+}
+
+#[test]
+fn sse_arith_special_values() {
+    // Exercise 0.0, -0.0, +inf, -inf, NaN, and a denormal through ADDSD,
+    // MULSD, DIVSD, SUBSD. Machine and VM both use Rust ops, so results
+    // (including NaN bit patterns and signed zeros) must match exactly.
+    let specials: [f64; 7] = [
+        0.0,
+        -0.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::from_bits(1), // smallest positive denormal
+        1.5,
+    ];
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let ops: &[(&str, Build)] = &[
+        ("addsd", |a| a.addsd(xmm0, xmm1).map(|_| ())),
+        ("subsd", |a| a.subsd(xmm0, xmm1).map(|_| ())),
+        ("mulsd", |a| a.mulsd(xmm0, xmm1).map(|_| ())),
+        ("divsd", |a| a.divsd(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in ops {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut trial = 0;
+        for &a in &specials {
+            for &b in &specials {
+                let mut xmm = [0u128; 16];
+                xmm[0] = a.to_bits() as u128;
+                xmm[1] = b.to_bits() as u128;
+                compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+                trial += 1;
+            }
+        }
+    }
+}
