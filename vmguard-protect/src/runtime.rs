@@ -12,7 +12,7 @@
 //! OF order. [`unpack_rflags`]/[`pack_rflags`] bridge the two, and are unit
 //! tested exhaustively.
 
-use vm_core::x64vm::{Program, Vm};
+use vm_core::x64vm::{Program, Vm, VmError};
 
 /// x86-64 RFLAGS bit positions for the six flags the VM models.
 const CF_BIT: u32 = 0;
@@ -90,8 +90,47 @@ pub unsafe extern "C" fn vm_run(ctx: *mut Ctx, code: *const u8, code_len: usize,
         vm.xmm[i] = (ctx.xmm[2 * i] as u128) | ((ctx.xmm[2 * i + 1] as u128) << 64);
     }
 
-    if vm.run(&prog).is_err() {
-        return; // leave ctx untouched rather than unwind across FFI
+    // Run, servicing the "compute a value and resume" VM-exits natively.
+    // GPR encoding order: regs[0]=RAX, [1]=RCX, [2]=RDX, [3]=RBX.
+    let mut res = vm.run(&prog);
+    loop {
+        match res {
+            Ok(()) => break,
+            Err(VmError::CpuidNative) => {
+                let leaf = vm.regs[0] as u32;
+                let sub = vm.regs[1] as u32;
+                let r = core::arch::x86_64::__cpuid_count(leaf, sub);
+                vm.regs[0] = r.eax as u64; // CPUID zero-extends each result to 64.
+                vm.regs[3] = r.ebx as u64;
+                vm.regs[1] = r.ecx as u64;
+                vm.regs[2] = r.edx as u64;
+                res = vm.resume(&prog);
+            }
+            Err(VmError::RdtscNative(with_pid)) => {
+                let (tsc, aux) = if with_pid {
+                    let mut aux = 0u32;
+                    let t = core::arch::x86_64::__rdtscp(&mut aux);
+                    (t, aux)
+                } else {
+                    (core::arch::x86_64::_rdtsc(), 0)
+                };
+                vm.regs[0] = tsc & 0xFFFF_FFFF; // EAX
+                vm.regs[2] = tsc >> 32; // EDX
+                if with_pid {
+                    vm.regs[1] = aux as u64; // ECX = IA32_TSC_AUX
+                }
+                res = vm.resume(&prog);
+            }
+            Err(VmError::XgetbvNative) => {
+                let xcr = vm.regs[1] as u32; // ECX selects the XCR.
+                let val = core::arch::x86_64::_xgetbv(xcr);
+                vm.regs[0] = val & 0xFFFF_FFFF; // EAX
+                vm.regs[2] = val >> 32; // EDX
+                res = vm.resume(&prog);
+            }
+            // CALL_NATIVE / JMP_NATIVE / faults are not serviced here yet.
+            Err(_) => return, // leave ctx untouched rather than unwind across FFI
+        }
     }
 
     ctx.gpr.copy_from_slice(&vm.regs[..16]);

@@ -1961,18 +1961,58 @@ protect 8.  clippy clean; Windows check passes.
 
 **Note on what's deliberately *not* done yet.** While wiring PTEST I
 confirmed that `vm_run` (vmguard-protect/src/runtime.rs) still *aborts*
-on every VM-exit `VmError` (CALL/CPUID/RDTSC/XGETBV): the exits are
-defined and raised, but the outer re-entry loop that services them and
-resumes the VM does not exist, and the VM is not yet resumable from a
-mid-program exit. That — exit-servicing + VM resumability — is the real
-prerequisite for a *generic native passthrough* (running an
-otherwise-unliftable instruction natively and resuming), which is the
-next big lever for real-function coverage. It is a dedicated
-multi-layer effort (ending in hand-encoded stub codegen + a host
-execution test) and is intentionally left for a focused pass rather
-than rushed, to keep the "verified, not guessed" rule: no instruction
-will be marked virtualizable via passthrough until the whole path runs
-and is host-tested.
+on every VM-exit `VmError`. Increment 57 (below) closes the first half
+of that gap.
+
+---
+
+### Increment 57 — VM resumability + native exit-servicing (CPUID/RDTSC/XGETBV)
+
+This is the first foundational step toward a generic native passthrough,
+and it makes three already-built-but-dormant instructions work
+end-to-end for the first time.
+
+**VM resumability.** `Vm::run` ran a program start-to-finish and, on a
+VM-exit `VmError`, returned the error having thrown away its position.
+`run` is now a thin wrapper over a new private `run_from(prog,
+start_ip)`; the serviceable-exit arms (CPUID, RDTSC, XGETBV, CALL_NATIVE)
+record `self.resume_ip = c.ip` (the offset of the *next* instruction)
+before returning, and a new public `Vm::resume(prog)` re-enters at that
+offset. Register/XMM/memory state already lives in the `Vm`, so only the
+instruction pointer needed preserving. New `resume_ip` field.
+
+**Native servicing in `vm_run`.** The runtime previously did
+`if vm.run().is_err() { return }` — any exit silently aborted the whole
+function. It now loops: `Ok` ends; `CpuidNative`/`RdtscNative`/
+`XgetbvNative` are serviced by executing the *real* host instruction
+(`__cpuid_count`, `_rdtsc`/`__rdtscp`, `_xgetbv`), writing the results
+back into the VM's EAX/EBX/ECX/EDX (regs 0/3/1/2, zero-extended as the
+hardware does), and calling `resume`; `CallNative`/`JmpNative`/faults
+still return (not serviced yet). `vm_run` is already an `unsafe extern
+"C"` fn, so these intrinsics need no inner `unsafe` there.
+
+**Why this is testable now (no machine code).** The servicing lives in
+`vm_run`, which is plain Rust, so the exits are exercised by calling
+`vm_run` directly — no hand-encoded stub required. Three new host tests
+in `stub_exec.rs` assemble `cpuid`/`rdtsc`/`xgetbv`, lift+compile them to
+a Program, run it through `vm_run`, and check the context against the
+host's own instruction: CPUID (leaves 0 and 1) matches
+`__cpuid_count` field-for-field; RDTSC lands between two bracketing
+`_rdtsc()` reads; XGETBV(0) equals the host's XCR0. Each proves the exit
+was serviced *and* that the VM resumed past it to HALT.
+
+**What this unblocks and what remains.** CPUID/RDTSC/XGETBV virtualize
+end-to-end now. The remaining piece for a *generic* passthrough is
+executing an arbitrary captured instruction with full register
+marshalling — a new exit whose servicing copies the VM GPR/flag/XMM
+state into real registers, runs the instruction bytes, and copies back.
+That needs hand-encoded machine code in the stub/servicer and a host
+execution test, restricted to position-independent, non-control-flow
+instructions; it is the next dedicated step and is not claimed until it
+lands and is host-tested.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 155 · vm-core 196 ·
+protect 11 (3 new servicing tests).  clippy clean; Windows check passes.
 
 ---
 

@@ -385,3 +385,65 @@ fn virtualized_sse_runs_natively() {
         assert_eq!(outbuf[1], 0xAAAA_BBBB_CCCC_DDDD, "trial {trial}: xmm0 high preserved");
     }
 }
+
+/// Compile a single-instruction function to a Program and run it through the
+/// real `vm_run` runtime (not the stub), servicing any VM-exit natively.
+/// Returns the final `Ctx`. Used to prove the CPUID/RDTSC/XGETBV exits are
+/// serviced and the VM resumes to completion.
+fn run_through_runtime(bytes: &[u8], gpr: [u64; 16]) -> Ctx {
+    let (_lifted, prog) = compile_func(bytes);
+    let mut ctx = Ctx { gpr, rflags: 0x202, xmm: [0u64; 32] };
+    #[allow(unsafe_code)]
+    unsafe {
+        vm_run(
+            &mut ctx as *mut Ctx,
+            prog.code.as_ptr(),
+            prog.code.len(),
+            prog.n_regs,
+        );
+    }
+    ctx
+}
+
+#[test]
+fn cpuid_exit_serviced_natively() {
+    // CPUID with EAX=0 (vendor/highest-leaf) and EAX=1 (feature info): the VM
+    // exits, vm_run runs the real CPUID, writes EAX/EBX/ECX/EDX back, and the
+    // VM resumes to HALT. Compare against this host's own CPUID.
+    for leaf in [0u32, 1u32] {
+        let bytes = asm_func(|a| a.cpuid().map(|_| ()));
+        let mut gpr = [0u64; 16];
+        gpr[0] = leaf as u64; // RAX
+        gpr[1] = 0; // RCX (subleaf)
+        let ctx = run_through_runtime(&bytes, gpr);
+        let r = core::arch::x86_64::__cpuid_count(leaf, 0);
+        assert_eq!(ctx.gpr[0], r.eax as u64, "leaf {leaf}: EAX");
+        assert_eq!(ctx.gpr[3], r.ebx as u64, "leaf {leaf}: EBX");
+        assert_eq!(ctx.gpr[1], r.ecx as u64, "leaf {leaf}: ECX");
+        assert_eq!(ctx.gpr[2], r.edx as u64, "leaf {leaf}: EDX");
+    }
+}
+
+#[test]
+fn rdtsc_exit_serviced_natively() {
+    // The serviced RDTSC must return a value within the window bracketed by two
+    // real host reads — proving vm_run ran the real instruction (not a stub).
+    let bytes = asm_func(|a| a.rdtsc().map(|_| ()));
+    let before = unsafe { core::arch::x86_64::_rdtsc() };
+    let ctx = run_through_runtime(&bytes, [0u64; 16]);
+    let after = unsafe { core::arch::x86_64::_rdtsc() };
+    let tsc = (ctx.gpr[0] & 0xFFFF_FFFF) | (ctx.gpr[2] << 32); // EDX:EAX
+    assert!(tsc >= before && tsc <= after, "rdtsc {tsc} not in [{before}, {after}]");
+}
+
+#[test]
+fn xgetbv_exit_serviced_natively() {
+    // XGETBV with ECX=0 reads XCR0; compare against the host's own XCR0.
+    let bytes = asm_func(|a| a.xgetbv().map(|_| ()));
+    let mut gpr = [0u64; 16];
+    gpr[1] = 0; // ECX selects XCR0
+    let ctx = run_through_runtime(&bytes, gpr);
+    let xcr0 = unsafe { core::arch::x86_64::_xgetbv(0) };
+    let got = (ctx.gpr[0] & 0xFFFF_FFFF) | (ctx.gpr[2] << 32); // EDX:EAX
+    assert_eq!(got, xcr0, "xgetbv XCR0");
+}

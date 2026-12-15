@@ -1857,6 +1857,11 @@ pub struct Vm {
     /// writes its actual stack and data; the default (`false`) keeps the
     /// isolated sparse model used for differential testing.
     pub raw_memory: bool,
+    /// Bytecode offset to resume from after a serviceable VM-exit (CPUID,
+    /// RDTSC, XGETBV, CALL_NATIVE). Set to the instruction *after* the exiting
+    /// one just before `run`/`resume` returns the exit error, so the outer
+    /// loop can service the exit and call [`Vm::resume`] to continue.
+    pub resume_ip: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1984,6 +1989,7 @@ impl Vm {
             xmm: vec![0u128; 16],
             mem: HashMap::new(),
             raw_memory: false,
+            resume_ip: 0,
         }
     }
 
@@ -2086,8 +2092,24 @@ impl Vm {
         }
     }
 
-    /// Run `prog` to completion (HALT, end of code, or the step guard).
+    /// Run `prog` to completion (HALT, end of code, or the step guard), from
+    /// the start. On a serviceable VM-exit the returned error
+    /// leaves [`Vm::resume_ip`] pointing at the next instruction; the caller
+    /// services the exit and calls [`Vm::resume`] to continue.
     pub fn run(&mut self, prog: &Program) -> Result<(), VmError> {
+        self.resume_ip = 0;
+        self.run_from(prog, 0)
+    }
+
+    /// Continue a program previously stopped by a serviceable VM-exit, from
+    /// the saved [`Vm::resume_ip`]. Register/XMM/memory state persists in
+    /// `self`, so only the instruction pointer is restored.
+    pub fn resume(&mut self, prog: &Program) -> Result<(), VmError> {
+        let ip = self.resume_ip;
+        self.run_from(prog, ip)
+    }
+
+    fn run_from(&mut self, prog: &Program, start_ip: usize) -> Result<(), VmError> {
         if self.regs.len() < prog.n_regs {
             self.regs.resize(prog.n_regs, 0);
         }
@@ -2097,7 +2119,7 @@ impl Vm {
         const MAX_STEPS: u64 = 100_000_000;
         let mut c = Cursor {
             code: &prog.code,
-            ip: 0,
+            ip: start_ip,
         };
         let mut steps = 0u64;
         while c.ip < prog.code.len() {
@@ -2326,6 +2348,7 @@ impl Vm {
                 }
                 CALL_NATIVE => {
                     let addr = self.get(c.reg()?)?;
+                    self.resume_ip = c.ip;
                     return Err(VmError::CallNative(addr));
                 }
                 JMP_NATIVE => {
@@ -2333,13 +2356,16 @@ impl Vm {
                     return Err(VmError::JmpNative(addr));
                 }
                 CPUID => {
+                    self.resume_ip = c.ip;
                     return Err(VmError::CpuidNative);
                 }
                 RDTSC => {
                     let with_pid = c.u8()? != 0;
+                    self.resume_ip = c.ip;
                     return Err(VmError::RdtscNative(with_pid));
                 }
                 XGETBV => {
+                    self.resume_ip = c.ip;
                     return Err(VmError::XgetbvNative);
                 }
                 XMM_MOV_RR => {
