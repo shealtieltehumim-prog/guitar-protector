@@ -101,6 +101,19 @@ pub fn map_reg(reg: Register) -> Option<Gpr> {
     })
 }
 
+/// Map an iced XMM `Register` to a 0..=15 index. Returns `None` for
+/// non-XMM registers and for XMM16..XMM31 (AVX-512, not modeled here).
+pub fn xmm_idx(reg: Register) -> Option<u8> {
+    if !reg.is_xmm() {
+        return None;
+    }
+    let idx = (reg as u32).checked_sub(Register::XMM0 as u32)?;
+    if idx > 15 {
+        return None;
+    }
+    Some(idx as u8)
+}
+
 // Convenience indices (verified by a unit test, not assumed).
 pub const RAX: u8 = 0;
 pub const RCX: u8 = 1;
@@ -185,6 +198,33 @@ pub enum RepPrefix {
     Rep,    // REP (for MOVS/STOS/LODS — repeat RCX times)
     Repe,   // REPE/REPZ (for CMPS/SCAS — repeat while equal, RCX times)
     Repne,  // REPNE/REPNZ (for CMPS/SCAS — repeat while not equal, RCX times)
+}
+
+/// Width of an XMM data move: 32-bit scalar single, 64-bit scalar double,
+/// or a full 128-bit register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XmmWidth {
+    W32,
+    W64,
+    W128,
+}
+
+impl XmmWidth {
+    /// Number of low bytes the move touches.
+    pub fn bytes(self) -> u8 {
+        match self {
+            XmmWidth::W32 => 4,
+            XmmWidth::W64 => 8,
+            XmmWidth::W128 => 16,
+        }
+    }
+}
+
+/// An XMM data-move location: an XMM register (0..=15) or a memory reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XmmMem {
+    Xmm(u8),
+    Mem(MemRef),
 }
 
 /// Bit-counting variant: POPCNT, LZCNT, or TZCNT.
@@ -425,6 +465,15 @@ pub enum Op {
     /// XGETBV — reads the XCR specified by ECX into EDX:EAX. Halts
     /// execution for the native stub, same as `Cpuid`.
     Xgetbv,
+    /// XMM data move: MOVSS/MOVSD (scalar) and MOVAPS/MOVUPS/MOVAPD/MOVUPD/
+    /// MOVDQA/MOVDQU (full 128-bit). Semantics depend on `width` and the
+    /// register-vs-memory form of `src`/`dst`. For `W128`, all 128 bits are
+    /// copied. For scalar (`W32`/`W64`) reg→reg, the low bits are copied and
+    /// the destination's upper bits are preserved (Intel MOVSS/MOVSD reg-reg
+    /// semantics). For scalar mem→reg, the low bits are loaded and the
+    /// destination's upper bits zeroed. For reg→mem, the low bits are stored.
+    /// (No alignment faults are modeled — MOVAPS and MOVUPS lift identically.)
+    XmmMov { dst: XmmMem, src: XmmMem, width: XmmWidth },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -919,6 +968,49 @@ fn lift_bitscan(instr: &Instruction, reverse: bool) -> Op {
     Op::BitScan { reverse, dst, src, width: dst.width }
 }
 
+/// True for the XMM data-move instructions this slice lifts. For `Movsd`
+/// (shared with the string MOVSD in iced) only the XMM-operand form counts.
+fn is_sse_move(instr: &Instruction) -> bool {
+    use Mnemonic::*;
+    match instr.mnemonic() {
+        Movss | Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu => true,
+        Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
+        _ => false,
+    }
+}
+
+/// Decode operand `i` as an XMM data-move location (XMM register or memory).
+fn xmm_operand(instr: &Instruction, i: u32) -> Option<XmmMem> {
+    match instr.op_kind(i) {
+        OpKind::Register => xmm_idx(instr.op_register(i)).map(XmmMem::Xmm),
+        OpKind::Memory => mem_ref(instr).map(XmmMem::Mem),
+        _ => None,
+    }
+}
+
+fn lift_sse_move(instr: &Instruction) -> Op {
+    use Mnemonic::*;
+    let width = match instr.mnemonic() {
+        Movss => XmmWidth::W32,
+        Movsd => XmmWidth::W64,
+        Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu => XmmWidth::W128,
+        _ => return unsupported(instr),
+    };
+    let dst = match xmm_operand(instr, 0) {
+        Some(x) => x,
+        None => return unsupported(instr),
+    };
+    let src = match xmm_operand(instr, 1) {
+        Some(x) => x,
+        None => return unsupported(instr),
+    };
+    // mem→mem is not a valid encoding for these; guard defensively.
+    if matches!(dst, XmmMem::Mem(_)) && matches!(src, XmmMem::Mem(_)) {
+        return unsupported(instr);
+    }
+    Op::XmmMov { dst, src, width }
+}
+
 fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>) -> Op {
     // Near branches (conditional and unconditional) resolve to op indices.
     if let Some(cc) = cc_of(instr.mnemonic()) {
@@ -941,6 +1033,13 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
     }
     if instr.mnemonic() == Mnemonic::Call {
         return lift_call(instr);
+    }
+    // SSE/scalar-FP data moves. This must run before the big mnemonic match:
+    // iced shares `Mnemonic::Movsd` between the string MOVSD (handled as a
+    // string op below) and the SSE scalar MOVSD, so the SSE form is detected
+    // here by its XMM operands first.
+    if is_sse_move(instr) {
+        return lift_sse_move(instr);
     }
     // SETcc / CMOVcc share iced's condition_code() with Jcc (handled above).
     let cc_code = instr.condition_code();
@@ -1141,6 +1240,8 @@ fn lift_mov(instr: &Instruction) -> Op {
 #[derive(Debug, Clone, Default)]
 pub struct Machine {
     pub gpr: [u64; 16],
+    /// The 16 XMM registers, each a full 128-bit value.
+    pub xmm: [u128; 16],
     pub cf: bool,
     pub pf: bool,
     pub af: bool,
@@ -1232,6 +1333,24 @@ impl Machine {
     /// Write `width` little-endian bytes of `val` to `addr`.
     pub fn store(&mut self, addr: u64, width: Width, val: u64) {
         for i in 0..(width.bits() / 8) as u64 {
+            let b = (val >> (8 * i)) as u8;
+            self.mem.insert(addr.wrapping_add(i), b);
+        }
+    }
+
+    /// Read `nbytes` (1..=16) little-endian bytes from `addr` into a u128.
+    fn load_n(&self, addr: u64, nbytes: u8) -> u128 {
+        let mut v = 0u128;
+        for i in 0..nbytes as u64 {
+            let b = *self.mem.get(&addr.wrapping_add(i)).unwrap_or(&0);
+            v |= (b as u128) << (8 * i);
+        }
+        v
+    }
+
+    /// Write the low `nbytes` (1..=16) little-endian bytes of `val` to `addr`.
+    fn store_n(&mut self, addr: u64, nbytes: u8, val: u128) {
+        for i in 0..nbytes as u64 {
             let b = (val >> (8 * i)) as u8;
             self.mem.insert(addr.wrapping_add(i), b);
         }
@@ -1623,6 +1742,35 @@ impl Machine {
                     }
                 }
                 Op::Nop | Op::Cld | Op::Pause => {}
+                Op::XmmMov { dst, src, width } => {
+                    let nbytes = width.bytes();
+                    // Read the source value (low `nbytes` meaningful).
+                    let sval: u128 = match src {
+                        XmmMem::Xmm(s) => {
+                            let mask = xmm_mask(nbytes);
+                            self.xmm[*s as usize] & mask
+                        }
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), nbytes),
+                    };
+                    match dst {
+                        XmmMem::Xmm(d) => {
+                            let di = *d as usize;
+                            if nbytes == 16 {
+                                self.xmm[di] = sval;
+                            } else if matches!(src, XmmMem::Xmm(_)) {
+                                // reg→reg scalar: preserve dst upper bits.
+                                let mask = xmm_mask(nbytes);
+                                self.xmm[di] = (self.xmm[di] & !mask) | (sval & mask);
+                            } else {
+                                // mem→reg scalar: zero dst upper bits.
+                                self.xmm[di] = sval & xmm_mask(nbytes);
+                            }
+                        }
+                        XmmMem::Mem(m) => {
+                            self.store_n(self.ea(m), nbytes, sval);
+                        }
+                    }
+                }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {
                         Width::W16 => Width::W8,
@@ -1993,4 +2141,13 @@ fn sub_overflow(a: u64, b: u64, r: u64, w: Width) -> bool {
     // Overflow iff minuend and subtrahend differ in sign and result's sign
     // differs from the minuend's.
     ((a ^ b) & (a ^ r) & s) != 0
+}
+
+/// Low-`nbytes*8`-bit mask as a u128 (16 bytes → all ones).
+fn xmm_mask(nbytes: u8) -> u128 {
+    if nbytes >= 16 {
+        u128::MAX
+    } else {
+        (1u128 << (nbytes as u32 * 8)) - 1
+    }
 }

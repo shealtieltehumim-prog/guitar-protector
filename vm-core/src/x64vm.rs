@@ -161,6 +161,19 @@ pub const RDTSC: u8 = 0x2C;
 /// reads ECX, executes the real `xgetbv`, writes EDX:EAX back, and
 /// re-enters the VM.
 pub const XGETBV: u8 = 0x2D;
+/// `XMM_MOV_RR dst_xmm, src_xmm, fpw` — register-to-register XMM move.
+/// `fpw` is 4/8/16 bytes. For 16 the whole 128 bits are copied; for 4/8 the
+/// low bits are copied and the destination's upper bits are preserved
+/// (Intel MOVSS/MOVSD reg-reg semantics). `dst_xmm`/`src_xmm` are single
+/// bytes naming an XMM register (0..=15).
+pub const XMM_MOV_RR: u8 = 0x2E;
+/// `XMM_LOAD dst_xmm, addr_reg, fpw` — load `fpw` bytes from memory at
+/// `reg[addr_reg]` into `dst_xmm`. For 4/8 the destination's upper bits are
+/// zeroed (Intel MOVSS/MOVSD mem-reg semantics); 16 fills the register.
+pub const XMM_LOAD: u8 = 0x2F;
+/// `XMM_STORE addr_reg, src_xmm, fpw` — store the low `fpw` bytes of
+/// `src_xmm` to memory at `reg[addr_reg]`.
+pub const XMM_STORE: u8 = 0x30;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +220,14 @@ fn wmask(bytes: u8) -> u64 {
 /// Sign bit for a `bytes`-wide value.
 fn wsign(bytes: u8) -> u64 {
     1u64 << (wbits(bytes) - 1)
+}
+/// Low-`nbytes*8`-bit mask as a u128 (16 bytes → all ones).
+fn xmm_mask128(nbytes: u8) -> u128 {
+    if nbytes >= 16 {
+        u128::MAX
+    } else {
+        (1u128 << (nbytes as u32 * 8)) - 1
+    }
 }
 /// x86 shift-count mask: 6 bits for 64-bit operands, 5 bits otherwise.
 fn cmask(bytes: u8) -> u64 {
@@ -405,6 +426,24 @@ impl Builder {
     }
     pub fn xgetbv_native(&mut self) {
         self.u8(XGETBV);
+    }
+    pub fn xmm_mov_rr(&mut self, dst: u8, src: u8, fpw: u8) {
+        self.u8(XMM_MOV_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(fpw);
+    }
+    pub fn xmm_load(&mut self, dst: u8, addr: Reg, fpw: u8) {
+        self.u8(XMM_LOAD);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(fpw);
+    }
+    pub fn xmm_store(&mut self, addr: Reg, src: u8, fpw: u8) {
+        self.u8(XMM_STORE);
+        self.r(addr);
+        self.u8(src);
+        self.u8(fpw);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -741,6 +780,9 @@ impl Builder {
 #[derive(Debug, Clone, Default)]
 pub struct Vm {
     pub regs: Vec<u64>,
+    /// The 16 XMM registers, each a full 128-bit value. A separate bank from
+    /// the integer `regs` file (FP opcodes address it by a 0..=15 index).
+    pub xmm: Vec<u128>,
     pub mem: HashMap<u64, u8>,
     /// When `true`, `LOAD`/`STORE` hit **real process memory** at the absolute
     /// address (raw pointer access) instead of the sparse `mem` map. This is
@@ -838,6 +880,24 @@ impl<'a> Cursor<'a> {
             Err(VmError::BadWidth(b))
         }
     }
+    /// Read a single-byte XMM register index (0..=15).
+    fn xmm(&mut self) -> Result<u8, VmError> {
+        let b = self.u8()?;
+        if b < 16 {
+            Ok(b)
+        } else {
+            Err(VmError::BadRegister(b as Reg))
+        }
+    }
+    /// Read a floating-point / packed move width byte (4, 8, or 16 bytes).
+    fn fpw(&mut self) -> Result<u8, VmError> {
+        let b = self.u8()?;
+        if matches!(b, 4 | 8 | 16) {
+            Ok(b)
+        } else {
+            Err(VmError::BadWidth(b))
+        }
+    }
 }
 
 impl Vm {
@@ -845,6 +905,7 @@ impl Vm {
     pub fn new(n_regs: usize) -> Self {
         Vm {
             regs: vec![0; n_regs],
+            xmm: vec![0u128; 16],
             mem: HashMap::new(),
             raw_memory: false,
         }
@@ -904,10 +965,58 @@ impl Vm {
         }
     }
 
+    fn get_xmm(&self, x: u8) -> u128 {
+        self.xmm.get(x as usize).copied().unwrap_or(0)
+    }
+    fn set_xmm(&mut self, x: u8, v: u128) {
+        if let Some(slot) = self.xmm.get_mut(x as usize) {
+            *slot = v;
+        }
+    }
+
+    /// Read `nbytes` (1..=16) little-endian bytes from `addr` into a u128.
+    fn load_mem128(&self, addr: u64, nbytes: u8) -> u128 {
+        let mut v = 0u128;
+        for i in 0..nbytes as u64 {
+            let a = addr.wrapping_add(i);
+            let b = if self.raw_memory {
+                // SAFETY: see `load_mem`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    core::ptr::read(a as *const u8)
+                }
+            } else {
+                *self.mem.get(&a).unwrap_or(&0)
+            };
+            v |= (b as u128) << (8 * i);
+        }
+        v
+    }
+
+    /// Write the low `nbytes` (1..=16) little-endian bytes of `val` to `addr`.
+    fn store_mem128(&mut self, addr: u64, nbytes: u8, val: u128) {
+        for i in 0..nbytes as u64 {
+            let a = addr.wrapping_add(i);
+            let byte = (val >> (8 * i)) as u8;
+            if self.raw_memory {
+                // SAFETY: see `load_mem`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    core::ptr::write(a as *mut u8, byte);
+                }
+            } else {
+                self.mem.insert(a, byte);
+            }
+        }
+    }
+
     /// Run `prog` to completion (HALT, end of code, or the step guard).
     pub fn run(&mut self, prog: &Program) -> Result<(), VmError> {
         if self.regs.len() < prog.n_regs {
             self.regs.resize(prog.n_regs, 0);
+        }
+        if self.xmm.len() < 16 {
+            self.xmm.resize(16, 0);
         }
         const MAX_STEPS: u64 = 100_000_000;
         let mut c = Cursor {
@@ -1156,6 +1265,31 @@ impl Vm {
                 }
                 XGETBV => {
                     return Err(VmError::XgetbvNative);
+                }
+                XMM_MOV_RR => {
+                    let (d, s, w) = (c.xmm()?, c.xmm()?, c.fpw()?);
+                    let mask = xmm_mask128(w);
+                    let sval = self.get_xmm(s) & mask;
+                    if w == 16 {
+                        self.set_xmm(d, sval);
+                    } else {
+                        // reg-reg scalar: preserve destination's upper bits.
+                        let cur = self.get_xmm(d);
+                        self.set_xmm(d, (cur & !mask) | sval);
+                    }
+                }
+                XMM_LOAD => {
+                    let (d, addr_reg, w) = (c.xmm()?, c.reg()?, c.fpw()?);
+                    let addr = self.get(addr_reg)?;
+                    let val = self.load_mem128(addr, w);
+                    // mem→reg: upper bits are zeroed for scalar, full for 16.
+                    self.set_xmm(d, val & xmm_mask128(w));
+                }
+                XMM_STORE => {
+                    let (addr_reg, s, w) = (c.reg()?, c.xmm()?, c.fpw()?);
+                    let addr = self.get(addr_reg)?;
+                    let val = self.get_xmm(s);
+                    self.store_mem128(addr, w, val);
                 }
                 BSF => {
                     let dst = c.reg()?;

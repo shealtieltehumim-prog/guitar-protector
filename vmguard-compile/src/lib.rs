@@ -29,7 +29,7 @@ use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
 use vmguard_lift::{
     AluKind, AluSrc, BitCountKind, BitTestKind, Cc, ExtSrc, Gpr, Lifted, MemRef, Op, Operand,
-    RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind, StringKind, UnKind, Width,
+    RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind, StringKind, UnKind, Width, XmmMem,
 };
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
@@ -1526,6 +1526,25 @@ impl Compiler {
             }
             Op::Xgetbv => {
                 self.b.xgetbv_native();
+            }
+            Op::XmmMov { dst, src, width } => {
+                let wbytes = width.bytes();
+                match (dst, src) {
+                    (XmmMem::Xmm(d), XmmMem::Xmm(s)) => {
+                        self.b.xmm_mov_rr(*d, *s, wbytes);
+                    }
+                    (XmmMem::Xmm(d), XmmMem::Mem(m)) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_load(*d, addr, wbytes);
+                    }
+                    (XmmMem::Mem(m), XmmMem::Xmm(s)) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_store(addr, *s, wbytes);
+                    }
+                    (XmmMem::Mem(_), XmmMem::Mem(_)) => {
+                        return Err(CompileError::Unsupported("XMM mem→mem move".into()));
+                    }
+                }
             }
             Op::SignExtendAx { dst_width } => {
                 let sw = match dst_width {

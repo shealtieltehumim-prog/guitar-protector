@@ -1103,6 +1103,68 @@ protect 7.  clippy clean; Windows check passes.
 AGENT_MANDATE 2B.4 are complete. Remaining: 10 (x87 FPU, large), 11
 (SSE/SSE2), 12 (AVX/AVX2, VEX), 13 (AVX-512, if needed).
 
+### Increment 25 — SSE data movement: the XMM register model + moves
+
+First step into the FP/vector categories. **Design decision (logged
+for transparency):** the mandate lists x87 FPU as category 10 before
+SSE, but modern x64 compilers emit SSE2 for virtually all scalar FP
+and never touch x87 (which survives only for 80-bit `long double`).
+So SSE2 is both higher-value and more tractable for real x64 binaries,
+and it is taken first. x87 is deferred (a candidate for VM-exit later,
+per the mandate's "או VM-exit" option).
+
+**The core architectural addition: a real XMM register bank.** Unlike
+CPUID/RDTSC (which VM-exit), SSE moves and (next) arithmetic are fully
+virtualized so the differential harness can verify them bit-exactly.
+Both the reference `Machine` and the bytecode `Vm` gain 16 × 128-bit
+XMM registers (`[u128; 16]` / `Vec<u128>` — a bank separate from the
+integer register file, addressed by a 0..=15 index). The pipeline test
+harness now also seeds and compares XMM state (`compare_once_xmm`);
+the existing `compare_once` checks XMM stays zeroed, so every prior
+test now also proves no integer op touches XMM.
+
+**Lifter:** `XmmWidth` (W32/W64/W128), `XmmMem` (XMM reg or memory),
+and one op — `Op::XmmMov { dst, src, width }` — covering MOVSS, MOVSD
+(the SSE form), MOVAPS, MOVUPS, MOVAPD, MOVUPD, MOVDQA, MOVDQU. Exact
+Intel semantics: W128 copies all 128 bits; scalar reg→reg preserves
+the destination's upper bits; scalar mem→reg zeroes them; reg→mem
+stores the low bits. `xmm_idx()` maps iced XMM registers (rejecting
+XMM16-31 / AVX-512).
+
+**Latent bug fixed:** iced shares `Mnemonic::Movsd` between the string
+MOVSD (opcode A5) and the SSE scalar MOVSD (F2 0F 10). The existing
+string-op dispatch would have mis-lifted SSE MOVSD; a new
+`is_sse_move()` check now runs first and routes the XMM-operand form
+to `lift_sse_move()`, leaving the string form (operand kinds
+MemoryESRDI/MemorySegRSI, no XMM register) to the string path.
+
+**VM:** three new opcodes — `XMM_MOV_RR` (0x2E), `XMM_LOAD` (0x2F),
+`XMM_STORE` (0x30) — plus the XMM bank, with a 16-byte-capable
+`load_mem128`/`store_mem128` honoring the existing `raw_memory` mode.
+
+**Compiler:** `Op::XmmMov` lowers to the matching opcode; memory forms
+reuse the existing `effective_addr()` (so SIB/RIP-relative addressing
+composes for free).
+
+**Tests:** 9 new pipeline tests (MOVSD/MOVSS × reg-reg/load/store,
+MOVAPS reg-reg + load/store, and a reg-reg sweep over MOVUPS/MOVAPD/
+MOVUPD/MOVDQA/MOVDQU), seeding randomized 128-bit XMM state and
+bit-exactly verifying the preserve-upper / zero-upper / full-copy
+rules.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 80 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Known gap (same shape as the GPR boundary):** the embedded runtime's
+enter/exit stub does not yet transfer XMM state across the native
+boundary — tracked with the existing GPR state-transfer work, and not
+a VM-semantics correctness issue (which is what the differential tests
+cover).
+
+**Next:** SSE2 scalar arithmetic — ADDSD/SUBSD/MULSD/DIVSD and the SS
+variants (needs new FP-arithmetic VM opcodes that interpret register
+bits as f64/f32).
+
 ---
 
 # Roadmap, honestly

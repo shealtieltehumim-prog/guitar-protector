@@ -86,7 +86,6 @@ fn run_case(case: &Case, trials: usize, seed: u64) {
 
 /// Run one `(gpr, flags, memory)` state through both the lifter `Machine` and
 /// the compiled VM bytecode and assert their final states agree.
-#[allow(clippy::needless_range_loop)]
 fn compare_once(
     name: &str,
     trial: usize,
@@ -96,9 +95,41 @@ fn compare_once(
     flags: [bool; 6],
     seed: Option<&[u8]>,
 ) {
+    compare_inner(name, trial, lifted, prog, gpr, flags, [0u128; 16], seed);
+}
+
+/// Like [`compare_once`], but also seeds the 16 XMM registers and checks
+/// their final state — for the SSE/FP ops.
+#[allow(clippy::too_many_arguments)]
+fn compare_once_xmm(
+    name: &str,
+    trial: usize,
+    lifted: &vmguard_lift::Lifted,
+    prog: &vm_core::x64vm::Program,
+    gpr: [u64; 16],
+    flags: [bool; 6],
+    xmm: [u128; 16],
+    seed: Option<&[u8]>,
+) {
+    compare_inner(name, trial, lifted, prog, gpr, flags, xmm, seed);
+}
+
+#[allow(clippy::needless_range_loop)]
+#[allow(clippy::too_many_arguments)]
+fn compare_inner(
+    name: &str,
+    trial: usize,
+    lifted: &vmguard_lift::Lifted,
+    prog: &vm_core::x64vm::Program,
+    gpr: [u64; 16],
+    flags: [bool; 6],
+    xmm: [u128; 16],
+    seed: Option<&[u8]>,
+) {
     // --- reference: lifter Machine ---
     let mut m = Machine::new();
     m.gpr = gpr;
+    m.xmm = xmm;
     m.cf = flags[0];
     m.pf = flags[1];
     m.af = flags[2];
@@ -115,6 +146,7 @@ fn compare_once(
     for i in 0..16 {
         vm.regs[gpr_reg(i) as usize] = gpr[i];
     }
+    vm.xmm[..16].copy_from_slice(&xmm);
     let fr = flag_regs();
     for (k, &reg) in fr.iter().enumerate() {
         vm.regs[reg as usize] = flags[k] as u64;
@@ -132,6 +164,13 @@ fn compare_once(
             vm.regs[gpr_reg(i) as usize], m.gpr[i],
             "case `{name}` trial {trial}: GPR r{i} mismatch\n  vm     ={:#018x}\n  machine={:#018x}",
             vm.regs[gpr_reg(i) as usize], m.gpr[i]
+        );
+    }
+    for i in 0..16 {
+        assert_eq!(
+            vm.xmm[i], m.xmm[i],
+            "case `{name}` trial {trial}: XMM{i} mismatch\n  vm     ={:#034x}\n  machine={:#034x}",
+            vm.xmm[i], m.xmm[i]
         );
     }
     let mref = [m.cf, m.pf, m.af, m.zf, m.sf, m.of];
@@ -2408,5 +2447,195 @@ fn repne_scasb() {
             seed[0x200 + i as usize] = if i == 8 { 0x5A } else { i + 1 };
         }
         compare_once("repne_scasb", trial, &lifted, &prog, gpr, flags, Some(&seed));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SSE/scalar-FP data moves (MOVSS/MOVSD + MOVAPS/MOVUPS/MOVAPD/MOVUPD/
+// MOVDQA/MOVDQU). Semantics are verified bit-exactly against the Machine.
+// ---------------------------------------------------------------------------
+
+fn rand_xmm(rng: &mut Rng) -> [u128; 16] {
+    let mut x = [0u128; 16];
+    for v in x.iter_mut() {
+        *v = ((rng.next() as u128) << 64) | rng.next() as u128;
+    }
+    x
+}
+
+#[test]
+fn movsd_rr_preserves_upper() {
+    // movsd xmm0, xmm1 — copy low 64 bits, preserve upper 64 of xmm0.
+    let bytes = asm(|a| a.movsd_2(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "MOVSD rr should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile movsd rr");
+
+    let mut rng = Rng(0x55E0_0001);
+    for trial in 0..100 {
+        let gpr = [0u64; 16];
+        let xmm = rand_xmm(&mut rng);
+        compare_once_xmm("movsd_rr", trial, &lifted, &prog, gpr, [false; 6], xmm, None);
+    }
+}
+
+#[test]
+fn movsd_load_zeroes_upper() {
+    // movsd xmm0, [rax] — load 8 bytes, zero upper 64 of xmm0.
+    let bytes = asm(|a| a.movsd_2(xmm0, qword_ptr(rax)).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "MOVSD load should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile movsd load");
+
+    let mut rng = Rng(0x55E0_0002);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x40;
+        let xmm = rand_xmm(&mut rng);
+        let mut seed = vec![0u8; 0x60];
+        for i in 0..8 {
+            seed[0x40 + i] = (rng.next() & 0xFF) as u8;
+        }
+        compare_once_xmm("movsd_load", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
+    }
+}
+
+#[test]
+fn movsd_store() {
+    // movsd [rax], xmm0 — store low 64 bits.
+    let bytes = asm(|a| a.movsd_2(qword_ptr(rax), xmm0).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "MOVSD store should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile movsd store");
+
+    let mut rng = Rng(0x55E0_0003);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x80;
+        let xmm = rand_xmm(&mut rng);
+        let seed = vec![0u8; 0xA0];
+        compare_once_xmm("movsd_store", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
+    }
+}
+
+#[test]
+fn movss_rr_preserves_upper() {
+    // movss xmm2, xmm3 — copy low 32 bits, preserve upper 96 of xmm2.
+    let bytes = asm(|a| a.movss(xmm2, xmm3).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "MOVSS rr should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile movss rr");
+
+    let mut rng = Rng(0x55E0_0004);
+    for trial in 0..100 {
+        let gpr = [0u64; 16];
+        let xmm = rand_xmm(&mut rng);
+        compare_once_xmm("movss_rr", trial, &lifted, &prog, gpr, [false; 6], xmm, None);
+    }
+}
+
+#[test]
+fn movss_load_zeroes_upper() {
+    // movss xmm0, [rax] — load 4 bytes, zero upper 96 of xmm0.
+    let bytes = asm(|a| a.movss(xmm0, dword_ptr(rax)).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "MOVSS load should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile movss load");
+
+    let mut rng = Rng(0x55E0_0005);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x40;
+        let xmm = rand_xmm(&mut rng);
+        let mut seed = vec![0u8; 0x60];
+        for i in 0..4 {
+            seed[0x40 + i] = (rng.next() & 0xFF) as u8;
+        }
+        compare_once_xmm("movss_load", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
+    }
+}
+
+#[test]
+fn movss_store() {
+    // movss [rax], xmm0 — store low 32 bits.
+    let bytes = asm(|a| a.movss(dword_ptr(rax), xmm0).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "MOVSS store should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile movss store");
+
+    let mut rng = Rng(0x55E0_0006);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x80;
+        let xmm = rand_xmm(&mut rng);
+        let seed = vec![0u8; 0xA0];
+        compare_once_xmm("movss_store", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
+    }
+}
+
+#[test]
+fn movaps_rr_full_copy() {
+    // movaps xmm0, xmm1 — copy all 128 bits.
+    let bytes = asm(|a| a.movaps(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "MOVAPS rr should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile movaps rr");
+
+    let mut rng = Rng(0x55E0_0007);
+    for trial in 0..100 {
+        let gpr = [0u64; 16];
+        let xmm = rand_xmm(&mut rng);
+        compare_once_xmm("movaps_rr", trial, &lifted, &prog, gpr, [false; 6], xmm, None);
+    }
+}
+
+#[test]
+fn movaps_load_store() {
+    // movaps xmm0, [rax] (load 128) and movaps [rax], xmm0 (store 128).
+    let load = asm(|a| a.movaps(xmm0, xmmword_ptr(rax)).map(|_| ()));
+    let store = asm(|a| a.movaps(xmmword_ptr(rax), xmm0).map(|_| ()));
+    let lifted_l = lift(&load, 0x1000);
+    let lifted_s = lift(&store, 0x1000);
+    assert!(lifted_l.fully_supported, "MOVAPS load should lift: {:?}", lifted_l.ops);
+    assert!(lifted_s.fully_supported, "MOVAPS store should lift: {:?}", lifted_s.ops);
+    let prog_l = compile(&lifted_l).expect("compile movaps load");
+    let prog_s = compile(&lifted_s).expect("compile movaps store");
+
+    let mut rng = Rng(0x55E0_0008);
+    for trial in 0..100 {
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x100;
+        let xmm = rand_xmm(&mut rng);
+        let mut seed = vec![0u8; 0x120];
+        for i in 0..16 {
+            seed[0x100 + i] = (rng.next() & 0xFF) as u8;
+        }
+        compare_once_xmm("movaps_load", trial, &lifted_l, &prog_l, gpr, [false; 6], xmm, Some(&seed));
+        compare_once_xmm("movaps_store", trial, &lifted_s, &prog_s, gpr, [false; 6], xmm, Some(&seed));
+    }
+}
+
+#[test]
+fn movups_movapd_movupd_movdqa_movdqu_rr() {
+    // All five remaining 128-bit reg-reg moves must lift and copy all 128 bits.
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("movups", |a| a.movups(xmm0, xmm1).map(|_| ())),
+        ("movapd", |a| a.movapd(xmm0, xmm1).map(|_| ())),
+        ("movupd", |a| a.movupd(xmm0, xmm1).map(|_| ())),
+        ("movdqa", |a| a.movdqa(xmm0, xmm1).map(|_| ())),
+        ("movdqu", |a| a.movdqu(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} rr should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x55E0_0100 + name.len() as u64);
+        for trial in 0..50 {
+            let gpr = [0u64; 16];
+            let xmm = rand_xmm(&mut rng);
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], xmm, None);
+        }
     }
 }
