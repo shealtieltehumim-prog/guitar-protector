@@ -4177,6 +4177,66 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn pmovx_ground_truth() {
+    // PMOVZXBW: low 8 bytes of src -> 8 zero-extended words.
+    // src low bytes = 0x80,0x01,0xFF,... -> words 0x0080,0x0001,0x00FF,...
+    let b = asm(|a| a.pmovzxbw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pmovzxbw should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_00FF_0180u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF_FFFF, 0x00FF_0001_0080, "pmovzxbw words");
+
+    // PMOVSXBW: same input, sign-extended. 0x80->0xFF80, 0x01->0x0001, 0xFF->0xFFFF.
+    let b = asm(|a| a.pmovsxbw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_00FF_0180u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF_FFFF, 0xFFFF_0001_FF80, "pmovsxbw words");
+
+    // PMOVSXDQ: low 2 dwords -> 2 sign-extended qwords. 0xFFFF_FFFF(-1)->-1; 0x02->2.
+    let b = asm(|a| a.pmovsxdq(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0002_FFFF_FFFFu128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0x0000_0000_0000_0002_FFFF_FFFF_FFFF_FFFFu128, "pmovsxdq qwords");
+}
+
+#[test]
+fn pmovx_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pmovsxbw", |a| a.pmovsxbw(xmm0, xmm1).map(|_| ())),
+        ("pmovsxbd", |a| a.pmovsxbd(xmm0, xmm1).map(|_| ())),
+        ("pmovsxbq", |a| a.pmovsxbq(xmm0, xmm1).map(|_| ())),
+        ("pmovsxwd", |a| a.pmovsxwd(xmm0, xmm1).map(|_| ())),
+        ("pmovsxwq", |a| a.pmovsxwq(xmm0, xmm1).map(|_| ())),
+        ("pmovsxdq", |a| a.pmovsxdq(xmm0, xmm1).map(|_| ())),
+        ("pmovzxbw", |a| a.pmovzxbw(xmm0, xmm1).map(|_| ())),
+        ("pmovzxbd", |a| a.pmovzxbd(xmm0, xmm1).map(|_| ())),
+        ("pmovzxbq", |a| a.pmovzxbq(xmm0, xmm1).map(|_| ())),
+        ("pmovzxwd", |a| a.pmovzxwd(xmm0, xmm1).map(|_| ())),
+        ("pmovzxwq", |a| a.pmovzxwq(xmm0, xmm1).map(|_| ())),
+        ("pmovzxdq", |a| a.pmovzxdq(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 7));
+        for trial in 0..40 {
+            let mut xmm = [0u128; 16];
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn palignr_ground_truth() {
     // PALIGNR xmm0, xmm1, imm: concat (xmm0 high : xmm1 low), >> imm bytes, low 16.
     // shift=4: result byte j = byte (j+4) of (xmm1 low ++ xmm0 high).

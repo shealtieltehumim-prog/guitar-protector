@@ -680,6 +680,10 @@ pub enum Op {
     /// `dst`. Bytes shifted in past the top are zero. `src` is an XMM reg or
     /// m128.
     XmmAlignr { dst: u8, src: XmmMem, shift: u8 },
+    /// PMOVSX*/PMOVZX* — packed widen: take the low `16/dst_bytes` elements
+    /// of `src` (each `src_bytes` wide) and sign- or zero-extend each to
+    /// `dst_bytes`. Register source only. Covers all 12 SSE4.1 variants.
+    XmmPackedWiden { dst: u8, src: u8, src_bytes: u8, dst_bytes: u8, signed: bool },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1202,6 +1206,12 @@ fn is_sse(instr: &Instruction) -> bool {
         Pshufb => true,
         Pabsb | Pabsw | Pabsd => true,
         Palignr => true,
+        Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq => {
+            instr.op_register(1).is_xmm()
+        }
+        Pmovzxbw | Pmovzxbd | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq => {
+            instr.op_register(1).is_xmm()
+        }
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
@@ -1516,6 +1526,33 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             let shift = instr.immediate8();
             return Op::XmmAlignr { dst, src, shift };
+        }
+        Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq | Pmovzxbw | Pmovzxbd
+        | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq => {
+            let signed = matches!(
+                instr.mnemonic(),
+                Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq
+            );
+            let (src_bytes, dst_bytes) = match instr.mnemonic() {
+                Pmovsxbw | Pmovzxbw => (1u8, 2u8),
+                Pmovsxbd | Pmovzxbd => (1, 4),
+                Pmovsxbq | Pmovzxbq => (1, 8),
+                Pmovsxwd | Pmovzxwd => (2, 4),
+                Pmovsxwq | Pmovzxwq => (2, 8),
+                _ => (4, 8), // Pmovsxdq | Pmovzxdq
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            return Op::XmmPackedWiden { dst, src, src_bytes, dst_bytes, signed };
         }
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
             let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
@@ -2727,6 +2764,10 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = palignr(d, s, *shift);
                 }
+                Op::XmmPackedWiden { dst, src, src_bytes, dst_bytes, signed } => {
+                    let v = self.xmm[*src as usize];
+                    self.xmm[*dst as usize] = packed_widen(v, *src_bytes, *dst_bytes, *signed);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3569,6 +3610,30 @@ fn palignr(dst: u128, src: u128, shift: u8) -> u128 {
             0
         };
         out |= byte << (j * 8);
+    }
+    out
+}
+
+/// PMOVSX*/PMOVZX* — widen the low `16/dst_bytes` elements of `v` (each
+/// `src_bytes` wide) to `dst_bytes`, sign- or zero-extending. Mirrored in
+/// vm-core.
+fn packed_widen(v: u128, src_bytes: u8, dst_bytes: u8, signed: bool) -> u128 {
+    let sbits = src_bytes as u32 * 8;
+    let dbits = dst_bytes as u32 * 8;
+    let smask: u128 = (1u128 << sbits) - 1;
+    let dmask: u128 = if dbits == 128 { u128::MAX } else { (1u128 << dbits) - 1 };
+    let sign_bit = 1u128 << (sbits - 1);
+    let elems = 16 / dst_bytes as u32;
+    let mut out = 0u128;
+    for i in 0..elems {
+        let e = (v >> (i * sbits)) & smask;
+        let ext = if signed && e & sign_bit != 0 {
+            // Sign-extend: fill the high bits above the source width.
+            (e | !smask) & dmask
+        } else {
+            e
+        };
+        out |= (ext & dmask) << (i * dbits);
     }
     out
 }

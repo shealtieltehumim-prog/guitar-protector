@@ -326,6 +326,9 @@ pub const XMM_PABS_RM: u8 = 0x61;
 pub const XMM_PALIGNR_RR: u8 = 0x62;
 /// `XMM_PALIGNR_RM dst_xmm, addr_reg, shift` — same, src from memory.
 pub const XMM_PALIGNR_RM: u8 = 0x63;
+/// `XMM_PMOVX_RR dst_xmm, src_xmm, src_bytes, dst_bytes, signed` — packed
+/// widen (PMOVSX*/PMOVZX*): widen the low `16/dst_bytes` elements of src.
+pub const XMM_PMOVX_RR: u8 = 0x64;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -648,6 +651,25 @@ fn palignr(dst: u128, src: u128, shift: u8) -> u128 {
             0
         };
         out |= byte << (j * 8);
+    }
+    out
+}
+
+/// PMOVSX*/PMOVZX* — widen the low `16/dst_bytes` elements of `v` (each
+/// `src_bytes` wide) to `dst_bytes`, sign- or zero-extending. Mirrors the
+/// lifter.
+fn packed_widen(v: u128, src_bytes: u8, dst_bytes: u8, signed: bool) -> u128 {
+    let sbits = src_bytes as u32 * 8;
+    let dbits = dst_bytes as u32 * 8;
+    let smask: u128 = (1u128 << sbits) - 1;
+    let dmask: u128 = if dbits == 128 { u128::MAX } else { (1u128 << dbits) - 1 };
+    let sign_bit = 1u128 << (sbits - 1);
+    let elems = 16 / dst_bytes as u32;
+    let mut out = 0u128;
+    for i in 0..elems {
+        let e = (v >> (i * sbits)) & smask;
+        let ext = if signed && e & sign_bit != 0 { (e | !smask) & dmask } else { e };
+        out |= (ext & dmask) << (i * dbits);
     }
     out
 }
@@ -1450,6 +1472,14 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(shift);
+    }
+    pub fn xmm_pmovx_rr(&mut self, dst: u8, src: u8, src_bytes: u8, dst_bytes: u8, signed: bool) {
+        self.u8(XMM_PMOVX_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(src_bytes);
+        self.u8(dst_bytes);
+        self.u8(signed as u8);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -2692,6 +2722,11 @@ impl Vm {
                     let dv = self.get_xmm(d);
                     let sv = self.load_mem128(addr, 16);
                     self.set_xmm(d, palignr(dv, sv, shift));
+                }
+                XMM_PMOVX_RR => {
+                    let (d, s, sb, db, sg) = (c.xmm()?, c.xmm()?, c.u8()?, c.u8()?, c.u8()?);
+                    let v = self.get_xmm(s);
+                    self.set_xmm(d, packed_widen(v, sb, db, sg != 0));
                 }
                 BSF => {
                     let dst = c.reg()?;

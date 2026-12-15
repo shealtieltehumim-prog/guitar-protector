@@ -1855,6 +1855,29 @@ protect 8.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 53 — packed widen (PMOVSX*/PMOVZX*, SSE4.1)
+
+`Op::XmmPackedWiden { dst, src, src_bytes, dst_bytes, signed }` — takes
+the low `16/dst_bytes` elements of `src` (each `src_bytes` wide) and
+sign- or zero-extends each to `dst_bytes`. One general op + helper
+covers all 12 SSE4.1 variants (BW/BD/BQ/WD/WQ/DQ × sign/zero). These are
+the staple widening moves that modern auto-vectorized loops emit
+constantly. Register source only for now — the memory forms read a
+sub-16-byte operand (8/4/2 bytes), which the current 16-byte load path
+would over-read, so those are left `unsupported` rather than lifted
+wrongly. VM: `XMM_PMOVX_RR` (0x64); shared `packed_widen` helper.
+
+**Tests:** 2 new pipeline tests (149 total). `pmovx_ground_truth`
+contrasts zero- vs sign-extension on the same bytes (`0x80` →
+`0x0080` zero / `0xFF80` sign) and checks the DQ widening with a
+negative dword; `pmovx_pipeline_agreement` sweeps all 12 variants over
+random inputs seeded into the read operand `xmm1`.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 149 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

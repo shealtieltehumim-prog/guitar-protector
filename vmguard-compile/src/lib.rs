@@ -1745,6 +1745,9 @@ impl Compiler {
                     self.b.xmm_palignr_rm(*dst, addr, *shift);
                 }
             },
+            Op::XmmPackedWiden { dst, src, src_bytes, dst_bytes, signed } => {
+                self.b.xmm_pmovx_rr(*dst, *src, *src_bytes, *dst_bytes, *signed);
+            }
             Op::XmmMoveMask { dst, src, kind } => {
                 let k = match kind {
                     MaskKind::Byte => 0,
