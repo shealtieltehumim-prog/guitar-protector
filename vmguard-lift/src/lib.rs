@@ -1231,7 +1231,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq => true,
         Paddsb | Paddsw | Paddusb | Paddusw | Psubsb | Psubsw | Psubusb | Psubusw => true,
         Pmullw | Pmulld | Pmulhw | Pmulhuw => true,
-        Packsswb | Packssdw | Packuswb => true,
+        Packsswb | Packssdw | Packuswb | Packusdw => true,
         Pminub | Pmaxub | Pminsw | Pmaxsw => true,
         Pminsb | Pmaxsb | Pminuw | Pmaxuw | Pminsd | Pmaxsd | Pminud | Pmaxud => true,
         Pavgb | Pavgw => true,
@@ -1447,10 +1447,10 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             return Op::XmmPackedMul { kind, dst, src };
         }
-        Packsswb | Packssdw | Packuswb => {
+        Packsswb | Packssdw | Packuswb | Packusdw => {
             let signed_out = matches!(instr.mnemonic(), Packsswb | Packssdw);
             let src_bits: u8 = match instr.mnemonic() {
-                Packssdw => 32,
+                Packssdw | Packusdw => 32,
                 _ => 16, // Packsswb | Packuswb
             };
             let dst = match xmm_operand(instr, 0) {

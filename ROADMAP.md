@@ -2143,6 +2143,24 @@ protect 11.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 64 — pack dword→unsigned-word (PACKUSDW, SSE4.1)
+
+Completes the PACK family (inc44 did PACKSSWB/PACKSSDW/PACKUSWB) with
+the SSE4.1 PACKUSDW: narrow signed 32-bit lanes to **unsigned** 16-bit
+words with `[0, 65535]` saturation. Pure-frontend addition — the
+existing `Op::XmmPack` and `packed_pack` helper already handle
+`src_bits = 32` with `signed_out = false`, so only the mnemonic is wired
+into `is_sse`/`lift_sse`; no VM opcode, compiler arm or helper changes.
+
+**Tests:** 2 new pipeline tests (169 total). `packusdw_ground_truth`
+pins the unsigned saturation both ways (`0x0001_0000`→`0xFFFF`,
+`-1`→`0`); `packusdw_pipeline_agreement` sweeps random inputs.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 169 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

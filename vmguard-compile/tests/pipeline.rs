@@ -4177,6 +4177,38 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn packusdw_ground_truth() {
+    // PACKUSDW: signed dwords -> unsigned words, clamp to [0, 65535].
+    // dst dwords (low->high): 0x0001_0000(65536->65535), 0xFFFF_FFFF(-1->0),
+    //                         0x0000_1234(0x1234), 0x0001_0001(65537->65535).
+    let b = asm(|a| a.packusdw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "packusdw should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0001_0001_0000_1234_FFFF_FFFF_0001_0000u128;
+    m.xmm[1] = 0;
+    assert!(m.run(&l.ops));
+    // low 4 words from dst: [0xFFFF, 0x0000, 0x1234, 0xFFFF]; high 4 from src(0).
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_1234_0000_FFFF, "packusdw low words");
+    assert_eq!(m.xmm[0] >> 64, 0, "packusdw high (src=0)");
+}
+
+#[test]
+fn packusdw_pipeline_agreement() {
+    let bytes = asm(|a| a.packusdw(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "packusdw should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile packusdw: {e:?}"));
+    let mut rng = Rng(0x3000_0D01u64 ^ 0x7573_6477u64);
+    for trial in 0..80 {
+        let mut xmm = [0u128; 16];
+        xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        compare_once_xmm("packusdw", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+    }
+}
+
+#[test]
 fn blendvar_ground_truth() {
     // PBLENDVB xmm1, xmm2 with implicit mask XMM0: per byte, mask MSB picks src.
     let b = asm(|a| a.pblendvb(xmm1, xmm2).map(|_| ()));
