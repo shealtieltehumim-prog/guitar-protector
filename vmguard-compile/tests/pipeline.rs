@@ -4619,6 +4619,30 @@ fn phaddsub_ground_truth() {
 }
 
 #[test]
+fn phaddsubsw_ground_truth() {
+    // PHADDSW: saturating signed-word horizontal add. 0x7000 + 0x7000 = 0xE000
+    // (57344) saturates to +32767 = 0x7FFF.
+    let b = asm(|a| a.phaddsw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "phaddsw should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    // dst word pair 0 = [0x7000, 0x7000]; rest 0.
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_7000_7000u128;
+    m.xmm[1] = 0;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x7FFF, "phaddsw saturates to +32767");
+
+    // PHSUBSW: 0x8000(-32768) - 0x0001(1) = -32769 saturates to -32768 = 0x8000.
+    let b = asm(|a| a.phsubsw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0001_8000u128; // pair0 = [0x8000, 0x0001]
+    m.xmm[1] = 0;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x8000, "phsubsw saturates to -32768");
+}
+
+#[test]
 fn phaddsub_pipeline_agreement() {
     type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
     let variants: &[(&str, Build)] = &[
@@ -4626,6 +4650,8 @@ fn phaddsub_pipeline_agreement() {
         ("phaddd", |a| a.phaddd(xmm0, xmm1).map(|_| ())),
         ("phsubw", |a| a.phsubw(xmm0, xmm1).map(|_| ())),
         ("phsubd", |a| a.phsubd(xmm0, xmm1).map(|_| ())),
+        ("phaddsw", |a| a.phaddsw(xmm0, xmm1).map(|_| ())),
+        ("phsubsw", |a| a.phsubsw(xmm0, xmm1).map(|_| ())),
     ];
     for (name, build) in variants {
         let bytes = asm(*build);

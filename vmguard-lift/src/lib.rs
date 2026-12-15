@@ -693,11 +693,13 @@ pub enum Op {
     /// PTEST — set ZF = `(dst & src) == 0` and CF = `(src & !dst) == 0` over
     /// all 128 bits; OF/AF/PF/SF are cleared. Register source only.
     XmmPtest { dst: u8, src: u8 },
-    /// PHADDW/PHADDD/PHSUBW/PHSUBD — horizontal add/subtract of adjacent
-    /// lane pairs over `lane_bytes` (2 or 4) lanes: the low half of the
-    /// result comes from `dst`'s pairs, the high half from `src`'s. Wrapping
-    /// (non-saturating). `src` is an XMM reg or m128.
-    XmmHAddSub { sub: bool, lane_bytes: u8, dst: u8, src: XmmMem },
+    /// PHADDW/PHADDD/PHSUBW/PHSUBD (and the saturating PHADDSW/PHSUBSW) —
+    /// horizontal add/subtract of adjacent lane pairs over `lane_bytes`
+    /// (2 or 4) lanes: the low half of the result comes from `dst`'s pairs,
+    /// the high half from `src`'s. `sat` selects signed-word saturation
+    /// (only valid for `lane_bytes == 2`); otherwise the result wraps. `src`
+    /// is an XMM reg or m128.
+    XmmHAddSub { sub: bool, sat: bool, lane_bytes: u8, dst: u8, src: XmmMem },
     /// PSIGNB/PSIGNW/PSIGND — per `lane_bytes` (1/2/4) lane: negate the `dst`
     /// lane if the `src` lane is negative, zero it if `src` is zero, else
     /// leave it. `src` is an XMM reg or m128.
@@ -1262,7 +1264,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pcmpeqq | Pcmpgtq => true,
         Ptest => instr.op_kind(1) == OpKind::Register,
-        Phaddw | Phaddd | Phsubw | Phsubd => true,
+        Phaddw | Phaddd | Phsubw | Phsubd | Phaddsw | Phsubsw => true,
         Psignb | Psignw | Psignd => true,
         Pmaddubsw => true,
         Pmulhrsw => true,
@@ -1687,9 +1689,11 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             return Op::XmmPtest { dst, src };
         }
-        Phaddw | Phaddd | Phsubw | Phsubd => {
-            let sub = matches!(instr.mnemonic(), Phsubw | Phsubd);
-            let lane_bytes = if matches!(instr.mnemonic(), Phaddw | Phsubw) { 2 } else { 4 };
+        Phaddw | Phaddd | Phsubw | Phsubd | Phaddsw | Phsubsw => {
+            let sub = matches!(instr.mnemonic(), Phsubw | Phsubd | Phsubsw);
+            let sat = matches!(instr.mnemonic(), Phaddsw | Phsubsw);
+            // PHADDSW/PHSUBSW are word-only; the others pick width by suffix.
+            let lane_bytes = if matches!(instr.mnemonic(), Phaddd | Phsubd) { 4 } else { 2 };
             let dst = match xmm_operand(instr, 0) {
                 Some(XmmMem::Xmm(d)) => d,
                 _ => return unsupported(instr),
@@ -1698,7 +1702,7 @@ fn lift_sse(instr: &Instruction) -> Op {
                 Some(x) => x,
                 None => return unsupported(instr),
             };
-            return Op::XmmHAddSub { sub, lane_bytes, dst, src };
+            return Op::XmmHAddSub { sub, sat, lane_bytes, dst, src };
         }
         Psignb | Psignw | Psignd => {
             let lane_bytes = match instr.mnemonic() {
@@ -3023,13 +3027,13 @@ impl Machine {
                     self.pf = false;
                     self.af = false;
                 }
-                Op::XmmHAddSub { sub, lane_bytes, dst, src } => {
+                Op::XmmHAddSub { sub, sat, lane_bytes, dst, src } => {
                     let d = self.xmm[*dst as usize];
                     let s = match src {
                         XmmMem::Xmm(r) => self.xmm[*r as usize],
                         XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
                     };
-                    self.xmm[*dst as usize] = packed_haddsub(d, s, *sub, *lane_bytes);
+                    self.xmm[*dst as usize] = packed_haddsub(d, s, *sub, *sat, *lane_bytes);
                 }
                 Op::XmmPackedSign { lane_bytes, dst, src } => {
                     let d = self.xmm[*dst as usize];
@@ -3908,17 +3912,29 @@ fn shuffle_pshufb(data: u128, ctrl: u128) -> u128 {
 /// `lane_bytes` (2 or 4) lanes. The low half of the result is `d`'s pairs,
 /// the high half is `s`'s. Wrapping within the lane width. Mirrored in
 /// vm-core.
-fn packed_haddsub(d: u128, s: u128, sub: bool, lane_bytes: u8) -> u128 {
+fn packed_haddsub(d: u128, s: u128, sub: bool, sat: bool, lane_bytes: u8) -> u128 {
     let bits = lane_bytes as u32 * 8;
     let lane_mask: u128 = (1u128 << bits) - 1;
     let lanes_per = 16 / lane_bytes as u32; // lanes in one 128-bit reg
+    let sign_bit = 1u128 << (bits - 1);
+    let sx = |v: u128| -> i64 {
+        if v & sign_bit != 0 { (v | !lane_mask) as i64 } else { v as i64 }
+    };
     let mut out = 0u128;
     let mut out_idx = 0u32;
     for reg in [d, s] {
         for pair in 0..(lanes_per / 2) {
             let lo = (reg >> (2 * pair * bits)) & lane_mask;
             let hi = (reg >> ((2 * pair + 1) * bits)) & lane_mask;
-            let v = if sub { lo.wrapping_sub(hi) } else { lo.wrapping_add(hi) } & lane_mask;
+            let v = if sat {
+                // Signed-word saturating add/sub (PHADDSW/PHSUBSW).
+                let r = if sub { sx(lo) - sx(hi) } else { sx(lo) + sx(hi) };
+                (r.clamp(i16::MIN as i64, i16::MAX as i64) as u128) & lane_mask
+            } else if sub {
+                lo.wrapping_sub(hi) & lane_mask
+            } else {
+                lo.wrapping_add(hi) & lane_mask
+            };
             out |= v << (out_idx * bits);
             out_idx += 1;
         }

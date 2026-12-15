@@ -674,16 +674,28 @@ fn shuffle_pshufb(data: u128, ctrl: u128) -> u128 {
 /// `flags` bit0 = subtract. Wrapping. Mirrors the lifter.
 fn packed_haddsub(d: u128, s: u128, flags: u8, lane_bytes: u8) -> u128 {
     let sub = flags & 1 != 0;
+    let sat = flags & 2 != 0; // PHADDSW/PHSUBSW (word-only)
     let bits = lane_bytes as u32 * 8;
     let lane_mask: u128 = (1u128 << bits) - 1;
     let lanes_per = 16 / lane_bytes as u32;
+    let sign_bit = 1u128 << (bits - 1);
+    let sx = |v: u128| -> i64 {
+        if v & sign_bit != 0 { (v | !lane_mask) as i64 } else { v as i64 }
+    };
     let mut out = 0u128;
     let mut out_idx = 0u32;
     for reg in [d, s] {
         for pair in 0..(lanes_per / 2) {
             let lo = (reg >> (2 * pair * bits)) & lane_mask;
             let hi = (reg >> ((2 * pair + 1) * bits)) & lane_mask;
-            let v = if sub { lo.wrapping_sub(hi) } else { lo.wrapping_add(hi) } & lane_mask;
+            let v = if sat {
+                let r = if sub { sx(lo) - sx(hi) } else { sx(lo) + sx(hi) };
+                (r.clamp(i16::MIN as i64, i16::MAX as i64) as u128) & lane_mask
+            } else if sub {
+                lo.wrapping_sub(hi) & lane_mask
+            } else {
+                lo.wrapping_add(hi) & lane_mask
+            };
             out |= v << (out_idx * bits);
             out_idx += 1;
         }

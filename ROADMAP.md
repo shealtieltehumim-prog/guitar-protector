@@ -2214,6 +2214,26 @@ and the next large coverage step is AVX (VEX-encoded, 3-operand, and the
 
 ---
 
+### Increment 67 — saturating horizontal add/sub (PHADDSW/PHSUBSW, SSSE3)
+
+Completes the horizontal add/sub family (inc58) with the signed-word
+**saturating** variants. `Op::XmmHAddSub` gained a `sat` flag: when set
+(word lanes only), each pairwise sum/difference is computed in `i64`,
+clamped to `[-32768, 32767]`, and written back — otherwise it wraps as
+before. The existing PHADDW/D and PHSUBW/D keep `sat = false`, so this
+is a backward-compatible extension of the one op. VM: the
+`XMM_HADDSUB_*` flags byte gains bit1 = saturate; `packed_haddsub`
+decodes it. `src` is an XMM reg or m128.
+
+**Tests:** 1 new ground-truth test (`phaddsubsw_ground_truth`:
+`0x7000+0x7000 → +32767`, `0x8000-1 → -32768`) and PHADDSW/PHSUBSW added
+to `phaddsub_pipeline_agreement` (174 pipeline total).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 174 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

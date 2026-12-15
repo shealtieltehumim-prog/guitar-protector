@@ -1757,8 +1757,8 @@ impl Compiler {
                 self.b.xmm_extract(tmp, *src, *elem_bytes, *index);
                 self.write_gpr(*dst, dst.width, tmp);
             }
-            Op::XmmHAddSub { sub, lane_bytes, dst, src } => {
-                let flags = *sub as u8;
+            Op::XmmHAddSub { sub, sat, lane_bytes, dst, src } => {
+                let flags = (*sub as u8) | ((*sat as u8) << 1);
                 match src {
                     XmmMem::Xmm(s) => self.b.xmm_haddsub_rr(*dst, *s, flags, *lane_bytes),
                     XmmMem::Mem(m) => {
