@@ -4177,6 +4177,39 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn psadbw_ground_truth() {
+    // PSADBW: low qword = sum of |a[i]-b[i]| over bytes 0..8, in its low word.
+    // a low = all 0xFF, b low = all 0x00 -> 8*255 = 2040 = 0x7F8.
+    let b = asm(|a| a.psadbw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "psadbw should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    // low qword a = 0xFFFF_FFFF_FFFF_FFFF, b = 0; high qword a = 0x01..mixed, b = 0x03..
+    m.xmm[0] = 0x0807_0605_0403_0201_FFFF_FFFF_FFFF_FFFFu128;
+    m.xmm[1] = 0x0102_0304_0506_0708_0000_0000_0000_0000u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & u128::from(u64::MAX), 0x7F8, "psadbw low qword (8*255)");
+    // high qword: |08-01|+|07-02|+|06-03|+|05-04|+|04-05|+|03-06|+|02-07|+|01-08|
+    // = 7+5+3+1+1+3+5+7 = 32 = 0x20.
+    assert_eq!(m.xmm[0] >> 64, 0x20, "psadbw high qword");
+}
+
+#[test]
+fn psadbw_pipeline_agreement() {
+    let bytes = asm(|a| a.psadbw(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "psadbw should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile psadbw: {e:?}"));
+    let mut rng = Rng(0x3000_0D01u64 ^ 0x7361_6462u64);
+    for trial in 0..80 {
+        let mut xmm = [0u128; 16];
+        xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        compare_once_xmm("psadbw", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+    }
+}
+
+#[test]
 fn pmuludq_ground_truth() {
     // PMULUDQ: qword0 = a_dword0 * b_dword0 (unsigned); qword1 = a_dword2 * b_dword2.
     // Upper dwords (1 and 3) of each operand are ignored.

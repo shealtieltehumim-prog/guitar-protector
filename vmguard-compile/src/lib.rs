@@ -1717,6 +1717,13 @@ impl Compiler {
                     self.b.xmm_pmuludq_rm(*dst, addr);
                 }
             },
+            Op::XmmPackedSadbw { dst, src } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_psadbw_rr(*dst, *s),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_psadbw_rm(*dst, addr);
+                }
+            },
             Op::XmmMoveMask { dst, src, kind } => {
                 let k = match kind {
                     MaskKind::Byte => 0,

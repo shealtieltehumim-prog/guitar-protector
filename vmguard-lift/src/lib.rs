@@ -660,6 +660,11 @@ pub enum Op {
     /// (dwords 0 and 2) into two full 64-bit products. `src` is an XMM reg
     /// or m128.
     XmmPackedMulUdq { dst: u8, src: XmmMem },
+    /// PSADBW — sum of absolute differences of unsigned bytes. For each
+    /// 64-bit half, `sum(|a[i]-b[i]|)` over its eight bytes is placed in the
+    /// low word of that qword; the rest of each qword is zeroed. `src` is an
+    /// XMM reg or m128.
+    XmmPackedSadbw { dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1178,6 +1183,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pavgb | Pavgw => true,
         Pmaddwd => true,
         Pmuludq => true,
+        Psadbw => true,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
@@ -1442,6 +1448,17 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedMulUdq { dst, src };
+        }
+        Psadbw => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedSadbw { dst, src };
         }
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
             let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
@@ -2622,6 +2639,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_muludq(a, b);
                 }
+                Op::XmmPackedSadbw { dst, src } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_sadbw(a, b);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3393,6 +3418,26 @@ fn packed_muludq(a: u128, b: u128) -> u128 {
     let r0 = a0 * b0;
     let r1 = a1 * b1;
     (r0 & u64::MAX as u128) | ((r1 & u64::MAX as u128) << 64)
+}
+
+/// PSADBW — sum of absolute differences of unsigned bytes. Each 64-bit half
+/// contributes `sum(|a[i]-b[i]|)` over its eight bytes, placed in the low
+/// word of that qword (max 8·255 = 2040, well within 16 bits); the rest of
+/// each qword is zero. Mirrored in vm-core.
+fn packed_sadbw(a: u128, b: u128) -> u128 {
+    let mut out = 0u128;
+    for half in 0..2u32 {
+        let base = half * 64;
+        let mut sad = 0u128;
+        for i in 0..8u32 {
+            let shift = base + i * 8;
+            let av = (a >> shift) & 0xFF;
+            let bv = (b >> shift) & 0xFF;
+            sad += av.abs_diff(bv);
+        }
+        out |= sad << base;
+    }
+    out
 }
 
 /// Saturating packed integer add/sub over `16/lane_bytes` lanes (1 or 2

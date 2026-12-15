@@ -1766,6 +1766,30 @@ protect 8.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 49 — sum of absolute byte differences (PSADBW)
+
+`Op::XmmPackedSadbw { dst, src }` — for each 64-bit half, sums the
+absolute differences of the eight unsigned byte lanes and writes the
+result (max 8·255 = 2040, an 11-bit value) into the low word of that
+qword; the remaining 48 bits of each qword are zeroed. `src` is an XMM
+reg or m128. The abs-difference uses `u128::abs_diff`, so there is no
+signed-underflow hazard. VM: `XMM_PSADBW_RR` (0x5C) / `XMM_PSADBW_RM`
+(0x5D); shared `packed_sadbw` helper.
+
+**Tests:** 2 new pipeline tests (141 total). `psadbw_ground_truth`
+checks the max case (all-`0xFF` vs `0x00` → `0x7F8`) and an
+independently hand-summed mixed half (→ `0x20`), confirming the two
+halves are summed separately; `psadbw_pipeline_agreement` sweeps 80
+random trials.
+
+This closes the practical SSE2 packed-integer arithmetic set
+(add/sub/sat/avg/mul/madd/muludq/sad/min-max/cmp/pack/shift/shuffle).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 141 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly
