@@ -1696,6 +1696,13 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmPackedAvg { dst, src, lane_bytes } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_pavg_rr(*dst, *s, *lane_bytes),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_pavg_rm(*dst, addr, *lane_bytes);
+                }
+            },
             Op::XmmMoveMask { dst, src, kind } => {
                 let k = match kind {
                     MaskKind::Byte => 0,

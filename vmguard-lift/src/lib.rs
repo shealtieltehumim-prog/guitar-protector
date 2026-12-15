@@ -648,6 +648,10 @@ pub enum Op {
     /// XMM reg or m128. Covers the SSE2 set (PMINUB/PMAXUB/PMINSW/PMAXSW)
     /// plus the SSE4.1 widenings.
     XmmPackedMinMax { max: bool, signed: bool, dst: u8, src: XmmMem, lane_bytes: u8 },
+    /// Packed unsigned rounding average: PAVGB (byte) / PAVGW (word).
+    /// Per lane `(a + b + 1) >> 1` computed without overflow. `src` is an
+    /// XMM reg or m128.
+    XmmPackedAvg { dst: u8, src: XmmMem, lane_bytes: u8 },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1163,6 +1167,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Packsswb | Packssdw | Packuswb => true,
         Pminub | Pmaxub | Pminsw | Pmaxsw => true,
         Pminsb | Pmaxsb | Pminuw | Pmaxuw | Pminsd | Pmaxsd | Pminud | Pmaxud => true,
+        Pavgb | Pavgw => true,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
@@ -1393,6 +1398,18 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedMinMax { max, signed, dst, src, lane_bytes };
+        }
+        Pavgb | Pavgw => {
+            let lane_bytes = if instr.mnemonic() == Pavgb { 1 } else { 2 };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedAvg { dst, src, lane_bytes };
         }
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
             let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
@@ -2549,6 +2566,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_minmax(a, b, *max, *signed, *lane_bytes);
                 }
+                Op::XmmPackedAvg { dst, src, lane_bytes } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_avg(a, b, *lane_bytes);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3271,6 +3296,24 @@ fn packed_minmax(a: u128, b: u128, max: bool, signed: bool, lane_bytes: u8) -> u
         };
         let lane = if pick_a { av } else { bv };
         out |= lane << shift;
+    }
+    out
+}
+
+/// Packed unsigned rounding average (PAVGB/PAVGW) over `16/lane_bytes`
+/// lanes (1 or 2 bytes): `(a + b + 1) >> 1` per lane, computed in u128 so
+/// the carry cannot overflow. Mirrored in vm-core.
+fn packed_avg(a: u128, b: u128, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / lane_bytes as u32;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = (a >> shift) & lane_mask;
+        let bv = (b >> shift) & lane_mask;
+        let avg = (av + bv + 1) >> 1;
+        out |= (avg & lane_mask) << shift;
     }
     out
 }

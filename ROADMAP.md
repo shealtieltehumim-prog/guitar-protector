@@ -1707,6 +1707,25 @@ protect 8.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 46 — packed unsigned rounding average (PAVGB/PAVGW)
+
+`Op::XmmPackedAvg { dst, src, lane_bytes }` — `(a + b + 1) >> 1` per
+unsigned 1- or 2-byte lane. The `+1` rounds half away from zero and the
+sum needs one extra bit (`0xFF+0xFF+1 = 0x1FF`, `0xFFFF+0x0001+1 =
+0x10000`), so the helper computes in `u128` where the carry cannot
+overflow. `src` is an XMM reg or m128. VM: `XMM_PAVG_RR` (0x56) /
+`XMM_PAVG_RM` (0x57); shared `packed_avg` helper.
+
+**Tests:** 2 new pipeline tests (135 total). `pavg_ground_truth` covers
+the rounding and the carry-out edge (PAVGW `0xFFFF`+`0x0001` → `0x8000`,
+which overflows a naive same-width add); `pavg_pipeline_agreement`
+sweeps both mnemonics over random inputs.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 135 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

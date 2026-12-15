@@ -291,6 +291,11 @@ pub const XMM_PACK_RM: u8 = 0x53;
 pub const XMM_PMINMAX_RR: u8 = 0x54;
 /// `XMM_PMINMAX_RM dst_xmm, addr_reg, flags, lane_bytes` — same, src from memory.
 pub const XMM_PMINMAX_RM: u8 = 0x55;
+/// `XMM_PAVG_RR dst_xmm, src_xmm, lane_bytes` — packed unsigned rounding
+/// average (PAVGB/PAVGW); `(a + b + 1) >> 1` per lane.
+pub const XMM_PAVG_RR: u8 = 0x56;
+/// `XMM_PAVG_RM dst_xmm, addr_reg, lane_bytes` — same, src from memory.
+pub const XMM_PAVG_RM: u8 = 0x57;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -498,6 +503,24 @@ fn packed_minmax(a: u128, b: u128, flags: u8, lane_bytes: u8) -> u128 {
         };
         let lane = if pick_a { av } else { bv };
         out |= lane << shift;
+    }
+    out
+}
+
+/// Packed unsigned rounding average (PAVGB/PAVGW): `(a + b + 1) >> 1` per
+/// `lane_bytes`-wide (1 or 2) lane, in u128 so the carry cannot overflow.
+/// Mirrors the lifter.
+fn packed_avg(a: u128, b: u128, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / lane_bytes as u32;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = (a >> shift) & lane_mask;
+        let bv = (b >> shift) & lane_mask;
+        let avg = (av + bv + 1) >> 1;
+        out |= (avg & lane_mask) << shift;
     }
     out
 }
@@ -1223,6 +1246,18 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(flags);
+        self.u8(lane_bytes);
+    }
+    pub fn xmm_pavg_rr(&mut self, dst: u8, src: u8, lane_bytes: u8) {
+        self.u8(XMM_PAVG_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(lane_bytes);
+    }
+    pub fn xmm_pavg_rm(&mut self, dst: u8, addr: Reg, lane_bytes: u8) {
+        self.u8(XMM_PAVG_RM);
+        self.u8(dst);
+        self.r(addr);
         self.u8(lane_bytes);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
@@ -2377,6 +2412,19 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, packed_minmax(a, b, flags, lane));
+                }
+                XMM_PAVG_RR => {
+                    let (d, s, lane) = (c.xmm()?, c.xmm()?, c.lane()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, packed_avg(a, b, lane));
+                }
+                XMM_PAVG_RM => {
+                    let (d, addr_reg, lane) = (c.xmm()?, c.reg()?, c.lane()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, packed_avg(a, b, lane));
                 }
                 BSF => {
                     let dst = c.reg()?;

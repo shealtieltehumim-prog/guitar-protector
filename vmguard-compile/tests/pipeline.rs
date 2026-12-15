@@ -4177,6 +4177,51 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn pavg_ground_truth() {
+    // PAVGB: (a+b+1)>>1 per unsigned byte. (0xFF+0x01+1)>>1 = 0x100>>1 = 0x80;
+    // (0x10+0x20+1)>>1 = 0x31>>1 = 0x18; (0xFF+0xFF+1)>>1 = 0x1FF>>1 = 0xFF.
+    let b = asm(|a| a.pavgb(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pavgb should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_00FF_10FFu128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_00FF_2001u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFF_FFFF, 0xFF_1880, "pavgb bytes");
+
+    // PAVGW: (0xFFFF+0x0001+1)>>1 = 0x10000>>1 = 0x8000 (needs 17-bit intermediate).
+    let b = asm(|a| a.pavgw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_FFFFu128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_0001u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x8000, "pavgw word no-overflow");
+}
+
+#[test]
+fn pavg_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pavgb", |a| a.pavgb(xmm0, xmm1).map(|_| ())),
+        ("pavgw", |a| a.pavgw(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64));
+        for trial in 0..60 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn pack_saturate_ground_truth() {
     // PACKUSWB: 8 signed words -> 16 unsigned bytes, clamp to [0,255].
     // low xmm0 words = [0x00FF(255), 0x0100(256->255), 0xFFFF(-1->0), 0x007F(127)].
