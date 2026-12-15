@@ -29,13 +29,16 @@ const FLAG_MASK: u64 =
 pub const FLAG_REG_BASE: usize = 16;
 
 /// Native CPU context handed between the stub and [`vm_run`]. `#[repr(C)]` with
-/// GPRs in x86 encoding order (RAX..R15) followed by packed RFLAGS, so the
-/// hand-encoded stub can address fields by fixed byte offsets.
+/// GPRs in x86 encoding order (RAX..R15), then packed RFLAGS, then the 16 XMM
+/// registers as little-endian (low,high) `u64` pairs, so the hand-encoded stub
+/// can address every field by a fixed byte offset.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Ctx {
     pub gpr: [u64; 16],
     pub rflags: u64,
+    /// XMM0..XMM15, each as `[low64, high64]` — 16 registers × 2 = 32 words.
+    pub xmm: [u64; 32],
 }
 
 /// Extract the six VM flags (CF,PF,AF,ZF,SF,OF, each 0/1) from packed RFLAGS.
@@ -82,6 +85,10 @@ pub unsafe extern "C" fn vm_run(ctx: *mut Ctx, code: *const u8, code_len: usize,
     vm.regs[..16].copy_from_slice(&ctx.gpr);
     let flags = unpack_rflags(ctx.rflags);
     vm.regs[FLAG_REG_BASE..FLAG_REG_BASE + 6].copy_from_slice(&flags);
+    // XMM: pack each (low,high) u64 pair into the VM's 128-bit lane.
+    for i in 0..16 {
+        vm.xmm[i] = (ctx.xmm[2 * i] as u128) | ((ctx.xmm[2 * i + 1] as u128) << 64);
+    }
 
     if vm.run(&prog).is_err() {
         return; // leave ctx untouched rather than unwind across FFI
@@ -91,6 +98,10 @@ pub unsafe extern "C" fn vm_run(ctx: *mut Ctx, code: *const u8, code_len: usize,
     let mut out = [0u64; 6];
     out.copy_from_slice(&vm.regs[FLAG_REG_BASE..FLAG_REG_BASE + 6]);
     ctx.rflags = pack_rflags(&out, ctx.rflags);
+    for i in 0..16 {
+        ctx.xmm[2 * i] = vm.xmm[i] as u64;
+        ctx.xmm[2 * i + 1] = (vm.xmm[i] >> 64) as u64;
+    }
 }
 
 #[cfg(test)]

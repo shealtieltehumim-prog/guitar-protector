@@ -29,6 +29,8 @@ const RDI: u8 = 7;
 
 /// Byte offset of `Ctx::rflags` (after the 16 GPRs).
 const RFLAGS_OFF: i32 = 128;
+/// Byte offset of `Ctx::xmm` (after rflags); XMM i occupies `XMM_OFF + i*16`.
+const XMM_OFF: i32 = 136;
 
 fn rex(w: bool, r: u8, x: u8, b: u8) -> u8 {
     0x40 | ((w as u8) << 3) | ((r & 1) << 2) | ((x & 1) << 1) | (b & 1)
@@ -107,6 +109,28 @@ impl Enc {
     fn ret(&mut self) {
         self.b(0xC3);
     }
+    /// movups [base + disp32], xmmN   (base ∈ {rax}: mod=10, rm=000, no SIB)
+    fn movups_store(&mut self, base: u8, disp: i32, xmm: u8) {
+        debug_assert_eq!(base & 7, RAX & 7, "movups base must be rax");
+        if xmm >= 8 {
+            self.b(0x44); // REX.R for xmm8..15
+        }
+        self.b(0x0F);
+        self.b(0x11);
+        self.b(0x80 | ((xmm & 7) << 3)); // mod=10, reg=xmm&7, rm=000 (rax)
+        self.imm32(disp);
+    }
+    /// movups xmmN, [base + disp32]
+    fn movups_load(&mut self, xmm: u8, base: u8, disp: i32) {
+        debug_assert_eq!(base & 7, RAX & 7, "movups base must be rax");
+        if xmm >= 8 {
+            self.b(0x44);
+        }
+        self.b(0x0F);
+        self.b(0x10);
+        self.b(0x80 | ((xmm & 7) << 3));
+        self.imm32(disp);
+    }
 }
 
 /// All 16 GPRs except RAX (saved via the moffs form) and RSP (handled
@@ -142,6 +166,10 @@ pub fn make_stub(
     e.pushfq();
     e.pop(RCX);
     e.store(RAX, RFLAGS_OFF, RCX);
+    // XMM0..15 -> ctx (rax still = &ctx).
+    for n in 0u8..16 {
+        e.movups_store(RAX, XMM_OFF + (n as i32) * 16, n);
+    }
 
     // --- call vm_run(ctx, code, code_len, n_regs)  [SysV: rdi,rsi,rdx,rcx] ---
     e.movabs(RDI, ctx_addr);
@@ -154,7 +182,11 @@ pub fn make_stub(
 
     // --- restore CPU state from Ctx (result of the virtualized function) ---
     e.movabs(RAX, ctx_addr);
-    // flags first
+    // XMM first (rax = &ctx; independent of the GPR restores below).
+    for n in 0u8..16 {
+        e.movups_load(n, RAX, XMM_OFF + (n as i32) * 16);
+    }
+    // flags
     e.load(RCX, RAX, RFLAGS_OFF);
     e.push(RCX);
     e.popfq();

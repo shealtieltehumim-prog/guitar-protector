@@ -1542,6 +1542,40 @@ AVX/AVX-512 are candidates either for further virtualization or the
 mandate-sanctioned VM-exit fallback — the latter gated on wiring XMM
 state through the native enter/exit stub (the one open runtime item).
 
+### Increment 39 — XMM state across the native enter/exit boundary
+
+Closes the open runtime item from inc25 and makes all of the SSE
+virtualization actually usable end-to-end. The native stub only
+transferred GPRs + RFLAGS through the `Ctx`; a protected function
+containing SSE would have run on a VM whose XMM bank was disconnected
+from the real CPU registers the surrounding code uses.
+
+- `Ctx` gains `xmm: [u64; 32]` (XMM0..15 as little-endian low/high
+  pairs) right after `rflags`, at a fixed byte offset (136).
+- The hand-encoded stub now `movups`-saves all 16 XMM registers into
+  `Ctx` on entry (right after the GPR snapshot, RAX = &ctx) and
+  `movups`-restores them on exit (first thing in the restore section),
+  with REX.R for XMM8–15. New `movups_store`/`movups_load` encoders.
+- `vm_run` packs each `(low,high)` pair into the VM's 128-bit lane
+  before the run and unpacks the result back afterward.
+
+**Tested natively.** A new `virtualized_sse_runs_natively` test loads
+XMM registers from a buffer, executes a virtualized `addsd xmm0, xmm1`
+**through the real mmapped stub** (not just the VM in isolation), and
+reads XMM0 back: 200 randomized trials, asserting the low 64 bits equal
+`a + b` bit-exactly and that the upper 64 bits of XMM0 are preserved.
+The existing GPR/flags native tests still pass unchanged (the stub now
+round-trips XMM too).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 120 · vm-core 196 ·
+protect 8 (+1 native SSE).  clippy clean; Windows check passes.
+
+With this, the whole route-B pipeline — lift → compile → embed →
+native stub → VM-execute → restore — carries integer, flag **and**
+vector/FP state across the boundary. The SSE work from inc25–38 is now
+live end-to-end, and a future VM-exit passthrough for the SSE/AVX tail
+has the XMM marshalling it needs.
+
 ---
 
 # Roadmap, honestly

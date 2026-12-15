@@ -100,7 +100,7 @@ fn check(name: &str, bytes: &[u8], trials: usize, seed: u64) {
         assert!(m.run(&func.ops), "{name}: Machine");
 
         // Native: stub -> vm_run -> VM bytecode.
-        let mut ctx = Ctx { gpr, rflags: in_rflags };
+        let mut ctx = Ctx { gpr, rflags: in_rflags, xmm: [0u64; 32] };
         // The stub reads the CURRENT registers, not ctx.gpr — so we load the
         // inputs into real registers via a loader prologue, then run the stub.
         let vm_run_ptr: unsafe extern "C" fn(*mut Ctx, *const u8, usize, usize) = vm_run;
@@ -270,7 +270,7 @@ fn virtualized_memory_function_runs_natively() {
         assert!(m.run(&func.ops));
 
         // Native: the stub runs the VM over the real buffer.
-        let mut ctx = Ctx { gpr, rflags: 0x202 };
+        let mut ctx = Ctx { gpr, rflags: 0x202, xmm: [0u64; 32] };
         let vm_run_ptr: unsafe extern "C" fn(*mut Ctx, *const u8, usize, usize) = vm_run;
         let stub = make_stub(
             (&mut ctx as *mut Ctx) as u64,
@@ -294,5 +294,94 @@ fn virtualized_memory_function_runs_natively() {
         // unchanged inputs preserved
         assert_eq!(buffer[0], x);
         assert_eq!(buffer[1], y);
+    }
+}
+
+#[test]
+fn virtualized_sse_runs_natively() {
+    // The XMM state-transfer path end-to-end: a virtualized `addsd xmm0, xmm1`
+    // reads/writes the real XMM registers through the stub's save/restore and
+    // the Ctx.xmm marshalling. We load xmm0/xmm1 from a buffer, call the stub,
+    // and read xmm0 back.
+    let bytes = asm_func(|a| a.addsd(xmm0, xmm1));
+    let (_func, prog) = compile_func(&bytes);
+    let code = prog.code.clone();
+    let n_regs = prog.n_regs;
+
+    // movups xmmN, [rax+disp8]  (N in 0..=3)
+    fn movups_load(out: &mut Vec<u8>, n: u8, disp: i8) {
+        out.extend_from_slice(&[0x0F, 0x10, 0x40 | (n << 3), disp as u8]);
+    }
+    // movups [rax+disp8], xmmN
+    fn movups_store(out: &mut Vec<u8>, n: u8, disp: i8) {
+        out.extend_from_slice(&[0x0F, 0x11, 0x40 | (n << 3), disp as u8]);
+    }
+    fn movabs(out: &mut Vec<u8>, reg: u8, imm: u64) {
+        out.push(0x48 | ((reg >> 3) & 1));
+        out.push(0xB8 + (reg & 7));
+        out.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    let mut rng = Rng(0x5E_5E_00F1);
+    for trial in 0..200 {
+        let a = f64::from_bits(rng.next()) % 1e6 + 1.5;
+        let b = f64::from_bits(rng.next()) % 1e6 - 2.25;
+        // Guard against NaN from the raw-bit modulo above; fall back to finite.
+        let a = if a.is_finite() { a } else { 3.5 };
+        let b = if b.is_finite() { b } else { -1.25 };
+
+        let mut inbuf = [0u64; 8]; // xmm0..xmm3 (low,high) pairs
+        inbuf[0] = a.to_bits();
+        inbuf[1] = 0xAAAA_BBBB_CCCC_DDDD; // xmm0 high — addsd must preserve it
+        inbuf[2] = b.to_bits();
+        let mut outbuf = [0u64; 8];
+
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.next();
+        }
+        let mut ctx = Ctx { gpr, rflags: 0x202, xmm: [0u64; 32] };
+        let vm_run_ptr: unsafe extern "C" fn(*mut Ctx, *const u8, usize, usize) = vm_run;
+        let stub = make_stub(
+            (&mut ctx as *mut Ctx) as u64,
+            code.as_ptr() as u64,
+            code.len(),
+            n_regs,
+            vm_run_ptr as usize as u64,
+        );
+
+        // Routine: load xmm0..3 from inbuf, call stub, store xmm0..3 to outbuf.
+        let mut e: Vec<u8> = Vec::new();
+        movabs(&mut e, 0, inbuf.as_ptr() as u64); // rax = &inbuf
+        movups_load(&mut e, 0, 0);
+        movups_load(&mut e, 1, 16);
+        movups_load(&mut e, 2, 32);
+        movups_load(&mut e, 3, 48);
+        e.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+        // call stub: rel32 = length of the tail that follows the call.
+        let mut tail: Vec<u8> = Vec::new();
+        movabs(&mut tail, 0, outbuf.as_mut_ptr() as u64); // rax = &outbuf
+        movups_store(&mut tail, 0, 0);
+        movups_store(&mut tail, 1, 16);
+        movups_store(&mut tail, 2, 32);
+        movups_store(&mut tail, 3, 48);
+        tail.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
+        tail.push(0xC3); // ret
+        e.push(0xE8);
+        e.extend_from_slice(&(tail.len() as i32).to_le_bytes());
+        e.extend_from_slice(&tail);
+        e.extend_from_slice(&stub);
+
+        let _ = exec(&e);
+
+        let got = f64::from_bits(outbuf[0]);
+        let want = a + b;
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "trial {trial}: addsd native = {got}, want {want}"
+        );
+        // addsd preserves the upper 64 bits of xmm0.
+        assert_eq!(outbuf[1], 0xAAAA_BBBB_CCCC_DDDD, "trial {trial}: xmm0 high preserved");
     }
 }
