@@ -280,6 +280,12 @@ pub const XMM_PSAT_RM: u8 = 0x4F;
 pub const XMM_PMUL_RR: u8 = 0x50;
 /// `XMM_PMUL_RM dst_xmm, addr_reg, kind` — same, src from memory.
 pub const XMM_PMUL_RM: u8 = 0x51;
+/// `XMM_PACK_RR dst_xmm, src_xmm, flags` — pack-with-saturation. `flags`
+/// bit0 = signed output (PACKSS*), bit1 = 32-bit input lanes (PACKSSDW);
+/// clear = 16-bit input lanes. Narrows dst (low half) then src (high half).
+pub const XMM_PACK_RR: u8 = 0x52;
+/// `XMM_PACK_RM dst_xmm, addr_reg, flags` — same, src from memory.
+pub const XMM_PACK_RM: u8 = 0x53;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,6 +433,39 @@ fn packed_mul(a: u128, b: u128, kind: u8) -> Option<u128> {
         out |= lane << shift;
     }
     Some(out)
+}
+
+/// Pack-with-saturation (PACKSSWB/PACKSSDW/PACKUSWB). `flags` bit0 = signed
+/// output, bit1 = 32-bit input lanes (else 16-bit). Narrows the signed input
+/// lanes of `a` (low half) then `b` (high half) to half-width, saturating to
+/// the signed or unsigned output range. Mirrors the lifter.
+fn packed_pack(a: u128, b: u128, flags: u8) -> u128 {
+    let signed_out = flags & 1 != 0;
+    let in_bits: u32 = if flags & 2 != 0 { 32 } else { 16 };
+    let out_bits = in_bits / 2;
+    let in_lanes = 128 / in_bits;
+    let in_mask: u128 = (1u128 << in_bits) - 1;
+    let out_mask: u128 = (1u128 << out_bits) - 1;
+    let (omin, omax): (i128, i128) = if signed_out {
+        (-(1i128 << (out_bits - 1)), (1i128 << (out_bits - 1)) - 1)
+    } else {
+        (0, (1i128 << out_bits) - 1)
+    };
+    let smax_in = (1i128 << (in_bits - 1)) - 1;
+    let mut out = 0u128;
+    for (reg_idx, reg) in [a, b].into_iter().enumerate() {
+        for i in 0..in_lanes {
+            let raw = (reg >> (i * in_bits)) & in_mask;
+            let sv = {
+                let v = raw as i128;
+                if v > smax_in { v - (1i128 << in_bits) } else { v }
+            };
+            let clamped = sv.clamp(omin, omax);
+            let lane_idx = reg_idx as u32 * in_lanes + i;
+            out |= ((clamped as u128) & out_mask) << (lane_idx * out_bits);
+        }
+    }
+    out
 }
 
 /// Saturating packed integer add/sub (1- or 2-byte lanes). `flags` bit0=sub,
@@ -1125,6 +1164,18 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(kind);
+    }
+    pub fn xmm_pack_rr(&mut self, dst: u8, src: u8, flags: u8) {
+        self.u8(XMM_PACK_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(flags);
+    }
+    pub fn xmm_pack_rm(&mut self, dst: u8, addr: Reg, flags: u8) {
+        self.u8(XMM_PACK_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(flags);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -2252,6 +2303,19 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, packed_mul(a, b, kind).ok_or(VmError::BadOpcode(kind))?);
+                }
+                XMM_PACK_RR => {
+                    let (d, s, flags) = (c.xmm()?, c.xmm()?, c.u8()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, packed_pack(a, b, flags));
+                }
+                XMM_PACK_RM => {
+                    let (d, addr_reg, flags) = (c.xmm()?, c.reg()?, c.u8()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, packed_pack(a, b, flags));
                 }
                 BSF => {
                     let dst = c.reg()?;

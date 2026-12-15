@@ -1676,6 +1676,16 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmPack { signed_out, src_bits, dst, src } => {
+                let flags = (*signed_out as u8) | (((*src_bits == 32) as u8) << 1);
+                match src {
+                    XmmMem::Xmm(s) => self.b.xmm_pack_rr(*dst, *s, flags),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pack_rm(*dst, addr, flags);
+                    }
+                }
+            }
             Op::XmmMoveMask { dst, src, kind } => {
                 let k = match kind {
                     MaskKind::Byte => 0,

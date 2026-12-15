@@ -4102,3 +4102,61 @@ fn packed_mul_pipeline_agreement() {
         }
     }
 }
+
+#[test]
+fn pack_saturate_ground_truth() {
+    // PACKUSWB: 8 signed words -> 16 unsigned bytes, clamp to [0,255].
+    // low xmm0 words = [0x00FF(255), 0x0100(256->255), 0xFFFF(-1->0), 0x007F(127)].
+    let b = asm(|a| a.packuswb(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "packuswb should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_007F_FFFF_0100_00FFu128;
+    m.xmm[1] = 0;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0x7F00_FFFF, "packuswb low bytes");
+    assert_eq!(m.xmm[0] >> 64, 0, "packuswb upper half (xmm1=0)");
+
+    // PACKSSWB: 8 signed words -> 16 signed bytes, clamp to [-128,127].
+    // words = [0x0080(128->127), 0xFF80(-128), 0x7FFF(32767->127), 0x8000(-32768->-128)].
+    let b = asm(|a| a.packsswb(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_8000_7FFF_FF80_0080u128;
+    m.xmm[1] = 0;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0x807F_807F, "packsswb low bytes");
+
+    // PACKSSDW: 4 signed dwords -> 8 signed words, clamp to [-32768,32767].
+    // dwords = [0x0000_8000(32768->32767), 0xFFFF_8000(-32768)].
+    let b = asm(|a| a.packssdw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_FFFF_8000_0000_8000u128;
+    m.xmm[1] = 0;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0x8000_7FFF, "packssdw low words");
+}
+
+#[test]
+fn pack_saturate_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("packsswb", |a| a.packsswb(xmm0, xmm1).map(|_| ())),
+        ("packssdw", |a| a.packssdw(xmm0, xmm1).map(|_| ())),
+        ("packuswb", |a| a.packuswb(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64));
+        for trial in 0..60 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}

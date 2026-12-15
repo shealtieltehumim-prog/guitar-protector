@@ -638,6 +638,11 @@ pub enum Op {
     /// Packed integer multiply: PMULLW/PMULLD (low bits) and PMULHW/PMULHUW
     /// (high 16 bits, signed/unsigned). `src` is an XMM reg or m128.
     XmmPackedMul { kind: MulKind, dst: u8, src: XmmMem },
+    /// Pack-with-saturation: PACKSSWB/PACKSSDW (signed) and PACKUSWB
+    /// (unsigned). Narrows the `src_bits`-wide (16 or 32) signed lanes of
+    /// `dst` then `src` into half-width lanes, saturating to the signed
+    /// (`signed_out`) or unsigned output range. `src` is an XMM reg or m128.
+    XmmPack { signed_out: bool, src_bits: u8, dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1150,6 +1155,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq => true,
         Paddsb | Paddsw | Paddusb | Paddusw | Psubsb | Psubsw | Psubusb | Psubusw => true,
         Pmullw | Pmulld | Pmulhw | Pmulhuw => true,
+        Packsswb | Packssdw | Packuswb => true,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
@@ -1339,6 +1345,22 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedMul { kind, dst, src };
+        }
+        Packsswb | Packssdw | Packuswb => {
+            let signed_out = matches!(instr.mnemonic(), Packsswb | Packssdw);
+            let src_bits: u8 = match instr.mnemonic() {
+                Packssdw => 32,
+                _ => 16, // Packsswb | Packuswb
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPack { signed_out, src_bits, dst, src };
         }
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
             let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
@@ -2479,6 +2501,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_mul(a, b, *kind);
                 }
+                Op::XmmPack { signed_out, src_bits, dst, src } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_pack(a, b, *src_bits, *signed_out);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3138,6 +3168,40 @@ fn packed_mul(a: u128, b: u128, kind: MulKind) -> u128 {
             (prod as u128) & lane_mask
         };
         out |= lane << shift;
+    }
+    out
+}
+
+/// Pack-with-saturation. Narrows the `src_bits`-wide (16 or 32) signed
+/// lanes of `a` (low half of the result) then `b` (high half) into
+/// half-width lanes, saturating each to the signed (`signed_out`) or
+/// unsigned output range. Implements PACKSSWB/PACKSSDW/PACKUSWB. Mirrored
+/// in vm-core.
+fn packed_pack(a: u128, b: u128, src_bits: u8, signed_out: bool) -> u128 {
+    let in_bits = src_bits as u32;
+    let out_bits = in_bits / 2;
+    let in_lanes = 128 / in_bits;
+    let in_mask: u128 = (1u128 << in_bits) - 1;
+    let out_mask: u128 = (1u128 << out_bits) - 1;
+    let (omin, omax): (i128, i128) = if signed_out {
+        (-(1i128 << (out_bits - 1)), (1i128 << (out_bits - 1)) - 1)
+    } else {
+        (0, (1i128 << out_bits) - 1)
+    };
+    let smax_in = (1i128 << (in_bits - 1)) - 1;
+    let mut out = 0u128;
+    for (reg_idx, reg) in [a, b].into_iter().enumerate() {
+        for i in 0..in_lanes {
+            let raw = (reg >> (i * in_bits)) & in_mask;
+            // Inputs are always interpreted signed.
+            let sv = {
+                let v = raw as i128;
+                if v > smax_in { v - (1i128 << in_bits) } else { v }
+            };
+            let clamped = sv.clamp(omin, omax);
+            let lane_idx = reg_idx as u32 * in_lanes + i;
+            out |= ((clamped as u128) & out_mask) << (lane_idx * out_bits);
+        }
     }
     out
 }

@@ -1657,6 +1657,32 @@ protect 8.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 44 — pack with saturation (PACKSSWB/PACKSSDW/PACKUSWB)
+
+`Op::XmmPack { signed_out, src_bits, dst, src }` — narrows the
+`src_bits`-wide (16 or 32) **signed** input lanes of `dst` (low half of
+the result) then `src` (high half) into half-width lanes, saturating
+each lane to the signed (`signed_out`, PACKSS*) or unsigned (PACKUSWB)
+output range. `src` is an XMM reg or m128. VM: `XMM_PACK_RR` (0x52) /
+`XMM_PACK_RM` (0x53), flags bit0 = signed output, bit1 = 32-bit input
+lanes; shared `packed_pack` helper computes clamp bounds in `i128` and
+sign-extends inputs regardless of output signedness (PACKUS still reads
+signed source lanes). The dst-then-src half ordering matches x86: result
+lanes `0..in_lanes` come from `dst`, `in_lanes..2*in_lanes` from `src`.
+
+**Tests:** 2 new pipeline tests (131 total). `pack_saturate_ground_truth`
+asserts exact narrowing including both saturation edges (PACKUSWB:
+`0x0100`→255, `0xFFFF`(-1)→0; PACKSSWB: `0x0080`(128)→127,
+`0x8000`(-32768)→-128=0x80; PACKSSDW: `0x0000_8000`→0x7FFF,
+`0xFFFF_8000`→0x8000) and that the `src=0` upper half zeroes;
+`pack_saturate_pipeline_agreement` sweeps all three mnemonics over
+random full-width `xmm0`/`xmm1`.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 131 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly
