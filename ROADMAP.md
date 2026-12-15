@@ -1207,6 +1207,38 @@ with predicates), conversions (CVTSI2SD, CVTTSD2SI, CVTSD2SS, …), and
 SQRTSD/SQRTSS; then packed (SSE) and AVX/VEX, or VM-exit for the long
 tail.
 
+### Increment 27 — SSE scalar compares (UCOMISD/UCOMISS/COMISD/COMISS)
+
+The piece FP branches depend on: compare two scalars and set EFLAGS.
+`Op::XmmCompare { src1, src2, double }` compares the low 64/32 bits of
+`src1` (XMM reg) against `src2` (XMM reg or m64/m32) and sets ZF/PF/CF
+— unordered (either NaN) → all three; `a<b` → CF; `a==b` → ZF; `a>b` →
+none — clearing OF/SF/AF. UCOMIS and COMIS differ only in whether a
+signaling NaN raises #IE; with no MXCSR/exception model they lift
+identically (documented).
+
+**VM:** `XMM_CMP_RR` (0x33) / `XMM_CMP_RM` (0x34) take the three
+destination flag-register indices plus the operands and write CF/PF/ZF;
+the compiler clears OF/SF/AF with its existing `clear_flag`. A new
+`fp_compare()` helper (mirrored in both crates) returns `(zf, pf, cf)`.
+
+**Tests:** 3 new pipeline tests. `sse_double_compare` runs a 9×9 cross
+of {±0, ±1, 2.5, ±∞, NaN, 1.0000001} through both UCOMISD and COMISD;
+`sse_single_compare` an 8×8 cross through UCOMISS; `ucomisd_mem_operand`
+the memory path. All start with every flag pre-set to prove the op
+drives each one, put random bytes in the XMM upper halves to prove only
+the low bits compare, and check all six flags Machine-vs-VM.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 88 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next:** SSE2 conversions — CVTSI2SD/SS, CVTTSD2SI/CVTTSS2SI (and the
+rounding CVT*2SI), CVTSD2SS/CVTSS2SD. These carry the GPR↔XMM data
+flow and an x86-specific "integer indefinite" (0x8000…) result for
+out-of-range/NaN float→int that Rust's saturating `as` does *not*
+reproduce — so the reference `Machine` must model it explicitly, a
+noted bit-exactness hazard to handle carefully. Then SQRTSD/SQRTSS.
+
 ---
 
 # Roadmap, honestly

@@ -181,6 +181,14 @@ pub const XMM_ARITH_RR: u8 = 0x31;
 /// `XMM_ARITH_RM dst_xmm, addr_reg, kind, dbl` — same as `XMM_ARITH_RR` but
 /// the right operand is loaded from memory at `reg[addr_reg]`.
 pub const XMM_ARITH_RM: u8 = 0x32;
+/// `XMM_CMP_RR cf_reg, pf_reg, zf_reg, src1_xmm, src2_xmm, dbl` — scalar FP
+/// ordered/unordered compare (UCOMIS/COMIS). Writes `reg[cf_reg]`/
+/// `reg[pf_reg]`/`reg[zf_reg]` to 0/1 per the result; the compiler clears
+/// AF/SF/OF separately. `dbl`=1 selects f64 (low 64), 0 selects f32 (low 32).
+pub const XMM_CMP_RR: u8 = 0x33;
+/// `XMM_CMP_RM cf_reg, pf_reg, zf_reg, src1_xmm, addr_reg, dbl` — same as
+/// `XMM_CMP_RR` but the right operand is loaded from memory.
+pub const XMM_CMP_RM: u8 = 0x34;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +274,29 @@ fn fp_scalar(a: u64, b: u64, kind: u8, dbl: bool) -> Option<u64> {
         };
         r.to_bits() as u64
     })
+}
+
+/// Scalar FP compare (UCOMIS/COMIS) → `(zf, pf, cf)` as 0/1 words. Matches
+/// the lifter's `fp_compare`: unordered→all set, a<b→cf, a==b→zf, else none.
+fn fp_compare(a: u64, b: u64, dbl: bool) -> (u64, u64, u64) {
+    let (unordered, lt, eq) = if dbl {
+        let x = f64::from_bits(a);
+        let y = f64::from_bits(b);
+        (x.is_nan() || y.is_nan(), x < y, x == y)
+    } else {
+        let x = f32::from_bits(a as u32);
+        let y = f32::from_bits(b as u32);
+        (x.is_nan() || y.is_nan(), x < y, x == y)
+    };
+    if unordered {
+        (1, 1, 1)
+    } else if lt {
+        (0, 0, 1)
+    } else if eq {
+        (1, 0, 0)
+    } else {
+        (0, 0, 0)
+    }
 }
 /// x86 shift-count mask: 6 bits for 64-bit operands, 5 bits otherwise.
 fn cmask(bytes: u8) -> u64 {
@@ -495,6 +526,26 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(kind);
+        self.u8(dbl as u8);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn xmm_cmp_rr(&mut self, cf: Reg, pf: Reg, zf: Reg, src1: u8, src2: u8, dbl: bool) {
+        self.u8(XMM_CMP_RR);
+        self.r(cf);
+        self.r(pf);
+        self.r(zf);
+        self.u8(src1);
+        self.u8(src2);
+        self.u8(dbl as u8);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn xmm_cmp_rm(&mut self, cf: Reg, pf: Reg, zf: Reg, src1: u8, addr: Reg, dbl: bool) {
+        self.u8(XMM_CMP_RM);
+        self.r(cf);
+        self.r(pf);
+        self.r(zf);
+        self.u8(src1);
+        self.r(addr);
         self.u8(dbl as u8);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
@@ -1363,6 +1414,30 @@ impl Vm {
                     let r = fp_scalar(a, b, kind, dbl).ok_or(VmError::BadOpcode(kind))?;
                     let cur = self.get_xmm(d);
                     self.set_xmm(d, (cur & !mask) | ((r as u128) & mask));
+                }
+                XMM_CMP_RR => {
+                    let (cf, pf, zf) = (c.reg()?, c.reg()?, c.reg()?);
+                    let (s1, s2, dbl) = (c.xmm()?, c.xmm()?, c.u8()? != 0);
+                    let mask = xmm_mask128(if dbl { 8 } else { 4 });
+                    let a = (self.get_xmm(s1) & mask) as u64;
+                    let b = (self.get_xmm(s2) & mask) as u64;
+                    let (z, p, cy) = fp_compare(a, b, dbl);
+                    self.set(zf, z)?;
+                    self.set(pf, p)?;
+                    self.set(cf, cy)?;
+                }
+                XMM_CMP_RM => {
+                    let (cf, pf, zf) = (c.reg()?, c.reg()?, c.reg()?);
+                    let (s1, addr_reg, dbl) = (c.xmm()?, c.reg()?, c.u8()? != 0);
+                    let nbytes = if dbl { 8 } else { 4 };
+                    let addr = self.get(addr_reg)?;
+                    let mask = xmm_mask128(nbytes);
+                    let a = (self.get_xmm(s1) & mask) as u64;
+                    let b = (self.load_mem128(addr, nbytes) & mask) as u64;
+                    let (z, p, cy) = fp_compare(a, b, dbl);
+                    self.set(zf, z)?;
+                    self.set(pf, p)?;
+                    self.set(cf, cy)?;
                 }
                 BSF => {
                     let dst = c.reg()?;

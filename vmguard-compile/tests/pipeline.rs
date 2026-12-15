@@ -2793,3 +2793,86 @@ fn sse_arith_special_values() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// SSE scalar compares (UCOMISD/UCOMISS/COMISD/COMISS → EFLAGS)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sse_double_compare() {
+    // Sweep the full special-value cross plus ordered finite pairs through
+    // UCOMISD and COMISD (identical in our no-MXCSR model). The harness
+    // compares all six flags Machine-vs-VM.
+    let vals: [f64; 9] = [
+        0.0, -0.0, 1.0, -1.0, 2.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1.0000001,
+    ];
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let ops: &[(&str, Build)] = &[
+        ("ucomisd", |a| a.ucomisd(xmm0, xmm1).map(|_| ())),
+        ("comisd", |a| a.comisd(xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in ops {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut trial = 0;
+        for &a in &vals {
+            for &b in &vals {
+                let mut xmm = [0u128; 16];
+                // Random upper halves must not affect the low-64 comparison.
+                xmm[0] = ((0xDEAD_BEEFu128) << 64) | a.to_bits() as u128;
+                xmm[1] = ((0xFEED_FACEu128) << 64) | b.to_bits() as u128;
+                // Start with all flags set, to prove the op drives every one.
+                compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [true; 6], xmm, None);
+                trial += 1;
+            }
+        }
+    }
+}
+
+#[test]
+fn sse_single_compare() {
+    let vals: [f32; 8] = [
+        0.0, -0.0, 1.0, -1.0, 3.25, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    let bytes = asm(|a| a.ucomiss(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "UCOMISS should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile ucomiss");
+    let mut trial = 0;
+    for &a in &vals {
+        for &b in &vals {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((0xAAAA_BBBBu128) << 64) | a.to_bits() as u128;
+            xmm[1] = ((0xCCCC_DDDDu128) << 64) | b.to_bits() as u128;
+            compare_once_xmm("ucomiss", trial, &lifted, &prog, [0u64; 16], [true; 6], xmm, None);
+            trial += 1;
+        }
+    }
+}
+
+#[test]
+fn ucomisd_mem_operand() {
+    // ucomisd xmm0, [rax] — the memory-source path. Branch on the result to
+    // also prove the flags drive control flow end-to-end:
+    //   ucomisd xmm0, [rax]; seta al? -> instead keep it simple: set rax=1 if
+    //   below via a jb. We just check flags here.
+    let bytes = asm(|a| a.ucomisd(xmm0, qword_ptr(rax)).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "UCOMISD mem should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile ucomisd mem");
+
+    let mut rng = Rng(0x00C0_319D);
+    let vals = [0.0f64, 1.0, -1.0, 2.5, f64::NAN, f64::INFINITY];
+    for (trial, &a) in vals.iter().enumerate() {
+        let b = rand_f64(&mut rng);
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x40;
+        let mut xmm = [0u128; 16];
+        xmm[0] = a.to_bits() as u128;
+        let mut seed = vec![0u8; 0x60];
+        seed[0x40..0x48].copy_from_slice(&b.to_bits().to_le_bytes());
+        compare_once_xmm("ucomisd_mem", trial, &lifted, &prog, gpr, [true; 6], xmm, Some(&seed));
+    }
+}

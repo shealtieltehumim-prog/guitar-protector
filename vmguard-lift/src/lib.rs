@@ -488,6 +488,13 @@ pub enum Op {
     /// on the low 64 (double) or 32 (single) bits, interpreted as IEEE-754,
     /// preserving `dst`'s upper bits. `src` is an XMM register or m64/m32.
     XmmArith { kind: FpArithKind, dst: u8, src: XmmMem, double: bool },
+    /// Scalar FP ordered/unordered compare: UCOMISD/UCOMISS/COMISD/COMISS.
+    /// Compares the low `double`?64:32 bits of `src1` (XMM reg) against `src2`
+    /// (XMM reg or m64/m32) and sets ZF/PF/CF (unordered→all set; a<b→CF;
+    /// a==b→ZF; a>b→none), clearing OF/SF/AF. COMIS vs UCOMIS differ only in
+    /// signaling-NaN exceptions, which this model (no MXCSR) does not raise,
+    /// so both lift here identically.
+    XmmCompare { src1: u8, src2: XmmMem, double: bool },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -990,6 +997,7 @@ fn is_sse(instr: &Instruction) -> bool {
     match instr.mnemonic() {
         Movss | Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu => true,
         Addsd | Subsd | Mulsd | Divsd | Addss | Subss | Mulss | Divss => true,
+        Ucomisd | Ucomiss | Comisd | Comiss => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
     }
@@ -1007,6 +1015,25 @@ fn xmm_operand(instr: &Instruction, i: u32) -> Option<XmmMem> {
 /// Lift any SSE instruction accepted by [`is_sse`] into its IR op.
 fn lift_sse(instr: &Instruction) -> Op {
     use Mnemonic::*;
+    // Scalar ordered/unordered compare: src1 is an XMM register, src2 is
+    // XMM reg or memory; sets flags.
+    let cmp_double = match instr.mnemonic() {
+        Ucomisd | Comisd => Some(true),
+        Ucomiss | Comiss => Some(false),
+        _ => None,
+    };
+    if let Some(double) = cmp_double {
+        let src1 = match xmm_operand(instr, 0) {
+            Some(XmmMem::Xmm(d)) => d,
+            _ => return unsupported(instr),
+        };
+        let src2 = match xmm_operand(instr, 1) {
+            Some(x) => x,
+            None => return unsupported(instr),
+        };
+        return Op::XmmCompare { src1, src2, double };
+    }
+
     // Scalar arithmetic: dst is an XMM register, src is XMM reg or memory.
     let arith = match instr.mnemonic() {
         Addsd => Some((FpArithKind::Add, true)),
@@ -1825,6 +1852,22 @@ impl Machine {
                     let di = *dst as usize;
                     self.xmm[di] = (self.xmm[di] & !mask) | ((r as u128) & mask);
                 }
+                Op::XmmCompare { src1, src2, double } => {
+                    let nbytes = if *double { 8 } else { 4 };
+                    let mask = xmm_mask(nbytes);
+                    let a_bits = (self.xmm[*src1 as usize] & mask) as u64;
+                    let b_bits = match src2 {
+                        XmmMem::Xmm(s) => (self.xmm[*s as usize] & mask) as u64,
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), nbytes) as u64,
+                    };
+                    let (zf, pf, cf) = fp_compare(a_bits, b_bits, *double);
+                    self.zf = zf;
+                    self.pf = pf;
+                    self.cf = cf;
+                    self.of = false;
+                    self.sf = false;
+                    self.af = false;
+                }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {
                         Width::W16 => Width::W8,
@@ -2231,5 +2274,29 @@ fn fp_scalar(a: u64, b: u64, kind: FpArithKind, double: bool) -> u64 {
             FpArithKind::Div => x / y,
         };
         r.to_bits() as u64
+    }
+}
+
+/// Scalar FP compare (UCOMIS/COMIS) → `(ZF, PF, CF)`. Unordered (either
+/// operand NaN) sets all three; `a < b` sets CF; `a == b` sets ZF; `a > b`
+/// sets none. Matches x86 exactly (IEEE comparisons, `+0.0 == -0.0`).
+fn fp_compare(a: u64, b: u64, double: bool) -> (bool, bool, bool) {
+    let (unordered, lt, eq) = if double {
+        let x = f64::from_bits(a);
+        let y = f64::from_bits(b);
+        (x.is_nan() || y.is_nan(), x < y, x == y)
+    } else {
+        let x = f32::from_bits(a as u32);
+        let y = f32::from_bits(b as u32);
+        (x.is_nan() || y.is_nan(), x < y, x == y)
+    };
+    if unordered {
+        (true, true, true)
+    } else if lt {
+        (false, false, true)
+    } else if eq {
+        (true, false, false)
+    } else {
+        (false, false, false)
     }
 }

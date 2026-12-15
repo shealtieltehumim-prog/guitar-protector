@@ -1562,6 +1562,19 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmCompare { src1, src2, double } => {
+                match src2 {
+                    XmmMem::Xmm(s2) => self.b.xmm_cmp_rr(CF, PF, ZF, *src1, *s2, *double),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_cmp_rm(CF, PF, ZF, *src1, addr, *double);
+                    }
+                }
+                // UCOMIS/COMIS clear OF/SF/AF; CF/PF/ZF were set by the op.
+                self.clear_flag(OF);
+                self.clear_flag(SF);
+                self.clear_flag(AF);
+            }
             Op::SignExtendAx { dst_width } => {
                 let sw = match dst_width {
                     Width::W16 => Width::W8,
