@@ -1790,6 +1790,29 @@ protect 8.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 50 — byte shuffle (PSHUFB, SSSE3)
+
+`Op::XmmShuffleBytes { dst, src }` — the first SSSE3 op. For each of the
+16 output bytes, the control byte in `src` either zeroes the output lane
+(its high bit set) or selects a byte of `dst` by its low 4 bits (the
+other three bits are ignored). This is the workhorse of optimized
+`memcpy`, string, hashing and base64 code, so it unblocks a large class
+of real compiled functions. `src` is an XMM reg or m128. VM:
+`XMM_PSHUFB_RR` (0x5E) / `XMM_PSHUFB_RM` (0x5F); shared `shuffle_pshufb`
+helper.
+
+**Tests:** 2 new pipeline tests (143 total). `pshufb_ground_truth`
+checks selection, both zeroing forms (`0x80` and `0x85` — low nibble
+ignored when the high bit is set), and a broadcast (`ctrl` all-zero →
+byte 0 everywhere); `pshufb_pipeline_agreement` sweeps 80 random trials
+whose random control bytes exercise the zeroing path about half the
+time.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 143 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

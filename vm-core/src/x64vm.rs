@@ -311,6 +311,11 @@ pub const XMM_PMULUDQ_RM: u8 = 0x5B;
 pub const XMM_PSADBW_RR: u8 = 0x5C;
 /// `XMM_PSADBW_RM dst_xmm, addr_reg` — same, src from memory.
 pub const XMM_PSADBW_RM: u8 = 0x5D;
+/// `XMM_PSHUFB_RR dst_xmm, src_xmm` — PSHUFB byte shuffle: each control
+/// byte in src selects a byte of dst (low 4 bits) or zeroes (high bit set).
+pub const XMM_PSHUFB_RR: u8 = 0x5E;
+/// `XMM_PSHUFB_RM dst_xmm, addr_reg` — same, control vector from memory.
+pub const XMM_PSHUFB_RM: u8 = 0x5F;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -581,6 +586,21 @@ fn packed_sadbw(a: u128, b: u128) -> u128 {
             sad += av.abs_diff(bv);
         }
         out |= sad << base;
+    }
+    out
+}
+
+/// PSHUFB — each control byte in `ctrl` selects a byte of `data` (low 4
+/// bits) or zeroes the output lane (high bit set). Mirrors the lifter.
+fn shuffle_pshufb(data: u128, ctrl: u128) -> u128 {
+    let mut out = 0u128;
+    for i in 0..16u32 {
+        let cb = (ctrl >> (i * 8)) & 0xFF;
+        if cb & 0x80 == 0 {
+            let idx = (cb & 0x0F) as u32;
+            let byte = (data >> (idx * 8)) & 0xFF;
+            out |= byte << (i * 8);
+        }
     }
     out
 }
@@ -1347,6 +1367,16 @@ impl Builder {
     }
     pub fn xmm_psadbw_rm(&mut self, dst: u8, addr: Reg) {
         self.u8(XMM_PSADBW_RM);
+        self.u8(dst);
+        self.r(addr);
+    }
+    pub fn xmm_pshufb_rr(&mut self, dst: u8, src: u8) {
+        self.u8(XMM_PSHUFB_RR);
+        self.u8(dst);
+        self.u8(src);
+    }
+    pub fn xmm_pshufb_rm(&mut self, dst: u8, addr: Reg) {
+        self.u8(XMM_PSHUFB_RM);
         self.u8(dst);
         self.r(addr);
     }
@@ -2554,6 +2584,19 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, packed_sadbw(a, b));
+                }
+                XMM_PSHUFB_RR => {
+                    let (d, s) = (c.xmm()?, c.xmm()?);
+                    let data = self.get_xmm(d);
+                    let ctrl = self.get_xmm(s);
+                    self.set_xmm(d, shuffle_pshufb(data, ctrl));
+                }
+                XMM_PSHUFB_RM => {
+                    let (d, addr_reg) = (c.xmm()?, c.reg()?);
+                    let addr = self.get(addr_reg)?;
+                    let data = self.get_xmm(d);
+                    let ctrl = self.load_mem128(addr, 16);
+                    self.set_xmm(d, shuffle_pshufb(data, ctrl));
                 }
                 BSF => {
                     let dst = c.reg()?;

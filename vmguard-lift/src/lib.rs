@@ -665,6 +665,11 @@ pub enum Op {
     /// low word of that qword; the rest of each qword is zeroed. `src` is an
     /// XMM reg or m128.
     XmmPackedSadbw { dst: u8, src: XmmMem },
+    /// PSHUFB — byte shuffle. For each of the 16 output bytes, the control
+    /// byte in `src` selects a source byte from `dst` by its low 4 bits, or
+    /// writes 0 when the control byte's high bit is set. `src` is an XMM reg
+    /// or m128.
+    XmmShuffleBytes { dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1184,6 +1189,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pmaddwd => true,
         Pmuludq => true,
         Psadbw => true,
+        Pshufb => true,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
@@ -1459,6 +1465,17 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedSadbw { dst, src };
+        }
+        Pshufb => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmShuffleBytes { dst, src };
         }
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
             let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
@@ -2647,6 +2664,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_sadbw(a, b);
                 }
+                Op::XmmShuffleBytes { dst, src } => {
+                    let data = self.xmm[*dst as usize];
+                    let ctrl = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = shuffle_pshufb(data, ctrl);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3436,6 +3461,22 @@ fn packed_sadbw(a: u128, b: u128) -> u128 {
             sad += av.abs_diff(bv);
         }
         out |= sad << base;
+    }
+    out
+}
+
+/// PSHUFB — for each of 16 output bytes, the control byte in `ctrl` either
+/// zeroes the output (high bit set) or selects a byte of `data` by its low
+/// 4 bits. Mirrored in vm-core.
+fn shuffle_pshufb(data: u128, ctrl: u128) -> u128 {
+    let mut out = 0u128;
+    for i in 0..16u32 {
+        let cb = (ctrl >> (i * 8)) & 0xFF;
+        if cb & 0x80 == 0 {
+            let idx = (cb & 0x0F) as u32;
+            let byte = (data >> (idx * 8)) & 0xFF;
+            out |= byte << (i * 8);
+        }
     }
     out
 }

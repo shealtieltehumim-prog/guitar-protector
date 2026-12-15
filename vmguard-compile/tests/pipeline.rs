@@ -4177,6 +4177,45 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn pshufb_ground_truth() {
+    // PSHUFB: output byte i = (ctrl[i] & 0x80) ? 0 : data[ctrl[i] & 0x0F].
+    // data bytes 0..16 = 0x10,0x11,...,0x1F (byte j holds 0x10+j).
+    // ctrl: byte0=0x00 -> data[0]=0x10; byte1=0x0F -> data[15]=0x1F;
+    //       byte2=0x80 -> 0 (zeroed); byte3=0x85 -> 0 (high bit set, low nibble ignored).
+    let b = asm(|a| a.pshufb(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pshufb should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x1F1E_1D1C_1B1A_1918_1716_1514_1312_1110u128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_8580_0F00u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0x0000_1F10, "pshufb low 4 bytes (0x10, 0x1F, 0, 0)");
+
+    // Broadcast byte 0 everywhere: all control bytes = 0x00.
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_00ABu128;
+    m.xmm[1] = 0;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0xABAB_ABAB_ABAB_ABAB_ABAB_ABAB_ABAB_ABABu128, "pshufb broadcast");
+}
+
+#[test]
+fn pshufb_pipeline_agreement() {
+    let bytes = asm(|a| a.pshufb(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "pshufb should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile pshufb: {e:?}"));
+    let mut rng = Rng(0x3000_0D01u64 ^ 0x7368_7566u64);
+    for trial in 0..80 {
+        let mut xmm = [0u128; 16];
+        xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        // Mix in some high-bit control bytes so the zeroing path is exercised.
+        xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        compare_once_xmm("pshufb", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+    }
+}
+
+#[test]
 fn psadbw_ground_truth() {
     // PSADBW: low qword = sum of |a[i]-b[i]| over bytes 0..8, in its low word.
     // a low = all 0xFF, b low = all 0x00 -> 8*255 = 2040 = 0x7F8.
