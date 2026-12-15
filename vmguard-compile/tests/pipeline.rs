@@ -4177,6 +4177,52 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn pmaddwd_ground_truth() {
+    // PMADDWD dword0 = a[0]*b[0] + a[1]*b[1] (signed 16-bit lanes).
+    // a = [0x0002, 0x0003, ...], b = [0x0005, 0x0007, ...]:
+    // 2*5 + 3*7 = 10 + 21 = 31 = 0x1F.
+    let b = asm(|a| a.pmaddwd(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pmaddwd should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0003_0002u128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0007_0005u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0x0000_001F, "pmaddwd dword0");
+
+    // Signed: a=[0xFFFF(-1), 0x0002], b=[0x0003, 0xFFFE(-2)]:
+    // (-1)*3 + 2*(-2) = -3 + -4 = -7 = 0xFFFF_FFF9.
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0002_FFFFu128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_FFFE_0003u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0xFFFF_FFF9, "pmaddwd signed dword0");
+
+    // Overflow edge: 0x8000 * 0x8000 + 0x8000 * 0x8000
+    // = 0x4000_0000 + 0x4000_0000 = 0x8000_0000 (wraps to INT_MIN; no saturate).
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_8000_8000u128;
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_8000_8000u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0x8000_0000, "pmaddwd overflow wrap");
+}
+
+#[test]
+fn pmaddwd_pipeline_agreement() {
+    let bytes = asm(|a| a.pmaddwd(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "pmaddwd should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile pmaddwd: {e:?}"));
+    let mut rng = Rng(0x3000_0D01u64 ^ 0x6D61_6464u64);
+    for trial in 0..80 {
+        let mut xmm = [0u128; 16];
+        xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        compare_once_xmm("pmaddwd", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+    }
+}
+
+#[test]
 fn pavg_ground_truth() {
     // PAVGB: (a+b+1)>>1 per unsigned byte. (0xFF+0x01+1)>>1 = 0x100>>1 = 0x80;
     // (0x10+0x20+1)>>1 = 0x31>>1 = 0x18; (0xFF+0xFF+1)>>1 = 0x1FF>>1 = 0xFF.

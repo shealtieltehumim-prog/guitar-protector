@@ -1726,6 +1726,27 @@ protect 8.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 47 — multiply-add packed words to dwords (PMADDWD)
+
+`Op::XmmPackedMaddWd { dst, src }` — multiplies the eight signed 16-bit
+lanes pairwise and adds adjacent products into four signed 32-bit
+dwords. Each 16×16 product is exact in 32 bits; the pairwise sum is done
+in `i64` and truncated to 32 bits, which reproduces x86's documented
+**wrap** (the sole overflow case `0x8000·0x8000 + 0x8000·0x8000 =
+0x8000_0000` wraps to INT_MIN, it does *not* saturate). `src` is an XMM
+reg or m128. VM: `XMM_PMADDWD_RR` (0x58) / `XMM_PMADDWD_RM` (0x59);
+shared `packed_madd_wd` helper.
+
+**Tests:** 2 new pipeline tests (137 total). `pmaddwd_ground_truth`
+checks a plain case, a mixed-sign case (-7), and the overflow-wrap edge;
+`pmaddwd_pipeline_agreement` sweeps 80 random full-width trials (which
+exercise the wrap frequently).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 137 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

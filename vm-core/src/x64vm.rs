@@ -296,6 +296,11 @@ pub const XMM_PMINMAX_RM: u8 = 0x55;
 pub const XMM_PAVG_RR: u8 = 0x56;
 /// `XMM_PAVG_RM dst_xmm, addr_reg, lane_bytes` — same, src from memory.
 pub const XMM_PAVG_RM: u8 = 0x57;
+/// `XMM_PMADDWD_RR dst_xmm, src_xmm` — PMADDWD: multiply signed words
+/// pairwise, add adjacent products into four signed dwords (wrapping).
+pub const XMM_PMADDWD_RR: u8 = 0x58;
+/// `XMM_PMADDWD_RM dst_xmm, addr_reg` — same, src from memory.
+pub const XMM_PMADDWD_RM: u8 = 0x59;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -521,6 +526,21 @@ fn packed_avg(a: u128, b: u128, lane_bytes: u8) -> u128 {
         let bv = (b >> shift) & lane_mask;
         let avg = (av + bv + 1) >> 1;
         out |= (avg & lane_mask) << shift;
+    }
+    out
+}
+
+/// PMADDWD — multiply eight signed 16-bit lanes pairwise, add adjacent
+/// products into four signed 32-bit dwords (i64 add truncated to 32 bits,
+/// matching x86's wrap). Mirrors the lifter.
+fn packed_madd_wd(a: u128, b: u128) -> u128 {
+    let sx = |v: u128, lane: u32| -> i64 { ((v >> (lane * 16)) & 0xFFFF) as u16 as i16 as i64 };
+    let mut out = 0u128;
+    for j in 0..4u32 {
+        let lo = sx(a, 2 * j) * sx(b, 2 * j);
+        let hi = sx(a, 2 * j + 1) * sx(b, 2 * j + 1);
+        let sum = lo.wrapping_add(hi);
+        out |= ((sum as u32) as u128) << (j * 32);
     }
     out
 }
@@ -1259,6 +1279,16 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(lane_bytes);
+    }
+    pub fn xmm_pmaddwd_rr(&mut self, dst: u8, src: u8) {
+        self.u8(XMM_PMADDWD_RR);
+        self.u8(dst);
+        self.u8(src);
+    }
+    pub fn xmm_pmaddwd_rm(&mut self, dst: u8, addr: Reg) {
+        self.u8(XMM_PMADDWD_RM);
+        self.u8(dst);
+        self.r(addr);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -2425,6 +2455,19 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, packed_avg(a, b, lane));
+                }
+                XMM_PMADDWD_RR => {
+                    let (d, s) = (c.xmm()?, c.xmm()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, packed_madd_wd(a, b));
+                }
+                XMM_PMADDWD_RM => {
+                    let (d, addr_reg) = (c.xmm()?, c.reg()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, packed_madd_wd(a, b));
                 }
                 BSF => {
                     let dst = c.reg()?;

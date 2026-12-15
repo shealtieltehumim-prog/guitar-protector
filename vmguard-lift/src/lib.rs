@@ -652,6 +652,10 @@ pub enum Op {
     /// Per lane `(a + b + 1) >> 1` computed without overflow. `src` is an
     /// XMM reg or m128.
     XmmPackedAvg { dst: u8, src: XmmMem, lane_bytes: u8 },
+    /// PMADDWD — multiply the eight signed 16-bit lanes pairwise and add
+    /// adjacent products into four signed 32-bit results. `src` is an XMM
+    /// reg or m128. The add wraps mod 2^32 (x86 does not saturate here).
+    XmmPackedMaddWd { dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1168,6 +1172,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pminub | Pmaxub | Pminsw | Pmaxsw => true,
         Pminsb | Pmaxsb | Pminuw | Pmaxuw | Pminsd | Pmaxsd | Pminud | Pmaxud => true,
         Pavgb | Pavgw => true,
+        Pmaddwd => true,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
@@ -1410,6 +1415,17 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedAvg { dst, src, lane_bytes };
+        }
+        Pmaddwd => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedMaddWd { dst, src };
         }
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
             let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
@@ -2574,6 +2590,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_avg(a, b, *lane_bytes);
                 }
+                Op::XmmPackedMaddWd { dst, src } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_madd_wd(a, b);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3314,6 +3338,22 @@ fn packed_avg(a: u128, b: u128, lane_bytes: u8) -> u128 {
         let bv = (b >> shift) & lane_mask;
         let avg = (av + bv + 1) >> 1;
         out |= (avg & lane_mask) << shift;
+    }
+    out
+}
+
+/// PMADDWD — multiply eight signed 16-bit lanes pairwise, add adjacent
+/// products into four signed 32-bit dwords. The add is performed in i64 and
+/// truncated to 32 bits, matching x86's wrap (no saturation). Mirrored in
+/// vm-core.
+fn packed_madd_wd(a: u128, b: u128) -> u128 {
+    let sx = |v: u128, lane: u32| -> i64 { ((v >> (lane * 16)) & 0xFFFF) as u16 as i16 as i64 };
+    let mut out = 0u128;
+    for j in 0..4u32 {
+        let lo = sx(a, 2 * j) * sx(b, 2 * j);
+        let hi = sx(a, 2 * j + 1) * sx(b, 2 * j + 1);
+        let sum = lo.wrapping_add(hi);
+        out |= ((sum as u32) as u128) << (j * 32);
     }
     out
 }
