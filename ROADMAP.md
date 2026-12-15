@@ -1747,6 +1747,25 @@ protect 8.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 48 — unsigned 32×32→64 multiply (PMULUDQ)
+
+`Op::XmmPackedMulUdq { dst, src }` — multiplies the low unsigned 32 bits
+of each 64-bit lane (dwords 0 and 2 of each operand; dwords 1 and 3 are
+ignored) into two full 64-bit products. Each factor is `< 2^32`, so each
+product fits exactly in 64 bits — no overflow, no truncation. `src` is
+an XMM reg or m128. VM: `XMM_PMULUDQ_RR` (0x5A) / `XMM_PMULUDQ_RM`
+(0x5B); shared `packed_muludq` helper.
+
+**Tests:** 2 new pipeline tests (139 total). `pmuludq_ground_truth`
+checks `0xFFFF_FFFF²` = `0xFFFF_FFFE_0000_0001` and that the upper dword
+of each lane is ignored (lane 1 operands differ but the `2·3` result is
+unaffected); `pmuludq_pipeline_agreement` sweeps 80 random trials.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 139 · vm-core 196 ·
+protect 8.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

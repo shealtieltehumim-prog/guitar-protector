@@ -4177,6 +4177,38 @@ fn pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn pmuludq_ground_truth() {
+    // PMULUDQ: qword0 = a_dword0 * b_dword0 (unsigned); qword1 = a_dword2 * b_dword2.
+    // Upper dwords (1 and 3) of each operand are ignored.
+    // a_dword0 = 0xFFFF_FFFF, b_dword0 = 0xFFFF_FFFF -> 0xFFFF_FFFE_0000_0001.
+    let b = asm(|a| a.pmuludq(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pmuludq should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    // dword layout (low->high): a = [FFFF_FFFF, DEAD_BEEF, 0000_0002, CAFE], b = [FFFF_FFFF, 1111, 0000_0003, 2222]
+    m.xmm[0] = 0x0000_CAFE_0000_0002_DEAD_BEEF_FFFF_FFFFu128;
+    m.xmm[1] = 0x0000_2222_0000_0003_0000_1111_FFFF_FFFFu128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & u128::from(u64::MAX), 0xFFFF_FFFE_0000_0001, "pmuludq qword0");
+    assert_eq!(m.xmm[0] >> 64, 0x0000_0000_0000_0006, "pmuludq qword1 (2*3, upper dwords ignored)");
+}
+
+#[test]
+fn pmuludq_pipeline_agreement() {
+    let bytes = asm(|a| a.pmuludq(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "pmuludq should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile pmuludq: {e:?}"));
+    let mut rng = Rng(0x3000_0D01u64 ^ 0x6D75_6C75u64);
+    for trial in 0..80 {
+        let mut xmm = [0u128; 16];
+        xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        compare_once_xmm("pmuludq", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+    }
+}
+
+#[test]
 fn pmaddwd_ground_truth() {
     // PMADDWD dword0 = a[0]*b[0] + a[1]*b[1] (signed 16-bit lanes).
     // a = [0x0002, 0x0003, ...], b = [0x0005, 0x0007, ...]:

@@ -656,6 +656,10 @@ pub enum Op {
     /// adjacent products into four signed 32-bit results. `src` is an XMM
     /// reg or m128. The add wraps mod 2^32 (x86 does not saturate here).
     XmmPackedMaddWd { dst: u8, src: XmmMem },
+    /// PMULUDQ — multiply the low unsigned 32 bits of each 64-bit lane
+    /// (dwords 0 and 2) into two full 64-bit products. `src` is an XMM reg
+    /// or m128.
+    XmmPackedMulUdq { dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1173,6 +1177,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pminsb | Pmaxsb | Pminuw | Pmaxuw | Pminsd | Pmaxsd | Pminud | Pmaxud => true,
         Pavgb | Pavgw => true,
         Pmaddwd => true,
+        Pmuludq => true,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
@@ -1426,6 +1431,17 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedMaddWd { dst, src };
+        }
+        Pmuludq => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedMulUdq { dst, src };
         }
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => {
             let gt = matches!(instr.mnemonic(), Pcmpgtb | Pcmpgtw | Pcmpgtd);
@@ -2598,6 +2614,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_madd_wd(a, b);
                 }
+                Op::XmmPackedMulUdq { dst, src } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_muludq(a, b);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -3356,6 +3380,19 @@ fn packed_madd_wd(a: u128, b: u128) -> u128 {
         out |= ((sum as u32) as u128) << (j * 32);
     }
     out
+}
+
+/// PMULUDQ — multiply the low unsigned 32 bits of each 64-bit lane (dwords
+/// 0 and 2) into two 64-bit products. Each factor is < 2^32 so each product
+/// fits in 64 bits. Mirrored in vm-core.
+fn packed_muludq(a: u128, b: u128) -> u128 {
+    let a0 = a & 0xFFFF_FFFF;
+    let b0 = b & 0xFFFF_FFFF;
+    let a1 = (a >> 64) & 0xFFFF_FFFF;
+    let b1 = (b >> 64) & 0xFFFF_FFFF;
+    let r0 = a0 * b0;
+    let r1 = a1 * b1;
+    (r0 & u64::MAX as u128) | ((r1 & u64::MAX as u128) << 64)
 }
 
 /// Saturating packed integer add/sub over `16/lane_bytes` lanes (1 or 2

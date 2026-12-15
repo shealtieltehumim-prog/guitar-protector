@@ -301,6 +301,11 @@ pub const XMM_PAVG_RM: u8 = 0x57;
 pub const XMM_PMADDWD_RR: u8 = 0x58;
 /// `XMM_PMADDWD_RM dst_xmm, addr_reg` — same, src from memory.
 pub const XMM_PMADDWD_RM: u8 = 0x59;
+/// `XMM_PMULUDQ_RR dst_xmm, src_xmm` — PMULUDQ: multiply the low unsigned
+/// 32 bits of each 64-bit lane (dwords 0 and 2) into two 64-bit products.
+pub const XMM_PMULUDQ_RR: u8 = 0x5A;
+/// `XMM_PMULUDQ_RM dst_xmm, addr_reg` — same, src from memory.
+pub const XMM_PMULUDQ_RM: u8 = 0x5B;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -543,6 +548,18 @@ fn packed_madd_wd(a: u128, b: u128) -> u128 {
         out |= ((sum as u32) as u128) << (j * 32);
     }
     out
+}
+
+/// PMULUDQ — multiply the low unsigned 32 bits of each 64-bit lane (dwords
+/// 0 and 2) into two 64-bit products. Mirrors the lifter.
+fn packed_muludq(a: u128, b: u128) -> u128 {
+    let a0 = a & 0xFFFF_FFFF;
+    let b0 = b & 0xFFFF_FFFF;
+    let a1 = (a >> 64) & 0xFFFF_FFFF;
+    let b1 = (b >> 64) & 0xFFFF_FFFF;
+    let r0 = a0 * b0;
+    let r1 = a1 * b1;
+    (r0 & u64::MAX as u128) | ((r1 & u64::MAX as u128) << 64)
 }
 
 /// Saturating packed integer add/sub (1- or 2-byte lanes). `flags` bit0=sub,
@@ -1287,6 +1304,16 @@ impl Builder {
     }
     pub fn xmm_pmaddwd_rm(&mut self, dst: u8, addr: Reg) {
         self.u8(XMM_PMADDWD_RM);
+        self.u8(dst);
+        self.r(addr);
+    }
+    pub fn xmm_pmuludq_rr(&mut self, dst: u8, src: u8) {
+        self.u8(XMM_PMULUDQ_RR);
+        self.u8(dst);
+        self.u8(src);
+    }
+    pub fn xmm_pmuludq_rm(&mut self, dst: u8, addr: Reg) {
+        self.u8(XMM_PMULUDQ_RM);
         self.u8(dst);
         self.r(addr);
     }
@@ -2468,6 +2495,19 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, packed_madd_wd(a, b));
+                }
+                XMM_PMULUDQ_RR => {
+                    let (d, s) = (c.xmm()?, c.xmm()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, packed_muludq(a, b));
+                }
+                XMM_PMULUDQ_RM => {
+                    let (d, addr_reg) = (c.xmm()?, c.reg()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, packed_muludq(a, b));
                 }
                 BSF => {
                     let dst = c.reg()?;

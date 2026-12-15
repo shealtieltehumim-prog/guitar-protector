@@ -1710,6 +1710,13 @@ impl Compiler {
                     self.b.xmm_pmaddwd_rm(*dst, addr);
                 }
             },
+            Op::XmmPackedMulUdq { dst, src } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_pmuludq_rr(*dst, *s),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_pmuludq_rm(*dst, addr);
+                }
+            },
             Op::XmmMoveMask { dst, src, kind } => {
                 let k = match kind {
                     MaskKind::Byte => 0,
