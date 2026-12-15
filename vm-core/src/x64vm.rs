@@ -243,6 +243,15 @@ pub const XMM_PCMP_RM: u8 = 0x43;
 /// PMOVMSKB); `kind` is 0=byte(16 lanes), 1=ps(4), 2=pd(2). Writes the mask
 /// to `reg[dst_reg]`.
 pub const XMM_MOVMSK: u8 = 0x44;
+/// `XMM_PSHIFT_IMM dst_xmm, kind, lane_bytes, count` — packed shift by an
+/// immediate `count` (one byte). `kind` 0=shl, 1=shr(logical), 2=sar.
+pub const XMM_PSHIFT_IMM: u8 = 0x45;
+/// `XMM_PSHIFT_RR dst_xmm, count_xmm, kind, lane_bytes` — packed shift whose
+/// count is the low 64 bits of `count_xmm`.
+pub const XMM_PSHIFT_RR: u8 = 0x46;
+/// `XMM_PSHIFT_RM dst_xmm, addr_reg, kind, lane_bytes` — packed shift whose
+/// count is the low 64 bits of the m128 at `reg[addr_reg]`.
+pub const XMM_PSHIFT_RM: u8 = 0x47;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,6 +383,44 @@ fn packed_addsub(a: u128, b: u128, sub: bool, lane_bytes: u8) -> u128 {
         out |= rv << shift;
     }
     out
+}
+
+/// Packed integer shift over `16/lane_bytes` lanes by `count` (clamped).
+/// `kind` 0=shl, 1=shr(logical), 2=sar(arithmetic). `None` for a bad `kind`.
+/// Mirrors the lifter's `packed_shift`.
+fn packed_shift(a: u128, kind: u8, count: u64, lane_bytes: u8) -> Option<u128> {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let sign_bit = 1u128 << (bits - 1);
+    let lanes = 16 / lane_bytes as u32;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let v = (a >> shift) & lane_mask;
+        let r = if count >= bits as u64 {
+            match kind {
+                2 => {
+                    if v & sign_bit != 0 { lane_mask } else { 0 }
+                }
+                0 | 1 => 0,
+                _ => return None,
+            }
+        } else {
+            let c = count as u32;
+            match kind {
+                0 => (v << c) & lane_mask,
+                1 => v >> c,
+                2 => {
+                    let s = 128 - bits;
+                    let sx = ((v << s) as i128) >> s;
+                    ((sx >> c) as u128) & lane_mask
+                }
+                _ => return None,
+            }
+        };
+        out |= r << shift;
+    }
+    Some(out)
 }
 
 /// Sign-mask extraction (MOVMSKPS/PD, PMOVMSKB): `kind` 0=byte, 1=ps, 2=pd.
@@ -842,6 +889,27 @@ impl Builder {
         self.r(dst);
         self.u8(src);
         self.u8(kind);
+    }
+    pub fn xmm_pshift_imm(&mut self, dst: u8, kind: u8, lane_bytes: u8, count: u8) {
+        self.u8(XMM_PSHIFT_IMM);
+        self.u8(dst);
+        self.u8(kind);
+        self.u8(lane_bytes);
+        self.u8(count);
+    }
+    pub fn xmm_pshift_rr(&mut self, dst: u8, count_xmm: u8, kind: u8, lane_bytes: u8) {
+        self.u8(XMM_PSHIFT_RR);
+        self.u8(dst);
+        self.u8(count_xmm);
+        self.u8(kind);
+        self.u8(lane_bytes);
+    }
+    pub fn xmm_pshift_rm(&mut self, dst: u8, addr: Reg, kind: u8, lane_bytes: u8) {
+        self.u8(XMM_PSHIFT_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(kind);
+        self.u8(lane_bytes);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -1888,6 +1956,27 @@ impl Vm {
                     let (d, s, kind) = (c.reg()?, c.xmm()?, c.u8()?);
                     let v = self.get_xmm(s);
                     self.set(d, xmm_movemask(v, kind).ok_or(VmError::BadOpcode(kind))?)?;
+                }
+                XMM_PSHIFT_IMM => {
+                    let (d, kind, lane, count) = (c.xmm()?, c.u8()?, c.lane()?, c.u8()?);
+                    let a = self.get_xmm(d);
+                    let r = packed_shift(a, kind, count as u64, lane).ok_or(VmError::BadOpcode(kind))?;
+                    self.set_xmm(d, r);
+                }
+                XMM_PSHIFT_RR => {
+                    let (d, cx, kind, lane) = (c.xmm()?, c.xmm()?, c.u8()?, c.lane()?);
+                    let count = (self.get_xmm(cx) & u64::MAX as u128) as u64;
+                    let a = self.get_xmm(d);
+                    let r = packed_shift(a, kind, count, lane).ok_or(VmError::BadOpcode(kind))?;
+                    self.set_xmm(d, r);
+                }
+                XMM_PSHIFT_RM => {
+                    let (d, addr_reg, kind, lane) = (c.xmm()?, c.reg()?, c.u8()?, c.lane()?);
+                    let addr = self.get(addr_reg)?;
+                    let count = (self.load_mem128(addr, 8) & u64::MAX as u128) as u64;
+                    let a = self.get_xmm(d);
+                    let r = packed_shift(a, kind, count, lane).ok_or(VmError::BadOpcode(kind))?;
+                    self.set_xmm(d, r);
                 }
                 BSF => {
                     let dst = c.reg()?;

@@ -3604,3 +3604,97 @@ fn movmskps_movmskpd_ground_truth() {
         compare_once_xmm("movmskpd", trial, &lpd, &ppd, [0u64; 16], [false; 6], xmm, None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Packed integer shifts (PSLLW/D/Q, PSRLW/D/Q, PSRAW/D) by imm / xmm / mem
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_shift_imm() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("psllw", |a| a.psllw(xmm0, 3u32).map(|_| ())),
+        ("pslld", |a| a.pslld(xmm0, 5u32).map(|_| ())),
+        ("psllq", |a| a.psllq(xmm0, 10u32).map(|_| ())),
+        ("psrlw", |a| a.psrlw(xmm0, 3u32).map(|_| ())),
+        ("psrld", |a| a.psrld(xmm0, 5u32).map(|_| ())),
+        ("psrlq", |a| a.psrlq(xmm0, 10u32).map(|_| ())),
+        ("psraw", |a| a.psraw(xmm0, 3u32).map(|_| ())),
+        ("psrad", |a| a.psrad(xmm0, 5u32).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x58F7_0000 + name.len() as u64);
+        for trial in 0..60 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
+fn psrad_arithmetic_and_overshift_ground_truth() {
+    // psrad xmm0, 4 — arithmetic (sign-replicating) right shift of 32-bit lanes.
+    let bytes = asm(|a| a.psrad(xmm0, 4u32).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported);
+    let mut m = Machine::new();
+    // lane0 = 0x80000000 (-2^31) >>a 4 = 0xF8000000; lane1 = 0x00000010 >>a 4 = 1
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0010_8000_0000u128;
+    assert!(m.run(&lifted.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0xF800_0000, "arith shift sign-fills");
+    assert_eq!((m.xmm[0] >> 32) & 0xFFFF_FFFF, 0x0000_0001, "positive lane");
+
+    // Over-shift: psrld xmm0, 40 (>= 32) zeroes each 32-bit lane.
+    let bytes = asm(|a| a.psrld(xmm0, 40u32).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = !0u128;
+    assert!(m.run(&lifted.ops));
+    assert_eq!(m.xmm[0], 0, "logical over-shift zeroes lanes");
+
+    // Over-shift arithmetic: psrad xmm0, 40 fills each lane with its sign.
+    let bytes = asm(|a| a.psrad(xmm0, 40u32).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x7FFFFFFF_80000000_00000001_FFFFFFFFu128;
+    assert!(m.run(&lifted.ops));
+    // lanes: 0xFFFFFFFF(neg)->all ones; 0x00000001(pos)->0; 0x80000000(neg)->all
+    // ones; 0x7FFFFFFF(pos)->0.
+    assert_eq!(m.xmm[0], 0x00000000_FFFFFFFF_00000000_FFFFFFFFu128, "arith over-shift sign-fills per lane");
+}
+
+#[test]
+fn packed_shift_xmm_and_mem_count() {
+    // pslld xmm0, xmm1 (count from xmm1 low 64) and psrlq xmm0, [rax].
+    let rr = asm(|a| a.pslld(xmm0, xmm1).map(|_| ()));
+    let rm = asm(|a| a.psrlq(xmm0, xmmword_ptr(rax)).map(|_| ()));
+    let lrr = lift(&rr, 0x1000);
+    let lrm = lift(&rm, 0x1000);
+    assert!(lrr.fully_supported, "pslld xmm should lift: {:?}", lrr.ops);
+    assert!(lrm.fully_supported, "psrlq mem should lift: {:?}", lrm.ops);
+    let prr = compile(&lrr).unwrap();
+    let prm = compile(&lrm).unwrap();
+    let mut rng = Rng(0x58F7_C001);
+    for trial in 0..60 {
+        // xmm-count form; vary the count including over-shift values.
+        let mut xmm = [0u128; 16];
+        xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        xmm[1] = (rng.next() % 40) as u128; // 0..39, exercises >= 32 over-shift
+        compare_once_xmm("pslld_xmm", trial, &lrr, &prr, [0u64; 16], [false; 6], xmm, None);
+
+        // mem-count form.
+        let mut gpr = [0u64; 16];
+        gpr[RAX as usize] = MEM_BASE + 0x80;
+        let mut xmm = [0u128; 16];
+        xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        let count = (rng.next() % 80) as u64; // exercises >= 64 over-shift
+        let mut seed = vec![0u8; 0xA0];
+        seed[0x80..0x88].copy_from_slice(&count.to_le_bytes());
+        compare_once_xmm("psrlq_mem", trial, &lrm, &prm, gpr, [false; 6], xmm, Some(&seed));
+    }
+}

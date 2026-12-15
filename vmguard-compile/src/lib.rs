@@ -30,7 +30,7 @@ use vm_core::x64vm::Label;
 use vmguard_lift::{
     AluKind, AluSrc, BitCountKind, BitTestKind, Cc, ExtSrc, FpArithKind, Gpr, Lifted, MaskKind,
     MemRef, Op, Operand, RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind, StringKind,
-    UnKind, Width, XmmBitKind, XmmMem,
+    UnKind, Width, XmmBitKind, XmmMem, XmmShiftCount,
 };
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
@@ -1660,6 +1660,21 @@ impl Compiler {
                 let tmp = self.b.reg();
                 self.b.xmm_movmsk(tmp, *src, k);
                 self.write_gpr(*dst, dst.width, tmp);
+            }
+            Op::XmmShift { kind, dst, count, lane_bytes } => {
+                let k = match kind {
+                    ShiftKind::Shl => 0,
+                    ShiftKind::Shr => 1,
+                    ShiftKind::Sar => 2,
+                };
+                match count {
+                    XmmShiftCount::Imm(i) => self.b.xmm_pshift_imm(*dst, k, *lane_bytes, *i),
+                    XmmShiftCount::Xmm(s) => self.b.xmm_pshift_rr(*dst, *s, k, *lane_bytes),
+                    XmmShiftCount::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pshift_rm(*dst, addr, k, *lane_bytes);
+                    }
+                }
             }
             Op::SignExtendAx { dst_width } => {
                 let sw = match dst_width {

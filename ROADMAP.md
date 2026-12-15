@@ -1460,6 +1460,33 @@ end-to-end (PCMP* + MOVMSK* + the existing Jcc). **Next:** packed
 shifts (PSLLW/D/Q, PSRLW/D/Q, PSRAW/D by imm8 or XMM count) and the
 SHUF/UNPCK/PSHUFD lane shuffles.
 
+### Increment 36 — packed integer shifts (PSLL/PSRL/PSRA W/D/Q)
+
+`Op::XmmShift { kind, dst, count, lane_bytes }` reuses the scalar
+`ShiftKind` (Shl/Shr/Sar). Per lane: shift by `count`; a count ≥ the
+lane width yields 0 (logical) or the replicated sign (arithmetic),
+matching the hardware's clamping. The count comes from an imm8, the
+low 64 bits of an XMM register, or an m128 — a new `XmmShiftCount`
+enum. PSRA has only W/D lanes in SSE2. VM: `XMM_PSHIFT_IMM` (0x45),
+`XMM_PSHIFT_RR` (0x46, count from XMM), `XMM_PSHIFT_RM` (0x47, count
+from memory); shared `packed_shift` helper.
+
+**Tests:** 3 new pipeline tests (115 total). `packed_shift_imm` runs
+all eight mnemonics; `psrad_arithmetic_and_overshift_ground_truth`
+asserts exact results — arithmetic shift sign-fills (0x80000000 ≫ₐ4 =
+0xF8000000), a logical over-shift (≥ width) zeroes lanes, and an
+arithmetic over-shift fills each lane with its own sign; `packed_shift_
+xmm_and_mem_count` covers the XMM-count and memory-count forms,
+deliberately including over-shift counts.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 115 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+**Next:** the lane shuffles/unpacks — PSHUFD, SHUFPS/PD, PUNPCKL/H*,
+MOVLHPS/MOVHLPS — then MOVD/MOVQ (GPR↔XMM), after which the SSE2
+surface a C/C++ compiler emits is essentially all virtualizable; AVX
+(VEX, 3-operand/256-bit) stays a VM-exit candidate.
+
 ---
 
 # Roadmap, honestly

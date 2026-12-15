@@ -227,6 +227,15 @@ pub enum XmmMem {
     Mem(MemRef),
 }
 
+/// The shift-count source for a packed shift (PSLL/PSRL/PSRA). An immediate,
+/// or the low 64 bits of an XMM register / m128.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XmmShiftCount {
+    Imm(u8),
+    Xmm(u8),
+    Mem(MemRef),
+}
+
 /// Scalar floating-point arithmetic kind (ADDSS/SD, SUBSS/SD, …).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FpArithKind {
@@ -566,6 +575,12 @@ pub enum Op {
     /// of the XMM source `src` into the low bits of the GPR `dst` (the rest
     /// zeroed). `src` is always an XMM register (no memory form).
     XmmMoveMask { dst: Gpr, src: u8, kind: MaskKind },
+    /// Packed integer shift: PSLLW/D/Q, PSRLW/D/Q (logical) and PSRAW/D
+    /// (arithmetic). Each lane of `lane_bytes` is shifted by `count`; a count
+    /// ≥ the lane width produces 0 (logical) or the replicated sign
+    /// (arithmetic). `kind` reuses `ShiftKind` (Shl/Shr/Sar). PSRA has no
+    /// 64-bit lane form in SSE2.
+    XmmShift { kind: ShiftKind, dst: u8, count: XmmShiftCount, lane_bytes: u8 },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1078,6 +1093,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq => true,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
+        Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
     }
@@ -1257,6 +1273,35 @@ fn lift_sse(instr: &Instruction) -> Op {
                 _ => return unsupported(instr),
             };
             return Op::XmmMoveMask { dst, src, kind };
+        }
+        Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => {
+            let kind = match instr.mnemonic() {
+                Psllw | Pslld | Psllq => ShiftKind::Shl,
+                Psrlw | Psrld | Psrlq => ShiftKind::Shr,
+                _ => ShiftKind::Sar, // Psraw | Psrad
+            };
+            let lane_bytes = match instr.mnemonic() {
+                Psllw | Psrlw | Psraw => 2,
+                Pslld | Psrld | Psrad => 4,
+                _ => 8, // Psllq | Psrlq
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let count = match instr.op_kind(1) {
+                OpKind::Immediate8 => XmmShiftCount::Imm(instr.immediate8()),
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(x) => XmmShiftCount::Xmm(x),
+                    None => return unsupported(instr),
+                },
+                OpKind::Memory => match mem_ref(instr) {
+                    Some(m) => XmmShiftCount::Mem(m),
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            return Op::XmmShift { kind, dst, count, lane_bytes };
         }
         _ => {}
     }
@@ -2202,6 +2247,15 @@ impl Machine {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
                 }
+                Op::XmmShift { kind, dst, count, lane_bytes } => {
+                    let cnt: u64 = match count {
+                        XmmShiftCount::Imm(i) => *i as u64,
+                        XmmShiftCount::Xmm(s) => (self.xmm[*s as usize] & u64::MAX as u128) as u64,
+                        XmmShiftCount::Mem(m) => self.load_n(self.ea(m), 8) as u64,
+                    };
+                    let a = self.xmm[*dst as usize];
+                    self.xmm[*dst as usize] = packed_shift(a, *kind, cnt, *lane_bytes);
+                }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {
                         Width::W16 => Width::W8,
@@ -2658,6 +2712,42 @@ fn packed_addsub(a: u128, b: u128, sub: bool, lane_bytes: u8) -> u128 {
             av.wrapping_add(bv)
         } & lane_mask;
         out |= rv << shift;
+    }
+    out
+}
+
+/// Packed integer shift over `16 / lane_bytes` lanes by `count` (clamped: a
+/// count ≥ the lane width yields 0 for logical shifts, or the replicated sign
+/// for arithmetic). `kind` is Shl/Shr (logical)/Sar (arithmetic). Mirrored in
+/// vm-core.
+fn packed_shift(a: u128, kind: ShiftKind, count: u64, lane_bytes: u8) -> u128 {
+    let bits = lane_bytes as u32 * 8;
+    let lane_mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let sign_bit = 1u128 << (bits - 1);
+    let lanes = 16 / lane_bytes as u32;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let v = (a >> shift) & lane_mask;
+        let r = if count >= bits as u64 {
+            match kind {
+                ShiftKind::Sar if v & sign_bit != 0 => lane_mask,
+                _ => 0,
+            }
+        } else {
+            let c = count as u32;
+            match kind {
+                ShiftKind::Shl => (v << c) & lane_mask,
+                ShiftKind::Shr => v >> c,
+                ShiftKind::Sar => {
+                    // Sign-extend to i128, arithmetic-shift, re-mask.
+                    let s = 128 - bits;
+                    let sx = ((v << s) as i128) >> s;
+                    ((sx >> c) as u128) & lane_mask
+                }
+            }
+        };
+        out |= r << shift;
     }
     out
 }
