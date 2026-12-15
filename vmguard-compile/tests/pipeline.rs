@@ -3537,3 +3537,70 @@ fn pcmpeqd_mem_operand() {
         compare_once_xmm("pcmpeqd_mem", trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Sign-mask extraction (PMOVMSKB / MOVMSKPS / MOVMSKPD) -> GPR
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pmovmskb_ground_truth() {
+    // pmovmskb eax, xmm1 — bit i = MSB of byte i.
+    let bytes = asm(|a| a.pmovmskb(eax, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "PMOVMSKB should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).expect("compile pmovmskb");
+
+    // All high bits set -> 0xFFFF; alternate -> 0x... ; none -> 0.
+    let cases: [(u128, u64); 4] = [
+        (0u128, 0),
+        (!0u128, 0xFFFF),
+        // byte i = 0x80 for even i, 0x00 for odd -> bits 0,2,4,... set = 0x5555
+        (0x0080_0080_0080_0080_0080_0080_0080_0080u128, 0x5555),
+        // only the top byte's MSB set -> bit 15 = 0x8000
+        (0x8000_0000_0000_0000_0000_0000_0000_0000u128, 0x8000),
+    ];
+    for (trial, (v, expect)) in cases.into_iter().enumerate() {
+        let mut m = Machine::new();
+        m.xmm[1] = v;
+        assert!(m.run(&lifted.ops));
+        assert_eq!(m.gpr[RAX as usize], expect, "pmovmskb({v:#034x})");
+        let mut xmm = [0u128; 16];
+        xmm[1] = v;
+        compare_once_xmm("pmovmskb", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+    }
+}
+
+#[test]
+fn movmskps_movmskpd_ground_truth() {
+    // movmskps eax, xmm1 — 4 bits, one per 32-bit lane sign.
+    let bps = asm(|a| a.movmskps(eax, xmm1).map(|_| ()));
+    let lps = lift(&bps, 0x1000);
+    assert!(lps.fully_supported);
+    let mut m = Machine::new();
+    // lane signs: lane0=1 (bit31), lane1=0, lane2=1 (bit95), lane3=0 -> 0b0101=5
+    m.xmm[1] = 0x0000_0000_8000_0000_0000_0000_8000_0000u128;
+    assert!(m.run(&lps.ops));
+    assert_eq!(m.gpr[RAX as usize], 0b0101, "movmskps lane-sign mask");
+
+    // movmskpd eax, xmm1 — 2 bits, one per 64-bit lane sign.
+    let bpd = asm(|a| a.movmskpd(eax, xmm1).map(|_| ()));
+    let lpd = lift(&bpd, 0x1000);
+    assert!(lpd.fully_supported);
+    let mut m = Machine::new();
+    // lane0 sign (bit63)=1, lane1 sign (bit127)=1 -> 0b11 = 3
+    m.xmm[1] = 0x8000_0000_0000_0000_8000_0000_0000_0000u128;
+    assert!(m.run(&lpd.ops));
+    assert_eq!(m.gpr[RAX as usize], 0b11, "movmskpd lane-sign mask");
+
+    // VM agreement over random inputs for both.
+    let pps = compile(&lps).unwrap();
+    let ppd = compile(&lpd).unwrap();
+    let mut rng = Rng(0x535A_0001);
+    for trial in 0..100 {
+        let v = ((rng.next() as u128) << 64) | rng.next() as u128;
+        let mut xmm = [0u128; 16];
+        xmm[1] = v;
+        compare_once_xmm("movmskps", trial, &lps, &pps, [0u64; 16], [false; 6], xmm, None);
+        compare_once_xmm("movmskpd", trial, &lpd, &ppd, [0u64; 16], [false; 6], xmm, None);
+    }
+}

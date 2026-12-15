@@ -1436,6 +1436,30 @@ protect 7.  clippy clean; Windows check passes.
 GPR — the usual companion to PCMP for "did any lane match"), then
 packed shifts and the SHUF/UNPCK shuffles.
 
+### Increment 35 — sign-mask extraction (PMOVMSKB/MOVMSKPS/MOVMSKPD → GPR)
+
+The companion to PCMP: `Op::XmmMoveMask { dst, src, kind }` gathers one
+bit per lane from an XMM source into the low bits of a GPR. PMOVMSKB
+takes the MSB of each of 16 bytes (→ 16-bit mask); MOVMSKPS the sign
+of each of 4 single lanes; MOVMSKPD the sign of each of 2 double lanes.
+`src` is always an XMM register (no memory form). VM: `XMM_MOVMSK`
+(0x44) writes the mask to a register; the compiler applies `write_gpr`
+for GPR-width semantics. Shared `xmm_movemask` helper.
+
+**Tests:** 2 new pipeline tests (112 total), both asserting exact
+ground truth: `pmovmskb_ground_truth` (all-set → 0xFFFF, alternating
+→ 0x5555, top-byte-only → 0x8000) and `movmskps_movmskpd_ground_truth`
+(specific lane-sign patterns → 0b0101 / 0b11), plus random-input VM
+agreement.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 112 · vm-core 196 ·
+protect 7.  clippy clean; Windows check passes.
+
+The compare→mask→branch SIMD idiom is now fully virtualizable
+end-to-end (PCMP* + MOVMSK* + the existing Jcc). **Next:** packed
+shifts (PSLLW/D/Q, PSRLW/D/Q, PSRAW/D by imm8 or XMM count) and the
+SHUF/UNPCK/PSHUFD lane shuffles.
+
 ---
 
 # Roadmap, honestly

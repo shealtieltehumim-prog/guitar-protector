@@ -239,6 +239,10 @@ pub const XMM_PCMP_RR: u8 = 0x42;
 /// `XMM_PCMP_RM dst_xmm, addr_reg, gt, lane_bytes` — same with a 128-bit
 /// memory source.
 pub const XMM_PCMP_RM: u8 = 0x43;
+/// `XMM_MOVMSK dst_reg, src_xmm, kind` — sign-mask extraction (MOVMSKPS/PD,
+/// PMOVMSKB); `kind` is 0=byte(16 lanes), 1=ps(4), 2=pd(2). Writes the mask
+/// to `reg[dst_reg]`.
+pub const XMM_MOVMSK: u8 = 0x44;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,6 +374,24 @@ fn packed_addsub(a: u128, b: u128, sub: bool, lane_bytes: u8) -> u128 {
         out |= rv << shift;
     }
     out
+}
+
+/// Sign-mask extraction (MOVMSKPS/PD, PMOVMSKB): `kind` 0=byte, 1=ps, 2=pd.
+/// `None` for an out-of-range `kind`. Mirrors the lifter's `xmm_movemask`.
+fn xmm_movemask(v: u128, kind: u8) -> Option<u64> {
+    let (lanes, stride, bit) = match kind {
+        0 => (16u32, 8u32, 7u32),
+        1 => (4, 32, 31),
+        2 => (2, 64, 63),
+        _ => return None,
+    };
+    let mut mask = 0u64;
+    for i in 0..lanes {
+        if (v >> (i * stride + bit)) & 1 != 0 {
+            mask |= 1u64 << i;
+        }
+    }
+    Some(mask)
 }
 
 /// Packed integer compare over `16/lane_bytes` lanes. `gt`=false equality,
@@ -814,6 +836,12 @@ impl Builder {
         self.r(addr);
         self.u8(gt as u8);
         self.u8(lane_bytes);
+    }
+    pub fn xmm_movmsk(&mut self, dst: Reg, src: u8, kind: u8) {
+        self.u8(XMM_MOVMSK);
+        self.r(dst);
+        self.u8(src);
+        self.u8(kind);
     }
     pub fn bsf(&mut self, dst: Reg, src: Reg, zf: Reg, width: MemWidth) {
         self.u8(BSF);
@@ -1855,6 +1883,11 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, packed_cmp(a, b, gt, lane));
+                }
+                XMM_MOVMSK => {
+                    let (d, s, kind) = (c.reg()?, c.xmm()?, c.u8()?);
+                    let v = self.get_xmm(s);
+                    self.set(d, xmm_movemask(v, kind).ok_or(VmError::BadOpcode(kind))?)?;
                 }
                 BSF => {
                     let dst = c.reg()?;

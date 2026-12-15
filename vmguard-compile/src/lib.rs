@@ -28,9 +28,9 @@
 use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
 use vmguard_lift::{
-    AluKind, AluSrc, BitCountKind, BitTestKind, Cc, ExtSrc, FpArithKind, Gpr, Lifted, MemRef, Op,
-    Operand, RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind, StringKind, UnKind, Width,
-    XmmBitKind, XmmMem,
+    AluKind, AluSrc, BitCountKind, BitTestKind, Cc, ExtSrc, FpArithKind, Gpr, Lifted, MaskKind,
+    MemRef, Op, Operand, RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind, StringKind,
+    UnKind, Width, XmmBitKind, XmmMem,
 };
 
 /// Virtual-register index of flag CF; PF,AF,ZF,SF,OF follow at 17..=21.
@@ -1651,6 +1651,16 @@ impl Compiler {
                     self.b.xmm_pcmp_rm(*dst, addr, *gt, *lane_bytes);
                 }
             },
+            Op::XmmMoveMask { dst, src, kind } => {
+                let k = match kind {
+                    MaskKind::Byte => 0,
+                    MaskKind::Ps => 1,
+                    MaskKind::Pd => 2,
+                };
+                let tmp = self.b.reg();
+                self.b.xmm_movmsk(tmp, *src, k);
+                self.write_gpr(*dst, dst.width, tmp);
+            }
             Op::SignExtendAx { dst_width } => {
                 let sw = match dst_width {
                     Width::W16 => Width::W8,

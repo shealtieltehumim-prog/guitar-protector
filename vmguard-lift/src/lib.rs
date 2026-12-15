@@ -248,6 +248,17 @@ pub enum XmmBitKind {
     AndNot,
 }
 
+/// Sign-mask extraction kind for MOVMSKPS/MOVMSKPD/PMOVMSKB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskKind {
+    /// PMOVMSKB: MSB of each of the 16 bytes → 16-bit mask.
+    Byte,
+    /// MOVMSKPS: sign bit of each of the 4 single-precision lanes → 4-bit mask.
+    Ps,
+    /// MOVMSKPD: sign bit of each of the 2 double-precision lanes → 2-bit mask.
+    Pd,
+}
+
 /// Bit-counting variant: POPCNT, LZCNT, or TZCNT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitCountKind {
@@ -551,6 +562,10 @@ pub enum Op {
     /// sets the lane to all-ones if the predicate holds, else all-zeros.
     /// `src` is an XMM reg or m128.
     XmmPackedCmp { gt: bool, dst: u8, src: XmmMem, lane_bytes: u8 },
+    /// Sign-mask extraction MOVMSKPS/MOVMSKPD/PMOVMSKB: gather one bit per lane
+    /// of the XMM source `src` into the low bits of the GPR `dst` (the rest
+    /// zeroed). `src` is always an XMM register (no memory form).
+    XmmMoveMask { dst: Gpr, src: u8, kind: MaskKind },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1062,6 +1077,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Xorps | Xorpd | Andps | Andpd | Orps | Orpd | Andnps | Andnpd => true,
         Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq => true,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
+        Pmovmskb | Movmskps | Movmskpd => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
     }
@@ -1225,6 +1241,22 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedCmp { gt, dst, src, lane_bytes };
+        }
+        Pmovmskb | Movmskps | Movmskpd => {
+            let kind = match instr.mnemonic() {
+                Pmovmskb => MaskKind::Byte,
+                Movmskps => MaskKind::Ps,
+                _ => MaskKind::Pd,
+            };
+            let dst = match dst_reg(instr) {
+                Some(g) if matches!(g.width, Width::W32 | Width::W64) => g,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(XmmMem::Xmm(s)) => s,
+                _ => return unsupported(instr),
+            };
+            return Op::XmmMoveMask { dst, src, kind };
         }
         _ => {}
     }
@@ -2166,6 +2198,10 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_cmp(a, b, *gt, *lane_bytes);
                 }
+                Op::XmmMoveMask { dst, src, kind } => {
+                    let v = self.xmm[*src as usize];
+                    self.write(*dst, xmm_movemask(v, *kind));
+                }
                 Op::SignExtendAx { dst_width } => {
                     let src_width = match dst_width {
                         Width::W16 => Width::W8,
@@ -2624,6 +2660,23 @@ fn packed_addsub(a: u128, b: u128, sub: bool, lane_bytes: u8) -> u128 {
         out |= rv << shift;
     }
     out
+}
+
+/// Sign-mask extraction (MOVMSKPS/PD, PMOVMSKB): gather one bit per lane into
+/// the low bits of a u64. Mirrored in vm-core.
+fn xmm_movemask(v: u128, kind: MaskKind) -> u64 {
+    let (lanes, stride, bit) = match kind {
+        MaskKind::Byte => (16u32, 8u32, 7u32),
+        MaskKind::Ps => (4, 32, 31),
+        MaskKind::Pd => (2, 64, 63),
+    };
+    let mut mask = 0u64;
+    for i in 0..lanes {
+        if (v >> (i * stride + bit)) & 1 != 0 {
+            mask |= 1u64 << i;
+        }
+    }
+    mask
 }
 
 /// Packed integer compare over `16 / lane_bytes` lanes. `gt`=false → equality
