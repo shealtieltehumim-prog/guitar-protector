@@ -4713,6 +4713,88 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn fp_haddsub_ground_truth() {
+    let mk4 = |a: f32, b: f32, c: f32, d: f32| {
+        (f32::to_bits(a) as u128)
+            | ((f32::to_bits(b) as u128) << 32)
+            | ((f32::to_bits(c) as u128) << 64)
+            | ((f32::to_bits(d) as u128) << 96)
+    };
+    let mk2 = |a: f64, b: f64| (f64::to_bits(a) as u128) | ((f64::to_bits(b) as u128) << 64);
+
+    // HADDPS xmm0, xmm1 (SSE): low from dst pairs, high from src pairs.
+    let b = asm(|a| a.haddps(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "haddps should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = mk4(1.0, 2.0, 3.0, 4.0);
+    m.xmm[1] = mk4(10.0, 20.0, 30.0, 40.0);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], mk4(3.0, 7.0, 30.0, 70.0), "haddps");
+
+    // HSUBPD xmm0, xmm1 (SSE): [dst.d0-dst.d1, src.d0-src.d1].
+    let b = asm(|a| a.hsubpd(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = mk2(5.0, 2.0);
+    m.xmm[1] = mk2(100.0, 30.0);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], mk2(3.0, 70.0), "hsubpd");
+
+    // VHADDPS xmm0, xmm1, xmm2 (VEX, distinct): low from src1, high from src2.
+    let b = asm(|a| a.vhaddps(xmm0, xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vhaddps should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128;
+    m.xmm[1] = mk4(1.0, 2.0, 3.0, 4.0);
+    m.xmm[2] = mk4(10.0, 20.0, 30.0, 40.0);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], mk4(3.0, 7.0, 30.0, 70.0), "vhaddps");
+
+    // VHSUBPD xmm0, xmm1, xmm0 (VEX, dst==src2): [src1.d0-src1.d1, src2.d0-src2.d1].
+    let b = asm(|a| a.vhsubpd(xmm0, xmm1, xmm0).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = mk2(5.0, 2.0); // src1
+    m.xmm[0] = mk2(100.0, 30.0); // src2(=dst)
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], mk2(3.0, 70.0), "vhsubpd dst==src2");
+}
+
+#[test]
+fn fp_haddsub_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("haddps", |a| a.haddps(xmm0, xmm1).map(|_| ())),
+        ("haddpd", |a| a.haddpd(xmm2, xmm3).map(|_| ())),
+        ("hsubps", |a| a.hsubps(xmm4, xmm5).map(|_| ())),
+        ("hsubpd", |a| a.hsubpd(xmm6, xmm7).map(|_| ())),
+        ("vhaddps", |a| a.vhaddps(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vhaddpd_d_s1", |a| a.vhaddpd(xmm0, xmm0, xmm1).map(|_| ())),
+        ("vhsubps", |a| a.vhsubps(xmm3, xmm4, xmm5).map(|_| ())),
+        ("vhsubpd_d_s2", |a| a.vhsubpd(xmm6, xmm7, xmm6).map(|_| ())),
+        ("vhaddps_same", |a| a.vhaddps(xmm8, xmm8, xmm8).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_4ADFu64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..40 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                let a = (rng.next() as f64 / 1e9) - 2.0;
+                let bb = (rng.next() as f64 / 1e9) - 2.0;
+                *lane = (f64::to_bits(a) as u128) | ((f64::to_bits(bb) as u128) << 64);
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_blendvar_ground_truth() {
     // VPBLENDVB xmm0, xmm1, xmm2, xmm3: per byte, mask high bit → src2 else src1.
     let b = asm(|a| a.vpblendvb(xmm0, xmm1, xmm2, xmm3).map(|_| ()));

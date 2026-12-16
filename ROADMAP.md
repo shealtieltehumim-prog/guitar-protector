@@ -2722,6 +2722,26 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 93 — FP horizontal add/sub: SSE **and** VEX (gap fill)
+
+Fills the gap flagged at inc87: HADDPS/HADDPD/HSUBPS/HSUBPD and their
+VEX forms VHADDPS/PD, VHSUBPS/PD were unimplemented at every layer. Adds
+the full stack: a **new VM opcode** XMM_FHADDSUB_RR/RM (0x7C/0x7D) with
+builder, dispatch, and a `fp_haddsub_packed` helper mirrored bit-for-bit
+between vm-core and the lifter's reference interpreter (built on the
+exact-SSE `fp_scalar`); `Op::XmmFpHAddSub` (SSE 2-operand) and
+`Op::XmmFpHAddSub3` (VEX 3-operand via the scratch XMM). The result's
+low half pairs adjacent lanes of the first source, the high half pairs
+adjacent lanes of the second (non-commutative); `double` picks 2×f64 vs
+4×f32, `sub` picks subtract. Register and memory src. 2 new pipeline
+tests (226 total): `fp_haddsub_ground_truth` (HADDPS `[1,2,3,4]/[10,20,30,40]
+→[3,7,30,70]`, HSUBPD, VHADDPS distinct, VHSUBPD `dst==src2`) and a
+9-variant sweep over all four ops × SSE/VEX and aliasing shapes on finite
+seeded values.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 226 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 **AVX-128 3-operand build-out — status after inc91.** The VEX.128
 surface now covers, each verified bit-exactly against the reference
 interpreter: bitwise, packed add/sub (incl. saturating), packed
@@ -2729,11 +2749,12 @@ compare, packed multiply (incl. PMADDWD/PMULUDQ/PMULHRSW/PMADDUBSW),
 min/max, byte shuffle, pack, unpack/interleave, packed & scalar FP
 arithmetic, packed shifts, PALIGNR, PSADBW, PSIGN, integer horizontal
 add/sub, immediate blends, VROUND (packed + scalar), VDPPS/VDPPD, plus
-the single-source pure-frontend VPABS / VPMOVSX/ZX / VPSHUFD. **Still
-open:** variable-mask blends (VPBLENDVB/VBLENDVPS/VBLENDVPD — genuinely
-4-operand), FP horizontal (HADDPS/HSUBPS etc. — unimplemented at every
-layer, SSE included), and 256-bit YMM (needs a YMM bank across
-Machine/Vm/runtime/stub). None blocks the others.
+the single-source pure-frontend VPABS / VPMOVSX/ZX / VPSHUFD. Variable-mask
+blends (inc92) and FP horizontal (inc93, SSE + VEX) have since closed
+two of the three gaps this note first listed. **Still open:** 256-bit
+YMM (needs a YMM bank across Machine/Vm/runtime/stub) — the one
+remaining large dedicated effort. Milestone 3 (mutation / packing /
+anti-analysis) also remains, independent of the SIMD surface.
 
 ---
 

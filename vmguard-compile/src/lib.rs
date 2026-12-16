@@ -2016,6 +2016,26 @@ impl Compiler {
                 }
                 self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
             }
+            Op::XmmFpHAddSub { sub, double, dst, src } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_fhaddsub_rr(*dst, *s, *sub, *double),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_fhaddsub_rm(*dst, addr, *sub, *double);
+                }
+            },
+            Op::XmmFpHAddSub3 { sub, double, dst, src1, src2 } => {
+                // Non-commutative: low result lanes from src1, high from src2.
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_fhaddsub_rr(VEX_SCRATCH, *s, *sub, *double),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_fhaddsub_rm(VEX_SCRATCH, addr, *sub, *double);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmPackedSign { lane_bytes, dst, src } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_psign_rr(*dst, *s, *lane_bytes),
                 XmmMem::Mem(m) => {

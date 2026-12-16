@@ -753,6 +753,11 @@ pub enum Op {
     /// is an XMM reg or m128.
     XmmHAddSub { sub: bool, sat: bool, lane_bytes: u8, dst: u8, src: XmmMem },
     XmmHAddSub3 { sub: bool, sat: bool, lane_bytes: u8, dst: u8, src1: u8, src2: XmmMem },
+    /// HADDPS/HADDPD/HSUBPS/HSUBPD — packed horizontal FP add/sub: the result's
+    /// low half pairs adjacent lanes of `dst`, the high half pairs adjacent lanes
+    /// of `src`. `double` selects 2×f64 vs 4×f32; `sub` picks subtract.
+    XmmFpHAddSub { sub: bool, double: bool, dst: u8, src: XmmMem },
+    XmmFpHAddSub3 { sub: bool, double: bool, dst: u8, src1: u8, src2: XmmMem },
     /// PSIGNB/PSIGNW/PSIGND — per `lane_bytes` (1/2/4) lane: negate the `dst`
     /// lane if the `src` lane is negative, zero it if `src` is zero, else
     /// leave it. `src` is an XMM reg or m128.
@@ -1364,6 +1369,8 @@ fn is_sse(instr: &Instruction) -> bool {
         Vphaddw | Vphaddd | Vphsubw | Vphsubd | Vphaddsw | Vphsubsw => {
             instr.op_register(0).is_xmm()
         }
+        Haddps | Haddpd | Hsubps | Hsubpd => true,
+        Vhaddps | Vhaddpd | Vhsubps | Vhsubpd => instr.op_register(0).is_xmm(),
         Psignb | Psignw | Psignd => true,
         Pmaddubsw => true,
         Pmulhrsw => true,
@@ -2102,6 +2109,39 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmHAddSub3 { sub, sat, lane_bytes, dst, src1, src2 };
+        }
+        Haddps | Haddpd | Hsubps | Hsubpd => {
+            let sub = matches!(instr.mnemonic(), Hsubps | Hsubpd);
+            let double = matches!(instr.mnemonic(), Haddpd | Hsubpd);
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmFpHAddSub { sub, double, dst, src };
+        }
+        Vhaddps | Vhaddpd | Vhsubps | Vhsubpd => {
+            let sub = matches!(instr.mnemonic(), Vhsubps | Vhsubpd);
+            let double = matches!(instr.mnemonic(), Vhaddpd | Vhsubpd);
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmFpHAddSub3 { sub, double, dst, src1, src2 };
         }
         Psignb | Psignw | Psignd => {
             let lane_bytes = match instr.mnemonic() {
@@ -3875,6 +3915,22 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_haddsub(d, s, *sub, *sat, *lane_bytes);
                 }
+                Op::XmmFpHAddSub { sub, double, dst, src } => {
+                    let d = self.xmm[*dst as usize];
+                    let s = match src {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = fp_haddsub_packed(d, s, *sub, *double);
+                }
+                Op::XmmFpHAddSub3 { sub, double, dst, src1, src2 } => {
+                    let d = self.xmm[*src1 as usize]; // low result lanes
+                    let s = match src2 {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize], // high result lanes
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = fp_haddsub_packed(d, s, *sub, *double);
+                }
                 Op::XmmPackedSign { lane_bytes, dst, src } => {
                     let d = self.xmm[*dst as usize];
                     let s = match src {
@@ -4506,6 +4562,29 @@ fn fp_arith_packed(a: u128, b: u128, kind: FpArithKind, double: bool) -> u128 {
         let bv = ((b >> shift) & lane_mask) as u64;
         let r = fp_scalar(av, bv, kind, double);
         out |= ((r as u128) & lane_mask) << shift;
+    }
+    out
+}
+
+/// Packed horizontal FP add/sub (HADDPS/HADDPD/HSUBPS/HSUBPD). The result's low
+/// half pairs adjacent lanes of `a`, the high half pairs adjacent lanes of `b`;
+/// each output lane is `lo (op) hi` where `op` subtracts when `sub`. Exact per
+/// `fp_scalar`, and mirrored bit-for-bit in vm-core.
+fn fp_haddsub_packed(a: u128, b: u128, sub: bool, double: bool) -> u128 {
+    let nbytes = if double { 8u32 } else { 4 };
+    let bits = nbytes * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / nbytes;
+    let half = lanes / 2;
+    let kind = if sub { FpArithKind::Sub } else { FpArithKind::Add };
+    let lane = |x: u128, i: u32| ((x >> (i * bits)) & lane_mask) as u64;
+    let mut out = 0u128;
+    for j in 0..lanes {
+        let (src, pair) = if j < half { (a, j) } else { (b, j - half) };
+        let lo = lane(src, pair * 2);
+        let hi = lane(src, pair * 2 + 1);
+        let r = fp_scalar(lo, hi, kind, double);
+        out |= ((r as u128) & lane_mask) << (j * bits);
     }
     out
 }

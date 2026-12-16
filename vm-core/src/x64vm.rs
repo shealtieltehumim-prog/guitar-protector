@@ -385,6 +385,12 @@ pub const XMM_DP_RM: u8 = 0x79;
 pub const XMM_FARITH_P_RR: u8 = 0x7A;
 /// `XMM_FARITH_P_RM dst_xmm, addr_reg, kind, dbl` — same, src from memory.
 pub const XMM_FARITH_P_RM: u8 = 0x7B;
+/// `XMM_FHADDSUB_RR dst_xmm, src_xmm, sub, dbl` — packed horizontal FP add/sub
+/// (HADDPS/HADDPD/HSUBPS/HSUBPD): the result's low half pairs adjacent lanes of
+/// `dst`, the high half pairs adjacent lanes of `src`. `sub` picks subtract.
+pub const XMM_FHADDSUB_RR: u8 = 0x7C;
+/// `XMM_FHADDSUB_RM dst_xmm, addr_reg, sub, dbl` — same, src from memory.
+pub const XMM_FHADDSUB_RM: u8 = 0x7D;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -489,6 +495,30 @@ fn fp_arith_packed(a: u128, b: u128, kind: u8, dbl: bool) -> Option<u128> {
         out |= ((r as u128) & lane_mask) << shift;
     }
     Some(out)
+}
+
+/// Packed horizontal FP add/sub (HADDPS/HADDPD/HSUBPS/HSUBPD). The result's
+/// low half pairs adjacent lanes of `a`, the high half pairs adjacent lanes of
+/// `b`; each pair is `lo (op) hi` where `op` is subtract when `sub`. Mirrored in
+/// vmguard-lift's reference interpreter.
+fn fp_haddsub_packed(a: u128, b: u128, sub: bool, dbl: bool) -> u128 {
+    let nbytes = if dbl { 8u32 } else { 4 };
+    let bits = nbytes * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / nbytes;
+    let half = lanes / 2;
+    let kind = if sub { 1u8 } else { 0 };
+    let lane = |x: u128, i: u32| ((x >> (i * bits)) & lane_mask) as u64;
+    let mut out = 0u128;
+    for j in 0..lanes {
+        let (src, pair) = if j < half { (a, j) } else { (b, j - half) };
+        let lo = lane(src, pair * 2);
+        let hi = lane(src, pair * 2 + 1);
+        // kind is 0/1 (add/sub), always valid, so fp_scalar never returns None.
+        let r = fp_scalar(lo, hi, kind, dbl).unwrap_or(0);
+        out |= ((r as u128) & lane_mask) << (j * bits);
+    }
+    out
 }
 
 /// Scalar FP → signed-integer conversion matching x86 CVT(T)SS/SD2SI,
@@ -1446,6 +1476,20 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(kind);
+        self.u8(dbl as u8);
+    }
+    pub fn xmm_fhaddsub_rr(&mut self, dst: u8, src: u8, sub: bool, dbl: bool) {
+        self.u8(XMM_FHADDSUB_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(sub as u8);
+        self.u8(dbl as u8);
+    }
+    pub fn xmm_fhaddsub_rm(&mut self, dst: u8, addr: Reg, sub: bool, dbl: bool) {
+        self.u8(XMM_FHADDSUB_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(sub as u8);
         self.u8(dbl as u8);
     }
     #[allow(clippy::too_many_arguments)]
@@ -2810,6 +2854,19 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, fp_arith_packed(a, b, kind, dbl).ok_or(VmError::BadOpcode(kind))?);
+                }
+                XMM_FHADDSUB_RR => {
+                    let (d, s, sub, dbl) = (c.xmm()?, c.xmm()?, c.u8()? != 0, c.u8()? != 0);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, fp_haddsub_packed(a, b, sub, dbl));
+                }
+                XMM_FHADDSUB_RM => {
+                    let (d, addr_reg, sub, dbl) = (c.xmm()?, c.reg()?, c.u8()? != 0, c.u8()? != 0);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, fp_haddsub_packed(a, b, sub, dbl));
                 }
                 XMM_CMP_RR => {
                     let (cf, pf, zf) = (c.reg()?, c.reg()?, c.reg()?);
