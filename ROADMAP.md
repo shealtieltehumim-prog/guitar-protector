@@ -2428,6 +2428,19 @@ dst==control, dst==data).
 **Counts.** vmguard-lift 30 · vmguard-compile 190 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 76 — VPSHUFD (pure-frontend)
+
+VPSHUFD is a single-source dword permute (2-operand + imm8, no VVVV
+source), so it maps 1:1 onto the existing `Op::Pshufd` — a pure-frontend
+add (mnemonic routed into the PSHUFD lift path, gated to XMM). Register
+source only (as PSHUFD). 2 new pipeline tests (192 total):
+`vpshufd_ground_truth` (dword reversal + non-destructive src) and a
+6-imm agreement sweep. VSHUFPS/VSHUFPD VEX forms are genuinely
+3-operand and deferred to a later `*3` increment.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 192 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

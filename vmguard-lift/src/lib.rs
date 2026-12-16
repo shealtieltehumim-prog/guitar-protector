@@ -1333,6 +1333,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Movd | Movq => true,
         Movlhps | Movhlps => true,
         Pshufd | Shufps | Shufpd => true,
+        Vpshufd => instr.op_register(0).is_xmm(),
         Punpcklbw | Punpcklwd | Punpckldq | Punpcklqdq => true,
         Punpckhbw | Punpckhwd | Punpckhdq | Punpckhqdq => true,
         Unpcklps | Unpckhps | Unpcklpd | Unpckhpd => true,
@@ -2131,8 +2132,10 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             return Op::XmmLaneMove { kind, dst, src: XmmMem::Xmm(src) };
         }
-        Pshufd | Shufps | Shufpd => {
-            // imm8 is op2 for PSHUFD (3 operands) and SHUFPS/PD (3 operands).
+        Pshufd | Shufps | Shufpd | Vpshufd => {
+            // imm8 is op2 for PSHUFD/VPSHUFD and SHUFPS/PD. VPSHUFD is a single
+            // -source permute, so it maps 1:1 onto PSHUFD (upper-YMM zeroing is
+            // implicit in the 128-bit model).
             let dst = match xmm_operand(instr, 0) {
                 Some(XmmMem::Xmm(d)) => d,
                 _ => return unsupported(instr),
@@ -2147,7 +2150,7 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             let imm = instr.immediate8();
             return match instr.mnemonic() {
-                Pshufd => Op::Pshufd { dst, src, imm },
+                Pshufd | Vpshufd => Op::Pshufd { dst, src, imm },
                 Shufps => Op::Shufp { dst, src, imm, double: false },
                 _ => Op::Shufp { dst, src, imm, double: true },
             };

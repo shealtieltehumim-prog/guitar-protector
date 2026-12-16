@@ -4482,6 +4482,39 @@ fn pmulhrsw_pipeline_agreement() {
 }
 
 #[test]
+fn vpshufd_ground_truth() {
+    // VPSHUFD xmm0, xmm1, 0b00_01_10_11: reverse the 4 dwords of src1 into dst.
+    let b = asm(|a| a.vpshufd(xmm0, xmm1, 0b00_01_10_11u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpshufd should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDEAD_BEEF_DEAD_BEEF_DEAD_BEEF_DEAD_BEEFu128; // overwritten
+    m.xmm[1] = 0x0000_0004_0000_0003_0000_0002_0000_0001u128; // dwords (low->high) 1,2,3,4
+    assert!(m.run(&l.ops));
+    // imm=0b00_01_10_11: result dword i <- src dword (imm>>2i)&3.
+    // i0<-3 (=4), i1<-2 (=3), i2<-1 (=2), i3<-0 (=1) -> low->high [4,3,2,1].
+    assert_eq!(m.xmm[0], 0x0000_0001_0000_0002_0000_0003_0000_0004u128, "vpshufd reversed");
+    assert_eq!(m.xmm[1], 0x0000_0004_0000_0003_0000_0002_0000_0001u128, "vpshufd src intact");
+}
+
+#[test]
+fn vpshufd_pipeline_agreement() {
+    for imm in [0u32, 0b00_01_10_11, 0b11_11_00_00, 0b10_11_00_01, 0xE4, 0xFF] {
+        let bytes = asm(move |a| a.vpshufd(xmm0, xmm1, imm).map(|_| ()));
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "vpshufd {imm} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile vpshufd {imm}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64 ^ (0x76_7073_75u64.wrapping_add(imm as u64)));
+        for trial in 0..30 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm("vpshufd", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_pshufb_ground_truth() {
     // VPSHUFB xmm0, xmm1 (data), xmm2 (control): result to xmm0, src1/src2 intact.
     let b = asm(|a| a.vpshufb(xmm0, xmm1, xmm2).map(|_| ()));
