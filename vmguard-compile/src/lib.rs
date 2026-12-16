@@ -1737,6 +1737,50 @@ impl Compiler {
                     }
                 }
             }
+            Op::BitTestMem { kind, mem, width, idx } => {
+                let w = *width;
+                let mw = mem_width(w);
+                let pos = idx % (w.bits() as u64); // immediate, taken mod opsize
+                let addr = self.effective_addr(mem);
+                let val = self.b.reg();
+                self.b.load(val, addr, mw, false);
+                let bit_idx = self.imm(pos);
+                let shifted = self.b.reg();
+                self.b.shr(shifted, val, bit_idx, mw);
+                let one = self.imm(1);
+                let cf_val = self.b.reg();
+                self.b.and(cf_val, shifted, one);
+                self.b.mov(CF, cf_val);
+                let store_back = |c: &mut Compiler, result: Reg| {
+                    c.b.store(addr, result, mw);
+                };
+                match kind {
+                    BitTestKind::None => {}
+                    BitTestKind::Set => {
+                        let bit = self.b.reg();
+                        self.b.shl(bit, one, bit_idx, mw);
+                        let result = self.b.reg();
+                        self.b.or(result, val, bit);
+                        store_back(self, result);
+                    }
+                    BitTestKind::Reset => {
+                        let bit = self.b.reg();
+                        self.b.shl(bit, one, bit_idx, mw);
+                        let not_bit = self.b.reg();
+                        self.b.not(not_bit, bit);
+                        let result = self.b.reg();
+                        self.b.and(result, val, not_bit);
+                        store_back(self, result);
+                    }
+                    BitTestKind::Complement => {
+                        let bit = self.b.reg();
+                        self.b.shl(bit, one, bit_idx, mw);
+                        let result = self.b.reg();
+                        self.b.xor(result, val, bit);
+                        store_back(self, result);
+                    }
+                }
+            }
             Op::ShiftDouble { right, dst, src, count, width } => {
                 let w = *width;
                 let mw = mem_width(w);

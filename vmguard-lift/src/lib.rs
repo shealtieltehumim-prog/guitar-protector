@@ -595,6 +595,11 @@ pub enum Op {
     /// `Set` (BTS), `Reset` (BTR), `Complement` (BTC).
     /// SF/ZF/AF/PF/OF are undefined after execution.
     BitTest { kind: BitTestKind, dst: Gpr, idx: Operand },
+    /// BT/BTS/BTR/BTC on a memory bit-base with an **immediate** index: the
+    /// index is taken modulo the operand size so the access stays within the
+    /// `width` operand at `mem` (unlike a register index, which addresses a bit
+    /// string and is not handled here). CF ← old bit; S/R/C writes back.
+    BitTestMem { kind: BitTestKind, mem: MemRef, width: Width, idx: u64 },
     /// POPCNT/LZCNT/TZCNT: count bits in `src`.
     /// POPCNT: ZF = (result == 0), CF=0, OF=0, SF=0, PF=0, AF=0.
     /// LZCNT/TZCNT: CF = (src == 0), ZF = (result == 0).
@@ -1709,6 +1714,21 @@ fn cmps_prefix(instr: &Instruction) -> RepPrefix {
 }
 
 fn lift_bittest(instr: &Instruction, kind: BitTestKind) -> Op {
+    // Memory bit-base. Only an immediate index is handled: it is taken modulo
+    // the operand size, so the access stays within the operand. A register
+    // index on a memory base selects a bit in an arbitrarily long bit string
+    // (signed byte offset), which is left unsupported.
+    if instr.op_kind(0) == OpKind::Memory {
+        if instr.op_kind(1) != OpKind::Immediate8 {
+            return unsupported(instr);
+        }
+        return match (mem_ref(instr), mem_width(instr)) {
+            (Some(mem), Some(width)) if matches!(width, Width::W16 | Width::W32 | Width::W64) => {
+                Op::BitTestMem { kind, mem, width, idx: instr.immediate(1) }
+            }
+            _ => unsupported(instr),
+        };
+    }
     let dst = match dst_reg(instr) {
         Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
         _ => return unsupported(instr),
@@ -4591,6 +4611,22 @@ impl Machine {
                         BitTestKind::Set => self.write(*dst, val | (1u64 << bit_idx)),
                         BitTestKind::Reset => self.write(*dst, val & !(1u64 << bit_idx)),
                         BitTestKind::Complement => self.write(*dst, val ^ (1u64 << bit_idx)),
+                    }
+                }
+                Op::BitTestMem { kind, mem, width, idx } => {
+                    let ea = self.ea(mem);
+                    let nbytes = (width.bits() / 8) as u8;
+                    let bit_idx = (*idx % (width.bits() as u64)) as u32;
+                    let val = self.load_n(ea, nbytes) as u64;
+                    self.cf = (val >> bit_idx) & 1 != 0;
+                    let newval = match kind {
+                        BitTestKind::None => None,
+                        BitTestKind::Set => Some(val | (1u64 << bit_idx)),
+                        BitTestKind::Reset => Some(val & !(1u64 << bit_idx)),
+                        BitTestKind::Complement => Some(val ^ (1u64 << bit_idx)),
+                    };
+                    if let Some(nv) = newval {
+                        self.store_n(ea, nbytes, nv as u128);
                     }
                 }
                 Op::BitScan { reverse, dst, src, width } => {

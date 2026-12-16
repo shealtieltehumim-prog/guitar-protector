@@ -2289,6 +2289,47 @@ fn bt_imm() {
 }
 
 #[test]
+fn bt_mem_imm() {
+    // BT/BTS/BTR/BTC on a memory bit-base with an immediate index (taken mod
+    // operand size). CF ← old bit; BTS/BTR/BTC write back. Other flags undefined
+    // (both sides leave them unchanged), so run_case's full compare holds.
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let cases: &[(&str, Build)] = &[
+        ("bt q,5", |a| a.bt(qword_ptr(rbx), 5i32).map(|_| ())),
+        ("bt d,40", |a| a.bt(dword_ptr(rbx), 40i32).map(|_| ())), // 40 % 32 = 8
+        ("bt w,70", |a| a.bt(word_ptr(rbx), 70i32).map(|_| ())),  // 70 % 16 = 6
+        ("bts q,63", |a| a.bts(qword_ptr(rbx), 63i32).map(|_| ())),
+        ("bts d,0", |a| a.bts(dword_ptr(rbx), 0i32).map(|_| ())),
+        ("btr q,17", |a| a.btr(qword_ptr(rbx), 17i32).map(|_| ())),
+        ("btr w,15", |a| a.btr(word_ptr(rbx), 15i32).map(|_| ())),
+        ("btc q,31", |a| a.btc(qword_ptr(rbx), 31i32).map(|_| ())),
+        ("btc d,33", |a| a.btc(dword_ptr(rbx), 33i32).map(|_| ())), // 33 % 32 = 1
+    ];
+    for (name, build) in cases {
+        let c = mem(name, asm(*build));
+        run_case(&c, 200, 0xB7_0000 ^ (name.len() as u64 * 101));
+    }
+
+    // Ground-truth: BTS dword [rbx],5 on a zeroed dword → bit5 set (0x20), CF=0;
+    // then BTR the same bit → cleared, CF=1.
+    let ls = lift(&asm(|a| a.bts(dword_ptr(rbx), 5i32)), 0x1000);
+    assert!(ls.fully_supported, "bts mem should lift: {:?}", ls.ops);
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE;
+    m.seed_mem(MEM_BASE, &0u32.to_le_bytes());
+    assert!(m.run(&ls.ops));
+    assert_eq!(mem_read(&m, MEM_BASE, 4), 0x20, "bts bit5 → 0x20");
+    assert!(!m.cf, "bts old bit was 0 → CF=0");
+    let lr = lift(&asm(|a| a.btr(dword_ptr(rbx), 5i32)), 0x1000);
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE;
+    m.seed_mem(MEM_BASE, &0x20u32.to_le_bytes());
+    assert!(m.run(&lr.ops));
+    assert_eq!(mem_read(&m, MEM_BASE, 4), 0, "btr bit5 → 0");
+    assert!(m.cf, "btr old bit was 1 → CF=1");
+}
+
+#[test]
 fn bts_reg() {
     let bytes = asm(|a| {
         a.bts(edx, ecx)?;

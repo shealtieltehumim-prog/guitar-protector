@@ -3378,6 +3378,29 @@ MASKMOVDQU.
 **Counts.** vmguard-lift 32 · vmguard-compile 293 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 137 — BT/BTS/BTR/BTC on a memory operand (immediate index)
+
+The register bit-test family existed; the memory bit-base forms lifted to
+`Unsupported`. Added `Op::BitTestMem { kind, mem, width, idx }` for an
+**immediate** index, which x86 takes modulo the operand size so the access
+stays within the `width` operand at `mem` — unlike a *register* index on a
+memory base, which addresses an arbitrarily long bit string via a signed byte
+offset and is deliberately left unsupported (the lifter rejects it). The
+reference `Machine` loads the operand, sets CF to the old bit and writes back
+for BTS/BTR/BTC; the compiler mirrors the register lowering's shr/and-for-CF
+and shl-mask RMW, closing over the captured address so the store hits the same
+location. No new VM opcode (built from load/store + existing bit ops). 1 new
+pipeline test (294 total): `bt_mem_imm` sweeps all four ops over w16/w32/w64
+with indices that exercise the mod-opsize reduction, plus a BTS-then-BTR
+ground-truth (bit 5: set→0x20/CF=0, then clear→0/CF=1).
+
+Remaining deferred: 256-bit YMM (Windows-CI Ctx transfer). Still parked from
+the lift-scan: BT-family with a *register* index on memory (bit-string
+addressing), XLATB, PUSHFQ/POPFQ, MASKMOVDQU.
+
+**Counts.** vmguard-lift 32 · vmguard-compile 294 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate
