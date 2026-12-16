@@ -4713,6 +4713,77 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn vex_scalar_fp_ground_truth() {
+    // VADDSS xmm0, xmm1, xmm2 (distinct): low f32 = src1+src2; upper 96 bits
+    // come from SRC1 (not dst, not src2) — the VEX scalar wrinkle.
+    let b = asm(|a| a.vaddss(xmm0, xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vaddss should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128; // dst pre — must be gone
+    // src1: low f32 = 1.5 (0x3FC00000); upper 96 = marker.
+    m.xmm[1] = 0x1111_1111_2222_2222_3333_3333_3FC0_0000u128;
+    // src2: low f32 = 2.25 (0x40100000); upper = different marker (must NOT appear).
+    m.xmm[2] = 0x9999_9999_8888_8888_7777_7777_4010_0000u128;
+    assert!(m.run(&l.ops));
+    // 1.5 + 2.25 = 3.75 = 0x40700000; upper 96 from src1.
+    assert_eq!(
+        m.xmm[0], 0x1111_1111_2222_2222_3333_3333_4070_0000u128,
+        "vaddss: low=sum, upper 96 bits from src1"
+    );
+
+    // VADDSD xmm0, xmm0, xmm1 (dst==src1): low f64 = dst+src2; upper 64 from src1(=dst).
+    let b = asm(|a| a.vaddsd(xmm0, xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    // src1=dst: low f64 = 1.0 (0x3FF0..); upper 64 = marker.
+    m.xmm[0] = 0x1234_5678_9ABC_DEF0_3FF0_0000_0000_0000u128;
+    m.xmm[1] = 0x0000_0000_0000_0000_3FE0_0000_0000_0000u128; // src2 low = 0.5
+    assert!(m.run(&l.ops));
+    // 1.0 + 0.5 = 1.5 = 0x3FF8..; upper 64 from src1.
+    assert_eq!(
+        m.xmm[0], 0x1234_5678_9ABC_DEF0_3FF8_0000_0000_0000u128,
+        "vaddsd dst==src1: low=sum, upper 64 from src1"
+    );
+}
+
+#[test]
+fn vex_scalar_fp_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vaddss", |a| a.vaddss(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vsubss_d_s1", |a| a.vsubss(xmm0, xmm0, xmm1).map(|_| ())),
+        ("vmulss_d_s2", |a| a.vmulss(xmm3, xmm4, xmm3).map(|_| ())),
+        ("vdivss", |a| a.vdivss(xmm5, xmm6, xmm7).map(|_| ())),
+        ("vaddsd", |a| a.vaddsd(xmm8, xmm9, xmm10).map(|_| ())),
+        ("vsubsd_d_s2", |a| a.vsubsd(xmm0, xmm1, xmm0).map(|_| ())),
+        ("vmulsd", |a| a.vmulsd(xmm11, xmm12, xmm13).map(|_| ())),
+        ("vdivsd_same", |a| a.vdivsd(xmm2, xmm2, xmm2).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_5FA7u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..48 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                // Mix in some real finite f64/f32 bit patterns plus random bits so the
+                // low lane exercises normal values, not just NaN soup.
+                let hi = rng.next();
+                let lo = rng.next();
+                *lane = ((hi as u128) << 64) | lo as u128;
+            }
+            // Seed a few lanes with clean finite doubles/floats for the low lane.
+            xmm[1] = (xmm[1] & !0xFFFF_FFFF_FFFF_FFFFu128) | f64::to_bits(1.5) as u128;
+            xmm[2] = (xmm[2] & !0xFFFF_FFFF_FFFF_FFFFu128) | f64::to_bits(-2.25) as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_unpack_ground_truth() {
     // VPUNPCKLDQ xmm0, xmm1, xmm2 (distinct): interleave low dwords —
     // result dwords = [src1.d0, src2.d0, src1.d1, src2.d1].

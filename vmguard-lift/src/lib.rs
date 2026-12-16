@@ -544,6 +544,7 @@ pub enum Op {
     /// on the low 64 (double) or 32 (single) bits, interpreted as IEEE-754,
     /// preserving `dst`'s upper bits. `src` is an XMM register or m64/m32.
     XmmArith { kind: FpArithKind, dst: u8, src: XmmMem, double: bool },
+    XmmArith3 { kind: FpArithKind, dst: u8, src1: u8, src2: XmmMem, double: bool },
     /// Packed FP arithmetic: ADDPS/ADDPD/SUBPS/SUBPD/MULPS/MULPD/DIVPS/DIVPD.
     /// Applies `kind` to every lane (4×f32 or 2×f64 per `double`):
     /// `dst[i] = dst[i] OP src[i]`. `src` is an XMM reg or m128.
@@ -1283,6 +1284,9 @@ fn is_sse(instr: &Instruction) -> bool {
             !(instr.op_register(0).is_ymm() || instr.op_register(1).is_ymm())
         }
         Addsd | Subsd | Mulsd | Divsd | Addss | Subss | Mulss | Divss => true,
+        Vaddsd | Vsubsd | Vmulsd | Vdivsd | Vaddss | Vsubss | Vmulss | Vdivss => {
+            instr.op_register(0).is_xmm()
+        }
         Addps | Subps | Mulps | Divps | Addpd | Subpd | Mulpd | Divpd => true,
         Vaddps | Vsubps | Vmulps | Vdivps | Vaddpd | Vsubpd | Vmulpd | Vdivpd => {
             instr.op_register(0).is_xmm()
@@ -2323,6 +2327,37 @@ fn lift_sse(instr: &Instruction) -> Op {
         return Op::XmmArith { kind, dst, src, double };
     }
 
+    // VEX scalar arithmetic: 3-operand; low lane = src1 OP src2, upper lanes from src1.
+    let varith = match instr.mnemonic() {
+        Vaddsd => Some((FpArithKind::Add, true)),
+        Vsubsd => Some((FpArithKind::Sub, true)),
+        Vmulsd => Some((FpArithKind::Mul, true)),
+        Vdivsd => Some((FpArithKind::Div, true)),
+        Vaddss => Some((FpArithKind::Add, false)),
+        Vsubss => Some((FpArithKind::Sub, false)),
+        Vmulss => Some((FpArithKind::Mul, false)),
+        Vdivss => Some((FpArithKind::Div, false)),
+        _ => None,
+    };
+    if let Some((kind, double)) = varith {
+        let dst = match xmm_operand(instr, 0) {
+            Some(XmmMem::Xmm(d)) => d,
+            _ => return unsupported(instr),
+        };
+        let src1 = match instr.op_kind(1) {
+            OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                Some(s) => s,
+                None => return unsupported(instr),
+            },
+            _ => return unsupported(instr),
+        };
+        let src2 = match xmm_operand(instr, 2) {
+            Some(x) => x,
+            None => return unsupported(instr),
+        };
+        return Op::XmmArith3 { kind, dst, src1, src2, double };
+    }
+
     // Packed FP arithmetic (SSE ADDPS/… and VEX VADDPS/…).
     let packed_arith = match instr.mnemonic() {
         Addpd | Vaddpd => Some((FpArithKind::Add, true)),
@@ -3160,6 +3195,18 @@ impl Machine {
                     let r = fp_scalar(a, b, *kind, *double);
                     let di = *dst as usize;
                     self.xmm[di] = (self.xmm[di] & !mask) | ((r as u128) & mask);
+                }
+                Op::XmmArith3 { kind, dst, src1, src2, double } => {
+                    let nbytes = if *double { 8 } else { 4 };
+                    let mask = xmm_mask(nbytes);
+                    let upper = self.xmm[*src1 as usize]; // upper lanes come from src1
+                    let a = (upper & mask) as u64;
+                    let b = match src2 {
+                        XmmMem::Xmm(s) => (self.xmm[*s as usize] & mask) as u64,
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), nbytes) as u64,
+                    };
+                    let r = fp_scalar(a, b, *kind, *double);
+                    self.xmm[*dst as usize] = (upper & !mask) | ((r as u128) & mask);
                 }
                 Op::XmmArithPacked { kind, dst, src, double } => {
                     let a = self.xmm[*dst as usize];

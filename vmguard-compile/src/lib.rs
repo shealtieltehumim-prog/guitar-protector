@@ -1562,6 +1562,27 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmArith3 { kind, dst, src1, src2, double } => {
+                // VEX scalar FP: low lane = src1 OP src2, upper lanes from src1.
+                // scratch <- src1 (full copy); XMM_ARITH preserves the scratch's
+                // upper lanes (= src1's), writing only the low lane.
+                let k = match kind {
+                    FpArithKind::Add => 0,
+                    FpArithKind::Sub => 1,
+                    FpArithKind::Mul => 2,
+                    FpArithKind::Div => 3,
+                };
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_arith_rr(VEX_SCRATCH, *s, k, *double),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_arith_rm(VEX_SCRATCH, addr, k, *double);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmArithPacked { kind, dst, src, double } => {
                 let k = match kind {
                     FpArithKind::Add => 0,

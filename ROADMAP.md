@@ -2504,6 +2504,25 @@ every aliasing shape.
 **Counts.** vmguard-lift 30 · vmguard-compile 200 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 81 — VEX.128 scalar FP arithmetic (3-operand)
+
+`Op::XmmArith3 { kind, dst, src1, src2, double }` —
+VADDSS/SD, VSUBSS/SD, VMULSS/SD, VDIVSS/SD, three-operand scalar FP.
+**The VEX scalar wrinkle:** the result's low lane is `src1 OP src2`, but
+the upper 96 bits (ss) / 64 bits (sd) come from **src1**, not from dst
+and not zeroed. This lowers via the scratch XMM *for free*: `scratch ←
+src1` (full 128-bit copy), then `XMM_ARITH scratch, src2` — and because
+the VM's XMM_ARITH already writes only the low lane and preserves the
+destination's upper lanes, the scratch keeps src1's upper bits exactly.
+`dst ← scratch`. No new VM opcode; register and memory `src2`. 2 new
+pipeline tests (202 total): `vex_scalar_fp_ground_truth` (VADDSS pinning
+low=sum with upper 96 bits provably from src1 and not src2/dst, and
+VADDSD with `dst == src1`) and an 8-variant sweep (all four ops × ss/sd,
+every aliasing shape, low lanes seeded with clean finite values).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 202 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly
