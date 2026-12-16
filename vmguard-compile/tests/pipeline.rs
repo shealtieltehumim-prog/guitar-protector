@@ -679,6 +679,24 @@ fn pushfq_popfq() {
 }
 
 #[test]
+fn xlatb() {
+    // AL = [RBX + AL]. run_case sets rbx into the seeded buffer and randomises
+    // AL via rax; both layers read the same byte so the compare holds.
+    run_case(&mem("xlatb", asm(|a| a.xlatb())), 400, 0x7A1B);
+
+    // Ground-truth: table [10,20,30,40,50,...] at rbx, AL=3 → AL=40; upper RAX
+    // bits are preserved.
+    let l = lift(&asm(|a| a.xlatb()), 0x1000);
+    assert!(l.fully_supported, "xlatb should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE; // rbx
+    m.gpr[0] = 0xDEAD_BEEF_0000_0003; // rax: AL=3, dirty upper bits
+    m.seed_mem(MEM_BASE, &[10, 20, 30, 40, 50, 60, 70, 80]);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0xDEAD_BEEF_0000_0028, "xlatb AL=table[3]=40, upper preserved");
+}
+
+#[test]
 fn alu_with_memory() {
     // rbx (PTR_GPR) points into the seeded buffer; mem operands stay in range.
     let cases = vec![

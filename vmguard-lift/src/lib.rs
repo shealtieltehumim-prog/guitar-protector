@@ -562,6 +562,9 @@ pub enum Op {
     Pushfq,
     /// POPFQ — pop RFLAGS from the stack into the modeled arithmetic flags.
     Popfq,
+    /// XLATB — `AL = [RBX + ZeroExtend(AL)]` (byte table lookup). No flags; the
+    /// upper bits of RAX are preserved.
+    Xlat,
     /// Unconditional near jump to another op (by index into the op list).
     Jmp { target: usize },
     /// Conditional near jump: if `cc` holds, go to `target`, else fall through.
@@ -3881,6 +3884,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Sahf => Op::Sahf,
         Mnemonic::Pushfq => Op::Pushfq,
         Mnemonic::Popfq => Op::Popfq,
+        Mnemonic::Xlatb => Op::Xlat,
         Mnemonic::Pause => Op::Pause,
         Mnemonic::Cpuid => Op::Cpuid,
         Mnemonic::Rdtsc => Op::Rdtsc { with_pid: false },
@@ -5678,6 +5682,12 @@ impl Machine {
                     self.zf = (v >> 6) & 1 != 0;
                     self.sf = (v >> 7) & 1 != 0;
                     self.of = (v >> 11) & 1 != 0;
+                }
+                Op::Xlat => {
+                    let al = self.gpr[RAX as usize] & 0xFF;
+                    let addr = self.gpr[RBX as usize].wrapping_add(al);
+                    let b = self.load_n(addr, 1) as u64;
+                    self.write(Gpr { idx: RAX, width: Width::W8 }, b);
                 }
                 // Control-flow and terminators are handled by `run`.
                 Op::Jmp { .. } | Op::Jcc { .. } | Op::Loop { .. } | Op::Ret | Op::Unsupported(_)

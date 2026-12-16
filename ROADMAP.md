@@ -3447,6 +3447,22 @@ the lift-scan: XLATB, MASKMOVDQU.
 **Counts.** vmguard-lift 32 · vmguard-compile 296 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 140 — XLATB (table lookup)
+
+`Op::Xlat` — `AL = [RBX + ZeroExtend(AL)]`, the byte table-lookup, no flags,
+upper RAX bits preserved. Built from existing micro-ops (mask AL, add to RBX,
+load the byte, merge into AL), so no new VM opcode; the reference `Machine`
+mirrors it. 1 new pipeline test (297 total): `xlatb` runs a random `run_case`
+differential (rbx in the seeded buffer, AL randomised via rax) plus a
+ground-truth KAT (table `[10,20,30,40,…]`, AL=3 → AL=40 with the upper RAX
+bits untouched).
+
+Remaining deferred: 256-bit YMM (Windows-CI Ctx transfer). Still parked from
+the lift-scan: MASKMOVDQU.
+
+**Counts.** vmguard-lift 32 · vmguard-compile 297 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

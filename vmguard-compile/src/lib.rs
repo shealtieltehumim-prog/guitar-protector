@@ -3041,6 +3041,22 @@ impl Compiler {
                     self.b.and(flag, t, one);
                 }
             }
+            Op::Xlat => {
+                // AL = [RBX + (RAX & 0xFF)]; upper RAX bits preserved.
+                let rax = self.gpr[RAX as usize];
+                let rbx = self.gpr[RBX as usize];
+                let ff = self.imm(0xFF);
+                let al = self.b.reg();
+                self.b.and(al, rax, ff);
+                let addr = self.b.reg();
+                self.b.add(addr, rbx, al);
+                let byte = self.b.reg();
+                self.b.load(byte, addr, MemWidth::B1, false); // zero-extended byte
+                let keep = self.imm(!0xFFu64);
+                let masked = self.b.reg();
+                self.b.and(masked, rax, keep);
+                self.b.or(rax, masked, byte);
+            }
             Op::Unsupported(m) => return Err(CompileError::Unsupported(m.clone())),
         }
         Ok(())
