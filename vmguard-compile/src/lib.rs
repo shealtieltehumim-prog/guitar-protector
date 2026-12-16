@@ -1457,6 +1457,13 @@ impl Compiler {
                     self.b.bsf(dst_r, val, zf_reg, mw);
                 }
             }
+            Op::Crc32 { dst, src, src_width } => {
+                // src read masked to its width; VM folds nbytes bytes into dst's CRC.
+                let val = self.read_alusrc(*src, *src_width);
+                let dst_r = self.gpr[dst.idx as usize];
+                let nbytes = (src_width.bits() / 8) as u8;
+                self.b.crc32(dst_r, val, nbytes);
+            }
             Op::BitCount { kind, dst, src, width } => {
                 let val = self.read_alusrc(*src, *width);
                 let dst_r = self.gpr[dst.idx as usize];

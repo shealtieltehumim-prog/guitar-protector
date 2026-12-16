@@ -415,6 +415,10 @@ pub const XMM_PHMINPOS_RM: u8 = 0x83;
 pub const XMM_MPSADBW_RR: u8 = 0x84;
 /// `XMM_MPSADBW_RM dst_xmm, addr_reg, imm` — same, src from memory.
 pub const XMM_MPSADBW_RM: u8 = 0x85;
+/// `CRC32 dst_reg, src_reg, nbytes` — accumulate `nbytes` low bytes of `src`
+/// into `dst`'s CRC (reflected Castagnoli poly 0x82F63B78, no pre/post XOR —
+/// the bare x86 CRC32 instruction). Result is the 32-bit CRC, high bits zeroed.
+pub const CRC32: u8 = 0x86;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -649,6 +653,21 @@ fn mpsadbw(a: u128, b: u128, imm: u8) -> u128 {
         out |= ((sad as u16) as u128) << (i * 16);
     }
     out
+}
+
+/// The bare x86 CRC32 instruction: fold `nbytes` low bytes of `data` (LSB
+/// first) into `crc` using the reflected Castagnoli polynomial 0x82F63B78, with
+/// no pre/post complement. Mirrored in vmguard-lift. (Sanity anchor:
+/// `crc32_accumulate(0, 0x80, 1) == 0x82F63B78`.)
+fn crc32_accumulate(mut crc: u32, data: u64, nbytes: u32) -> u32 {
+    const POLY: u32 = 0x82F6_3B78;
+    for b in 0..nbytes {
+        crc ^= ((data >> (b * 8)) & 0xFF) as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ POLY } else { crc >> 1 };
+        }
+    }
+    crc
 }
 
 /// Scalar FP → signed-integer conversion matching x86 CVT(T)SS/SD2SI,
@@ -1667,6 +1686,12 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(imm);
+    }
+    pub fn crc32(&mut self, dst: Reg, src: Reg, nbytes: u8) {
+        self.u8(CRC32);
+        self.r(dst);
+        self.r(src);
+        self.u8(nbytes);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn xmm_cmp_rr(&mut self, cf: Reg, pf: Reg, zf: Reg, src1: u8, src2: u8, dbl: bool) {
@@ -3091,6 +3116,13 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, mpsadbw(a, b, imm));
+                }
+                CRC32 => {
+                    let dst = c.reg()?;
+                    let data = self.get(c.reg()?)?;
+                    let nbytes = c.u8()?;
+                    let crc_in = (self.get(dst)? & 0xFFFF_FFFF) as u32;
+                    self.set(dst, crc32_accumulate(crc_in, data, nbytes as u32) as u64)?;
                 }
                 XMM_CMP_RR => {
                     let (cf, pf, zf) = (c.reg()?, c.reg()?, c.reg()?);

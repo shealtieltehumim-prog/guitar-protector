@@ -4713,6 +4713,67 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn crc32_ground_truth() {
+    // Anchor the exact reflected Castagnoli polynomial: crc32 eax, bl with
+    // eax=0 and bl=0x80 produces exactly the poly 0x82F63B78 (a single XOR at
+    // the final round), pinning correctness against an external constant rather
+    // than self-consistency.
+    let b = asm(|a| a.crc32(eax, bl).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "crc32 r32,r8 should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[0] = 0; // eax = input CRC 0
+    m.gpr[3] = 0x80; // bl = 0x80
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x82F6_3B78, "crc32(0, 0x80) = reflected Castagnoli poly");
+
+    // Zero byte into a zero CRC stays zero.
+    let b = asm(|a| a.crc32(eax, bl).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[0] = 0;
+    m.gpr[3] = 0x00;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0, "crc32(0, 0x00) = 0");
+
+    // crc32 r64 zero-extends the 32-bit CRC into the full 64-bit register.
+    let b = asm(|a| a.crc32(rax, bl).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[0] = 0xFFFF_FFFF_0000_0000; // input CRC (low 32) = 0; upper 32 must be cleared
+    m.gpr[3] = 0x80;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x0000_0000_82F6_3B78, "crc32 r64 zero-extends; low32 from CRC");
+}
+
+#[test]
+fn crc32_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("crc32_r32_r8", |a| a.crc32(eax, bl).map(|_| ())),
+        ("crc32_r32_r16", |a| a.crc32(eax, bx).map(|_| ())),
+        ("crc32_r32_r32", |a| a.crc32(eax, ebx).map(|_| ())),
+        ("crc32_r64_r8", |a| a.crc32(rax, bl).map(|_| ())),
+        ("crc32_r64_r64", |a| a.crc32(rax, rbx).map(|_| ())),
+        ("crc32_r32_r32_other", |a| a.crc32(ecx, edx).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_C32Cu64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..32 {
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], [0u128; 16], None);
+        }
+    }
+}
+
+#[test]
 fn mpsadbw_ground_truth() {
     // MPSADBW xmm0, xmm1, 0: a_off=0, b_off=0. dst bytes 10,20,..,110; src block 10,20,30,40.
     // result word i = sum_{k<4} |dst[i+k] - src[k]| = [0,40,80,120,160,200,240,280].

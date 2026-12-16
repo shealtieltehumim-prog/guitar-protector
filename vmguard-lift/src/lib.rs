@@ -505,6 +505,10 @@ pub enum Op {
     /// POPCNT: ZF = (result == 0), CF=0, OF=0, SF=0, PF=0, AF=0.
     /// LZCNT/TZCNT: CF = (src == 0), ZF = (result == 0).
     BitCount { kind: BitCountKind, dst: Gpr, src: AluSrc, width: Width },
+    /// CRC32 — accumulate `src` (an r/m of `src_width`) into `dst`'s running
+    /// CRC using the reflected Castagnoli polynomial (the bare x86 instruction,
+    /// no pre/post complement). The 32-bit result zero-extends into `dst`.
+    Crc32 { dst: Gpr, src: AluSrc, src_width: Width },
     /// String operation at given width with optional REP/REPE/REPNE prefix.
     /// Direction is always forward (DF=0, per Windows x64 ABI guarantee).
     /// RSI and/or RDI are adjusted by width bytes each step.
@@ -1274,6 +1278,26 @@ fn lift_shiftdouble(instr: &Instruction, right: bool) -> Op {
         _ => return unsupported(instr),
     };
     Op::ShiftDouble { right, dst, src, count, width: dst.width }
+}
+
+fn lift_crc32(instr: &Instruction) -> Op {
+    // CRC32 r32/r64, r/m8/16/32/64. dst accumulates; src width is independent.
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let (src, src_width) = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) => (AluSrc::Reg(g), g.width),
+            None => return unsupported(instr),
+        },
+        OpKind::Memory => match (mem_ref(instr), mem_width(instr)) {
+            (Some(m), Some(w)) => (AluSrc::Mem(m), w),
+            _ => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    Op::Crc32 { dst, src, src_width }
 }
 
 fn lift_bitcount(instr: &Instruction, kind: BitCountKind) -> Op {
@@ -3101,6 +3125,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Bsr => lift_bitscan(instr, true),
         Mnemonic::Shld => lift_shiftdouble(instr, false),
         Mnemonic::Shrd => lift_shiftdouble(instr, true),
+        Mnemonic::Crc32 => lift_crc32(instr),
         Mnemonic::Popcnt => lift_bitcount(instr, BitCountKind::Pop),
         Mnemonic::Lzcnt => lift_bitcount(instr, BitCountKind::LeadZ),
         Mnemonic::Tzcnt => lift_bitcount(instr, BitCountKind::TrailZ),
@@ -3611,6 +3636,13 @@ impl Machine {
                         self.zf = r == 0;
                         self.pf = (r as u8).count_ones().is_multiple_of(2);
                     }
+                }
+                Op::Crc32 { dst, src, src_width } => {
+                    let data = self.read_alusrc(*src, *src_width) & src_width.mask();
+                    let crc_in = (self.read(*dst) & 0xFFFF_FFFF) as u32;
+                    let nbytes = (src_width.bits() / 8) as u32;
+                    let r = crc32_accumulate(crc_in, data, nbytes) as u64;
+                    self.write(*dst, r);
                 }
                 Op::BitCount { kind, dst, src, width } => {
                     let v = self.read_alusrc(*src, *width) & width.mask();
@@ -5040,6 +5072,21 @@ fn mpsadbw(a: u128, b: u128, imm: u8) -> u128 {
         out |= ((sad as u16) as u128) << (i * 16);
     }
     out
+}
+
+/// The bare x86 CRC32 instruction: fold `nbytes` low bytes of `data` (LSB
+/// first) into `crc` with the reflected Castagnoli polynomial 0x82F63B78 and no
+/// pre/post complement. Mirrored bit-for-bit in vm-core. (Anchor:
+/// `crc32_accumulate(0, 0x80, 1) == 0x82F63B78`, one poly XOR at the last round.)
+fn crc32_accumulate(mut crc: u32, data: u64, nbytes: u32) -> u32 {
+    const POLY: u32 = 0x82F6_3B78;
+    for b in 0..nbytes {
+        crc ^= ((data >> (b * 8)) & 0xFF) as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ POLY } else { crc >> 1 };
+        }
+    }
+    crc
 }
 
 /// Packed integer add/sub over `16 / lane_bytes` lanes, each modulo

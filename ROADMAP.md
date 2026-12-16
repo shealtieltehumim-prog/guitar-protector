@@ -2722,6 +2722,26 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 101 — CRC32 (SSE4.2 scalar)
+
+`Op::Crc32 { dst, src, src_width }` — the SSE4.2 CRC32 instruction, which
+folds `src` (an r/m8/16/32/64) into `dst`'s running CRC using the
+reflected Castagnoli polynomial 0x82F63B78 with **no** pre/post
+complement (the bare instruction, not the conditioned CRC-32C). Scalar,
+GPR destination; the 32-bit result zero-extends into a 64-bit `dst`. A
+**new VM opcode** CRC32 (0x86) with builder, dispatch, and the
+`crc32_accumulate` helper mirrored between vm-core and the lifter. All
+source widths; register and memory src. 2 new pipeline tests (242
+total): `crc32_ground_truth` — which anchors the exact polynomial
+against an **external constant** rather than self-consistency:
+`crc32(0, 0x80)` is exactly `0x82F63B78` (one poly XOR at the final
+round), plus the zero-byte identity and r64 zero-extension — and a
+6-variant sweep over all source widths and both r32/r64 destinations
+with random initial CRCs.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 242 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 100 — MPSADBW sliding sum-of-absolute-differences (SSE + VEX)
 
 `Op::XmmMpsadbw { imm, dst, src }` (SSE 2-operand) and `Op::XmmMpsadbw3`
