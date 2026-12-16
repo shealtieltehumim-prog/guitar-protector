@@ -2611,6 +2611,29 @@ five mnemonics and aliasing shapes (incl. VPMADDUBSW `dst == src2`).
 **Counts.** vmguard-lift 30 · vmguard-compile 212 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 87 — VEX.128 integer horizontal add/sub (3-operand)
+
+`Op::XmmHAddSub3 { sub, sat, lane_bytes, dst, src1, src2 }` —
+VPHADDW/D, VPHSUBW/D, VPHADDSW, VPHSUBSW: horizontal add/subtract of
+adjacent lanes, with the **low half of the result from src1 and the
+high half from src2** (non-commutative). Word (optionally saturating)
+and dword widths. Lowered via the scratch XMM reusing the existing
+`xmm_haddsub_rr`/`_rm` builders (no new VM opcode); register and memory
+src2. 2 new pipeline tests (214 total): `vex_hadd_ground_truth`
+(VPHADDW `[1..8]→[3,7,11,15]` low / `[10..80]→[30,70,110,150]` high,
+and VPHSUBD with `dst == src2` producing signed results) and a
+7-variant sweep across all six mnemonics and aliasing shapes.
+
+**Note / remaining gap:** the *floating-point* horizontal ops
+(HADDPS/HADDPD/HSUBPS/HSUBPD and their VEX forms) are still unimplemented
+at every layer — this increment deliberately matches the existing
+integer-only SSE support rather than silently widening scope. FP
+horizontal is a future gap-fill (SSE **and** VEX together, like inc70's
+packed-FP-arith fill).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 214 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly
