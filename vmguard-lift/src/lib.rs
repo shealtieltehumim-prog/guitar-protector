@@ -591,6 +591,10 @@ pub enum Op {
     /// m128. The hardware also zeroes the upper YMM lanes, which this model
     /// (128-bit XMM state) represents implicitly.
     XmmBitwise3 { kind: XmmBitKind, dst: u8, src1: u8, src2: XmmMem },
+    /// VEX.128 packed integer add/sub (VPADDB/W/D/Q, VPSUBB/W/D/Q),
+    /// three-operand non-destructive `dst = src1 OP src2` over `lane_bytes`
+    /// (1/2/4/8) lanes, wrapping. 128-bit only; `src2` an XMM or m128.
+    XmmPackedAddSub3 { sub: bool, lane_bytes: u8, dst: u8, src1: u8, src2: XmmMem },
     /// Packed integer add/sub: PADDB/W/D/Q and PSUBB/W/D/Q. Splits the 128-bit
     /// register into `16 / lane_bytes` lanes of `lane_bytes` ∈ {1,2,4,8} and
     /// does `dst[i] = dst[i] ± src[i]` per lane with wraparound (modular, no
@@ -1250,6 +1254,9 @@ fn is_sse(instr: &Instruction) -> bool {
         Vpxor | Vpand | Vpor | Vpandn | Vxorps | Vxorpd | Vandps | Vandpd | Vorps | Vorpd
         | Vandnps | Vandnpd => instr.op_register(0).is_xmm(),
         Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq => true,
+        Vpaddb | Vpaddw | Vpaddd | Vpaddq | Vpsubb | Vpsubw | Vpsubd | Vpsubq => {
+            instr.op_register(0).is_xmm()
+        }
         Paddsb | Paddsw | Paddusb | Paddusw | Psubsb | Psubsw | Psubusb | Psubusw => true,
         Pmullw | Pmulld | Pmulhw | Pmulhuw => true,
         Packsswb | Packssdw | Packuswb | Packusdw => true,
@@ -1460,6 +1467,31 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedAddSub { sub, dst, src, lane_bytes };
+        }
+        Vpaddb | Vpaddw | Vpaddd | Vpaddq | Vpsubb | Vpsubw | Vpsubd | Vpsubq => {
+            let sub = matches!(instr.mnemonic(), Vpsubb | Vpsubw | Vpsubd | Vpsubq);
+            let lane_bytes = match instr.mnemonic() {
+                Vpaddb | Vpsubb => 1,
+                Vpaddw | Vpsubw => 2,
+                Vpaddd | Vpsubd => 4,
+                _ => 8, // Vpaddq | Vpsubq
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedAddSub3 { sub, lane_bytes, dst, src1, src2 };
         }
         Paddsb | Paddsw | Paddusb | Paddusw | Psubsb | Psubsw | Psubusb | Psubusw => {
             let sub = matches!(instr.mnemonic(), Psubsb | Psubsw | Psubusb | Psubusw);
@@ -2941,6 +2973,14 @@ impl Machine {
                         XmmBitKind::Xor => a ^ b,
                         XmmBitKind::AndNot => !a & b,
                     };
+                }
+                Op::XmmPackedAddSub3 { sub, lane_bytes, dst, src1, src2 } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_addsub(a, b, *sub, *lane_bytes);
                 }
                 Op::XmmPackedAddSub { sub, dst, src, lane_bytes } => {
                     let a = self.xmm[*dst as usize];

@@ -2305,6 +2305,33 @@ protect 11.  clippy clean; Windows check passes.
 
 ---
 
+### Increment 69 — VEX.128 packed integer add/sub (3-operand)
+
+Proves the VEX scratch mechanism (inc68) generalizes cleanly to a second,
+different op family. `Op::XmmPackedAddSub3 { sub, lane_bytes, dst, src1,
+src2 }` covers VPADDB/W/D/Q and VPSUBB/W/D/Q at 128-bit, non-destructive
+`dst = src1 ± src2` per 1/2/4/8-byte lane (wrapping). Lowered exactly as
+the bitwise case — `scratch ← src1; scratch ±= src2; dst ← scratch` —
+reusing the existing `XMM_PADD_*` VM ops and `packed_addsub` helper.
+128-bit only (`op0.is_xmm()`).
+
+**Tests:** 2 new pipeline tests (178 total). `vex_paddsub_ground_truth`
+pins a VPADDD with a lane-0 wrap and a VPSUBW with the `dst == src2`
+alias (verified against a hand-rolled per-word subtract of the *original*
+dst); `vex_paddsub_pipeline_agreement` sweeps all eight mnemonics across
+the aliasing shapes with the full XMM file randomized.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 178 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+The AVX-128 build-out now has a proven, repeatable shape (add a `*3`
+op + scratch lowering, reuse the SSE helper); the remaining common VEX.128
+families (packed FP arith, mul, compare, shuffle, pack, min/max, shifts,
+and the 2-operand VEX moves/converts) follow the same pattern. 256-bit
+YMM remains a separate future step (needs a YMM bank across all layers).
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

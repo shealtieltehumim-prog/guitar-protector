@@ -1666,6 +1666,19 @@ impl Compiler {
                     self.b.xmm_padd_rm(*dst, addr, *sub, *lane_bytes);
                 }
             },
+            Op::XmmPackedAddSub3 { sub, lane_bytes, dst, src1, src2 } => {
+                // VEX 3-operand via the scratch XMM (see XmmBitwise3).
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_padd_rr(VEX_SCRATCH, *s, *sub, *lane_bytes),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_padd_rm(VEX_SCRATCH, addr, *sub, *lane_bytes);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmPackedSat { sub, signed, dst, src, lane_bytes } => {
                 let flags = (*sub as u8) | ((*signed as u8) << 1);
                 match src {
