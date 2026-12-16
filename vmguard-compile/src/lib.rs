@@ -1757,6 +1757,24 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmPackedMul3 { kind, dst, src1, src2 } => {
+                let k = match kind {
+                    MulKind::LowW => 0,
+                    MulKind::LowD => 1,
+                    MulKind::HighW => 2,
+                    MulKind::HighUw => 3,
+                };
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_pmul_rr(VEX_SCRATCH, *s, k),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pmul_rm(VEX_SCRATCH, addr, k);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmPack { signed_out, src_bits, dst, src } => {
                 let flags = (*signed_out as u8) | (((*src_bits == 32) as u8) << 1);
                 match src {

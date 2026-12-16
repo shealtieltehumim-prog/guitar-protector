@@ -608,6 +608,10 @@ pub enum Op {
     /// (all-ones / zero). `gt` = signed greater-than, else equality. 128-bit
     /// only; `src2` an XMM reg or m128.
     XmmPackedCmp3 { gt: bool, lane_bytes: u8, dst: u8, src1: u8, src2: XmmMem },
+    /// VEX.128 packed integer multiply (VPMULLW/VPMULLD/VPMULHW/VPMULHUW),
+    /// three-operand `dst = src1 * src2` (low or high bits per `kind`).
+    /// 128-bit only; `src2` an XMM reg or m128.
+    XmmPackedMul3 { kind: MulKind, dst: u8, src1: u8, src2: XmmMem },
     /// Packed integer add/sub: PADDB/W/D/Q and PSUBB/W/D/Q. Splits the 128-bit
     /// register into `16 / lane_bytes` lanes of `lane_bytes` ∈ {1,2,4,8} and
     /// does `dst[i] = dst[i] ± src[i]` per lane with wraparound (modular, no
@@ -1281,6 +1285,7 @@ fn is_sse(instr: &Instruction) -> bool {
         }
         Paddsb | Paddsw | Paddusb | Paddusw | Psubsb | Psubsw | Psubusb | Psubusw => true,
         Pmullw | Pmulld | Pmulhw | Pmulhuw => true,
+        Vpmullw | Vpmulld | Vpmulhw | Vpmulhuw => instr.op_register(0).is_xmm(),
         Packsswb | Packssdw | Packuswb | Packusdw => true,
         Pminub | Pmaxub | Pminsw | Pmaxsw => true,
         Pminsb | Pmaxsb | Pminuw | Pmaxuw | Pminsd | Pmaxsd | Pminud | Pmaxud => true,
@@ -1550,6 +1555,30 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedMul { kind, dst, src };
+        }
+        Vpmullw | Vpmulld | Vpmulhw | Vpmulhuw => {
+            let kind = match instr.mnemonic() {
+                Vpmullw => MulKind::LowW,
+                Vpmulld => MulKind::LowD,
+                Vpmulhw => MulKind::HighW,
+                _ => MulKind::HighUw,
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedMul3 { kind, dst, src1, src2 };
         }
         Packsswb | Packssdw | Packuswb | Packusdw => {
             let signed_out = matches!(instr.mnemonic(), Packsswb | Packssdw);
@@ -3127,6 +3156,14 @@ impl Machine {
                 Op::XmmPackedMul { kind, dst, src } => {
                     let a = self.xmm[*dst as usize];
                     let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_mul(a, b, *kind);
+                }
+                Op::XmmPackedMul3 { kind, dst, src1, src2 } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
                         XmmMem::Xmm(s) => self.xmm[*s as usize],
                         XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
                     };

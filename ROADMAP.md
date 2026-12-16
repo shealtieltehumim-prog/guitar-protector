@@ -2393,6 +2393,17 @@ eight mnemonics across aliasing shapes.
 **Counts.** vmguard-lift 30 · vmguard-compile 184 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 73 — VEX.128 packed multiply (3-operand)
+
+`Op::XmmPackedMul3 { kind, dst, src1, src2 }` — VPMULLW/VPMULLD/VPMULHW/
+VPMULHUW, three-operand, reusing the `packed_mul` helper via the scratch
+XMM. 128-bit only. 2 new pipeline tests (186 total): `vex_pmul_ground_truth`
+(low-word VPMULLW, unsigned-high VPMULHUW with `dst == src2`) and a
+4-mnemonic aliasing sweep.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 186 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly
