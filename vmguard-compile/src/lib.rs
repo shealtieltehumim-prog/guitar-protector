@@ -1795,6 +1795,19 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmPackedMinMax3 { max, signed, lane_bytes, dst, src1, src2 } => {
+                let flags = (*max as u8) | ((*signed as u8) << 1);
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_pminmax_rr(VEX_SCRATCH, *s, flags, *lane_bytes),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pminmax_rm(VEX_SCRATCH, addr, flags, *lane_bytes);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmPackedAvg { dst, src, lane_bytes } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_pavg_rr(*dst, *s, *lane_bytes),
                 XmmMem::Mem(m) => {

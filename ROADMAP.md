@@ -2404,6 +2404,17 @@ XMM. 128-bit only. 2 new pipeline tests (186 total): `vex_pmul_ground_truth`
 **Counts.** vmguard-lift 30 · vmguard-compile 186 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 74 — VEX.128 packed min/max (3-operand)
+
+`Op::XmmPackedMinMax3 { max, signed, lane_bytes, dst, src1, src2 }` — all
+twelve VPMIN*/VPMAX* (b/w/d × signed/unsigned), three-operand via the
+scratch XMM, reusing `packed_minmax`. 128-bit only. 2 new pipeline tests
+(188 total): `vex_pminmax_ground_truth` (VPMINUB distinct, VPMAXSD
+`dst == src2` with INT_MIN vs +1) and a 8-mnemonic aliasing sweep.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 188 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly
