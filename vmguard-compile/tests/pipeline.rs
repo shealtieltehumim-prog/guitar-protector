@@ -4482,6 +4482,73 @@ fn pmulhrsw_pipeline_agreement() {
 }
 
 #[test]
+fn vex_bitwise_ground_truth() {
+    // VPAND xmm0, xmm1, xmm2 (distinct): dst = src1 & src2, non-destructive.
+    let b = asm(|a| a.vpand(xmm0, xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpand should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDEAD_BEEF_DEAD_BEEF_DEAD_BEEF_DEAD_BEEFu128; // dst (overwritten)
+    m.xmm[1] = 0xFFFF_0000_FFFF_0000_FFFF_0000_FFFF_0000u128;
+    m.xmm[2] = 0x1234_5678_9ABC_DEF0_1234_5678_9ABC_DEF0u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], m.xmm[1] & m.xmm[2], "vpand distinct");
+
+    // VPANDN xmm0, xmm1, xmm0 (dst == src2, non-commutative): the hardest
+    // aliasing case — dst = ~src1 & (original dst). The scratch must preserve
+    // the original dst until after reading it.
+    let b = asm(|a| a.vpandn(xmm0, xmm1, xmm0).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    let orig0 = 0x1234_5678_9ABC_DEF0_0F0F_0F0F_F0F0_F0F0u128;
+    m.xmm[0] = orig0;
+    m.xmm[1] = 0xAAAA_AAAA_5555_5555_FFFF_0000_0000_FFFFu128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], !m.xmm[1] & orig0, "vpandn dst==src2 alias");
+
+    // VPXOR xmm3, xmm3, xmm3 (zero idiom): all operands the same -> 0.
+    let b = asm(|a| a.vpxor(xmm3, xmm3, xmm3).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[3] = 0xCAFE_CAFE_CAFE_CAFE_CAFE_CAFE_CAFE_CAFEu128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[3], 0, "vpxor self-zero idiom");
+}
+
+#[test]
+fn vex_bitwise_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    // Deliberately exercise every aliasing shape: distinct, dst==src1,
+    // dst==src2, all-same — across commutative and non-commutative ops.
+    let variants: &[(&str, Build)] = &[
+        ("vpand_distinct", |a| a.vpand(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vpandn_d_eq_s2", |a| a.vpandn(xmm0, xmm1, xmm0).map(|_| ())),
+        ("vpandn_d_eq_s1", |a| a.vpandn(xmm0, xmm0, xmm1).map(|_| ())),
+        ("vpor_d_eq_s1", |a| a.vpor(xmm4, xmm4, xmm5).map(|_| ())),
+        ("vpxor_d_eq_s2", |a| a.vpxor(xmm6, xmm7, xmm6).map(|_| ())),
+        ("vpxor_all_same", |a| a.vpxor(xmm8, xmm8, xmm8).map(|_| ())),
+        ("vandps", |a| a.vandps(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vandnpd", |a| a.vandnpd(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vorps", |a| a.vorps(xmm9, xmm10, xmm11).map(|_| ())),
+        ("vxorpd", |a| a.vxorpd(xmm12, xmm13, xmm12).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 43));
+        for trial in 0..40 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn pmaddubsw_ground_truth() {
     // PMADDUBSW: word0 = sat16( u8(d0)*i8(s0) + u8(d1)*i8(s1) ).
     let b = asm(|a| a.pmaddubsw(xmm0, xmm1).map(|_| ()));

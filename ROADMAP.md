@@ -2274,6 +2274,37 @@ ops) is rare in compiler output and low-value; not pursued.
 
 ---
 
+### Increment 68 — AVX begins: VEX.128 packed bitwise (3-operand)
+
+The first AVX increment, which establishes the **VEX three-operand
+mechanism** the rest of AVX will build on. Covers VPAND/VPANDN/VPOR/
+VPXOR and the FP-typed VANDPS/VANDNPS/VORPS/VXORPS (+pd) in their
+128-bit form: `Op::XmmBitwise3 { kind, dst, src1, src2 }`, non-destructive
+`dst = src1 OP src2`. 256-bit (YMM) forms are left unsupported (no YMM
+bank yet); the lifter gates on `op0.is_xmm()`. VEX.128's upper-YMM
+zeroing is represented implicitly by the 128-bit XMM state.
+
+**The 3-operand representation.** Resolving the design question recorded
+above: a **VM scratch XMM register (index 16)** was added — the bank is
+now 17 wide and the cursor accepts 0..=16, but the native `Ctx` transfer
+still touches only 0..=15, so the scratch is purely transient. The
+compiler lowers `XmmBitwise3` as `scratch ← src1; scratch OP= src2;
+dst ← scratch`, which is correct for **every** operand-aliasing shape —
+including the hard `dst == src2` with the non-commutative ANDN — without
+special cases. This scratch is reusable by all future AVX 3-operand ops.
+
+**Tests:** 2 new pipeline tests (176 total). `vex_bitwise_ground_truth`
+pins the distinct case, the `dst == src2` ANDN alias (dst = ~src1 &
+original-dst), and the `vpxor xmm,xmm,xmm` zero idiom;
+`vex_bitwise_pipeline_agreement` sweeps all four ops plus their FP-typed
+aliases across every aliasing shape (distinct / dst==src1 / dst==src2 /
+all-same) with the whole XMM file randomized.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 176 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+---
+
 # Roadmap, honestly
 
 This document exists because the person I'm building this with explicitly

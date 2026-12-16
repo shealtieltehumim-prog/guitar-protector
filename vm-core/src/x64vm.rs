@@ -2295,10 +2295,13 @@ impl<'a> Cursor<'a> {
             Err(VmError::BadWidth(b))
         }
     }
-    /// Read a single-byte XMM register index (0..=15).
+    /// Read a single-byte XMM register index. 0..=15 are the architectural
+    /// XMM registers; 16 is a transient scratch the compiler uses to lower
+    /// VEX 3-operand (non-destructive) ops without clobbering an input. The
+    /// scratch is never transferred to/from the native `Ctx`.
     fn xmm(&mut self) -> Result<u8, VmError> {
         let b = self.u8()?;
-        if b < 16 {
+        if b < 17 {
             Ok(b)
         } else {
             Err(VmError::BadRegister(b as Reg))
@@ -2329,7 +2332,7 @@ impl Vm {
     pub fn new(n_regs: usize) -> Self {
         Vm {
             regs: vec![0; n_regs],
-            xmm: vec![0u128; 16],
+            xmm: vec![0u128; 17], // 0..=15 arch + 16 = VEX scratch
             mem: HashMap::new(),
             raw_memory: false,
             resume_ip: 0,
@@ -2456,8 +2459,8 @@ impl Vm {
         if self.regs.len() < prog.n_regs {
             self.regs.resize(prog.n_regs, 0);
         }
-        if self.xmm.len() < 16 {
-            self.xmm.resize(16, 0);
+        if self.xmm.len() < 17 {
+            self.xmm.resize(17, 0); // 0..=15 arch + 16 = VEX 3-operand scratch
         }
         const MAX_STEPS: u64 = 100_000_000;
         let mut c = Cursor {

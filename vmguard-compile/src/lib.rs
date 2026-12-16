@@ -1637,6 +1637,28 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmBitwise3 { kind, dst, src1, src2 } => {
+                let k = match kind {
+                    XmmBitKind::And => 0,
+                    XmmBitKind::Or => 1,
+                    XmmBitKind::Xor => 2,
+                    XmmBitKind::AndNot => 3,
+                };
+                // Compute into the VEX scratch (XMM 16) so no input is
+                // clobbered regardless of dst/src1/src2 aliasing, then copy
+                // the result to dst. XmmBitKind math is width-agnostic, so the
+                // move width (16) is immaterial.
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_bit_rr(VEX_SCRATCH, *s, k),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_bit_rm(VEX_SCRATCH, addr, k);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmPackedAddSub { sub, dst, src, lane_bytes } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_padd_rr(*dst, *s, *sub, *lane_bytes),
                 XmmMem::Mem(m) => {
