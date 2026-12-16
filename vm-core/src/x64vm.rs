@@ -480,6 +480,13 @@ pub const XMM_AESKEYGEN_RM: u8 = 0x99;
 pub const XMM_INSERTPS_RR: u8 = 0x9A;
 /// `XMM_INSERTPS_RM dst_xmm, addr_reg, imm8` — same, source dword from m32.
 pub const XMM_INSERTPS_RM: u8 = 0x9B;
+/// `XMM_PCMPISTRI_RR dst_gpr, s1_xmm, s2_xmm, cf, zf, sf, of, imm8` — SSE4.2
+/// PCMPISTRI (implicit-length string compare, index result). Writes the index
+/// to `dst_gpr` and CF/ZF/SF/OF to the given flag regs (AF cleared by caller).
+pub const XMM_PCMPISTRI_RR: u8 = 0x9C;
+/// `XMM_PCMPISTRI_RM dst_gpr, s1_xmm, addr_reg, cf, zf, sf, of, imm8` — same,
+/// second string from memory.
+pub const XMM_PCMPISTRI_RM: u8 = 0x9D;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1164,6 +1171,119 @@ fn aes_keygenassist(src: u128, rcon: u8) -> u128 {
     let d2 = aes_sub_word(x3);
     let d3 = aes_sub_word(x3).rotate_right(8) ^ (rcon as u32);
     (d0 as u128) | ((d1 as u128) << 32) | ((d2 as u128) << 64) | ((d3 as u128) << 96)
+}
+
+/// SSE4.2 implicit-length string compare core (FIPS-less; verified bit-for-bit
+/// against the real PCMPISTRI/PCMPISTRM hardware on this x86-64 host). Returns
+/// `(IntRes2 bitmask, len1, len2)` for operand element-count `N` (16 bytes or 8
+/// words). Mirrored in the lifter. The index/mask/flags derive from this.
+fn pcmpistr_core(op1: u128, op2: u128, imm: u8) -> (u16, u32, u32) {
+    let word = imm & 1 != 0;
+    let n: usize = if word { 8 } else { 16 };
+    let agg = (imm >> 2) & 3;
+    let signed = imm & 2 != 0;
+    let elem = |v: u128, i: usize| -> i32 {
+        if word {
+            let w = ((v >> (16 * i)) & 0xFFFF) as u16;
+            if signed { (w as i16) as i32 } else { w as i32 }
+        } else {
+            let by = ((v >> (8 * i)) & 0xFF) as u8;
+            if signed { (by as i8) as i32 } else { by as i32 }
+        }
+    };
+    let is_null = |v: u128, i: usize| -> bool {
+        if word { ((v >> (16 * i)) & 0xFFFF) == 0 } else { ((v >> (8 * i)) & 0xFF) == 0 }
+    };
+    let len1 = (0..n).find(|&i| is_null(op1, i)).unwrap_or(n);
+    let len2 = (0..n).find(|&i| is_null(op2, i)).unwrap_or(n);
+    // bool compare of op1[j] against op2[i]; ranges use even j = lo, odd j = hi.
+    let cmp = |j: usize, i: usize| -> bool {
+        if agg == 1 {
+            if j.is_multiple_of(2) { elem(op1, j) <= elem(op2, i) } else { elem(op2, i) <= elem(op1, j) }
+        } else {
+            elem(op1, j) == elem(op2, i)
+        }
+    };
+    let mut ir1: u16 = 0;
+    for i in 0..n {
+        let bit = match agg {
+            0 => (0..len1).any(|j| i < len2 && cmp(j, i)), // EqualAny
+            1 => {
+                // Ranges: op1 holds (lo,hi) pairs.
+                let mut r = false;
+                let mut k = 0;
+                while k + 1 < len1 {
+                    if i < len2 && cmp(k, i) && cmp(k + 1, i) {
+                        r = true;
+                    }
+                    k += 2;
+                }
+                r
+            }
+            2 => {
+                // EqualEach: diagonal, with invalid/invalid → true.
+                let (v1, v2) = (i < len1, i < len2);
+                if v1 && v2 {
+                    elem(op1, i) == elem(op2, i)
+                } else {
+                    !v1 && !v2
+                }
+            }
+            _ => {
+                // EqualOrdered: op1 occurs as a substring of op2 at position i.
+                let mut r = true;
+                for j in 0..n {
+                    if i + j >= n {
+                        break;
+                    }
+                    let (v1, v2) = (j < len1, (i + j) < len2);
+                    let b = if v1 && v2 {
+                        elem(op1, j) == elem(op2, i + j)
+                    } else {
+                        !v1 // op1 exhausted → match; op1 valid but op2 invalid → fail
+                    };
+                    if !b {
+                        r = false;
+                        break;
+                    }
+                }
+                r
+            }
+        };
+        if bit {
+            ir1 |= 1 << i;
+        }
+    }
+    let full: u16 = if word { 0xFF } else { 0xFFFF };
+    let validmask: u16 = if len2 >= n { full } else { (1u16 << len2) - 1 };
+    let ir2 = match (imm >> 4) & 3 {
+        1 => (!ir1) & full,       // negate all
+        3 => (ir1 ^ validmask) & full, // negate over valid range only
+        _ => ir1 & full,
+    };
+    (ir2, len1 as u32, len2 as u32)
+}
+
+/// PCMPISTRI index: LSB (imm[6]=0) or MSB (imm[6]=1) set bit of IntRes2, or the
+/// element count when IntRes2 is zero. Mirrored in the lifter.
+fn pcmpistri_index(op1: u128, op2: u128, imm: u8) -> u32 {
+    let (ir2, _, _) = pcmpistr_core(op1, op2, imm);
+    let n: u32 = if imm & 1 != 0 { 8 } else { 16 };
+    if ir2 == 0 {
+        n
+    } else if imm & 0x40 != 0 {
+        (n - 1) - (ir2.leading_zeros() - (16 - n))
+    } else {
+        ir2.trailing_zeros()
+    }
+}
+
+/// PCMPxSTRx flags from the core result: CF=IntRes2!=0, ZF=op2 has a null,
+/// SF=op1 has a null, OF=IntRes2[0]. (AF is cleared by the caller.)
+fn pcmpistr_flags(op1: u128, op2: u128, imm: u8) -> (bool, bool, bool, bool) {
+    let (ir2, len1, len2) = pcmpistr_core(op1, op2, imm);
+    let n: u32 = if imm & 1 != 0 { 8 } else { 16 };
+    (ir2 != 0, len2 < n, len1 < n, ir2 & 1 != 0)
 }
 
 /// INSERTPS: place the already-selected `sel` dword into `dst` dword `imm[5:4]`,
@@ -2422,6 +2542,30 @@ impl Builder {
         self.u8(XMM_INSERTPS_RM);
         self.u8(dst);
         self.r(addr);
+        self.u8(imm);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn xmm_pcmpistri_rr(&mut self, dst: Reg, s1: u8, s2: u8, cf: Reg, zf: Reg, sf: Reg, of: Reg, imm: u8) {
+        self.u8(XMM_PCMPISTRI_RR);
+        self.r(dst);
+        self.u8(s1);
+        self.u8(s2);
+        self.r(cf);
+        self.r(zf);
+        self.r(sf);
+        self.r(of);
+        self.u8(imm);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn xmm_pcmpistri_rm(&mut self, dst: Reg, s1: u8, addr: Reg, cf: Reg, zf: Reg, sf: Reg, of: Reg, imm: u8) {
+        self.u8(XMM_PCMPISTRI_RM);
+        self.r(dst);
+        self.u8(s1);
+        self.r(addr);
+        self.r(cf);
+        self.r(zf);
+        self.r(sf);
+        self.r(of);
         self.u8(imm);
     }
     pub fn xmm_psadbw_rr(&mut self, dst: u8, src: u8) {
@@ -4048,6 +4192,36 @@ impl Vm {
                     let sel = self.load_mem128(addr, 4) as u32;
                     let dst = self.get_xmm(d);
                     self.set_xmm(d, insertps_place(dst, sel, imm));
+                }
+                XMM_PCMPISTRI_RR => {
+                    let dst = c.reg()?;
+                    let (s1, s2) = (c.xmm()?, c.xmm()?);
+                    let (cf, zf, sf, of) = (c.reg()?, c.reg()?, c.reg()?, c.reg()?);
+                    let imm = c.u8()?;
+                    let a = self.get_xmm(s1);
+                    let b = self.get_xmm(s2);
+                    let (fc, fz, fs, fo) = pcmpistr_flags(a, b, imm);
+                    self.set(dst, pcmpistri_index(a, b, imm) as u64)?;
+                    self.set(cf, fc as u64)?;
+                    self.set(zf, fz as u64)?;
+                    self.set(sf, fs as u64)?;
+                    self.set(of, fo as u64)?;
+                }
+                XMM_PCMPISTRI_RM => {
+                    let dst = c.reg()?;
+                    let s1 = c.xmm()?;
+                    let addr_reg = c.reg()?;
+                    let (cf, zf, sf, of) = (c.reg()?, c.reg()?, c.reg()?, c.reg()?);
+                    let imm = c.u8()?;
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(s1);
+                    let b = self.load_mem128(addr, 16);
+                    let (fc, fz, fs, fo) = pcmpistr_flags(a, b, imm);
+                    self.set(dst, pcmpistri_index(a, b, imm) as u64)?;
+                    self.set(cf, fc as u64)?;
+                    self.set(zf, fz as u64)?;
+                    self.set(sf, fs as u64)?;
+                    self.set(of, fo as u64)?;
                 }
                 XMM_PSADBW_RR => {
                     let (d, s) = (c.xmm()?, c.xmm()?);

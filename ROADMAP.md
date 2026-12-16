@@ -3172,12 +3172,38 @@ EXTRACTPS (`eax = dword2`, zero-extending rax), then a random-vector
 differential over several INSERTPS imm modes, EXTRACTPS to two registers,
 and an m32-source INSERTPS.
 
-Remaining deferred: SSE4.2 string PCMPxSTRx (no KAT-strength external
-anchor; its intricate imm8 mode semantics are the one place left where a
-test could only check reference≡VM, not reference≡spec) and 256-bit YMM
-(needs the Windows-CI-verified 256-bit stub Ctx transfer).
+Remaining deferred: SSE4.2 string PCMPxSTRx and 256-bit YMM.
 
-**Counts.** vmguard-lift 30 · vmguard-compile 284 · vm-core 196 ·
+### Increment 129 — SSE4.2 PCMPISTRI (hardware-anchored)
+
+The verifiability objection that kept SSE4.2 string parked is resolved:
+this host is x86-64, so the **real `pcmpistri` instruction is the
+external anchor**. A scratch harness ran the hardware intrinsics
+(`_mm_cmpistri/c/z/s/o`, `_mm_cmpistrm`) against a software model over
+thousands of random inputs across all four aggregations, both widths,
+both index directions and all polarities until they matched exactly;
+that verified model is what was ported.
+
+`Op::XmmPcmpistri { src1, src2, imm }` (implicit-length, index → ECX) is
+lifted, compiled to new VM opcodes `XMM_PCMPISTRI_RR/RM` (0x9C/0x9D), and
+executed by `pcmpistr_core` + `pcmpistri_index` + `pcmpistr_flags`
+(mirrored in vmguard-lift and vm-core). The core finds each operand's
+implicit length (first null element), builds IntRes1 by the imm[3:2]
+aggregation (EqualAny / Ranges / EqualEach / EqualOrdered) with the
+per-mode validity overrides, applies imm[5:4] polarity, and yields the
+LSB/MSB index (imm[6]) or the element count when empty; CF=IntRes2≠0,
+ZF=op2 has a null, SF=op1 has a null, OF=IntRes2[0], AF cleared. 1 new
+pipeline test (285 total): `pcmpistri_kat` pins the substring search
+`"bc"` in `"abcd"` → ECX=1 (and the no-match → 16 case), both with the
+exact flags read off the real CPU, then a differential over nine imm
+modes and random small-alphabet byte/word strings, plus a memory form.
+
+Remaining deferred: PCMPISTRM (mask result) and the explicit-length
+PCMPESTRI/M — both now straightforward via the same `pcmpistr_core` and
+hardware anchor — and 256-bit YMM (still needs the Windows-CI 256-bit Ctx
+transfer).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 285 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
 ### Increment 107 — BMI2 RORX (flag-free rotate)

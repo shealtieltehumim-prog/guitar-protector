@@ -8768,6 +8768,67 @@ fn insertps_extractps() {
 }
 
 #[test]
+fn pcmpistri_kat() {
+    // SSE4.2 PCMPISTRI, EqualOrdered substring search (imm=0x0C): find the
+    // needle "bc" in the haystack "abcd" → ECX = 1. Ground-truth values confirmed
+    // against the real hardware instruction on this host (idx=1, CF=ZF=SF=1, OF=0).
+    let b = asm(|a| a.pcmpistri(xmm1, xmm2, 0x0Cu32));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pcmpistri should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[1] = 0xDEAD_BEEF_0000_0000; // rcx; low 32 overwritten
+    m.xmm[1] = 0x6362; // "bc\0…"
+    m.xmm[2] = 0x6463_6261; // "abcd\0…"
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[1], 1, "pcmpistri 'bc' in 'abcd' → ECX=1 (zero-extends rcx)");
+    assert!(m.cf && m.zf && m.sf && !m.of, "pcmpistri flags for the match case");
+
+    // No match: "xy" not in "abcd" → ECX = 16, CF = 0.
+    let mut m = Machine::new();
+    m.xmm[1] = 0x7978; // "xy"
+    m.xmm[2] = 0x6463_6261;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[1], 16, "pcmpistri no match → 16");
+    assert!(!m.cf, "pcmpistri no match → CF=0");
+
+    // Differential (ECX + CF/ZF/SF/OF) across imm modes and random small-alphabet
+    // byte/word strings (with nulls, so implicit lengths vary).
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pcmpistri_00", |a| a.pcmpistri(xmm0, xmm1, 0x00).map(|_| ())), // EqualAny
+        ("pcmpistri_04", |a| a.pcmpistri(xmm0, xmm1, 0x04).map(|_| ())), // Ranges
+        ("pcmpistri_08", |a| a.pcmpistri(xmm0, xmm1, 0x08).map(|_| ())), // EqualEach
+        ("pcmpistri_0c", |a| a.pcmpistri(xmm0, xmm1, 0x0C).map(|_| ())), // EqualOrdered
+        ("pcmpistri_40", |a| a.pcmpistri(xmm0, xmm1, 0x40).map(|_| ())), // MSB index
+        ("pcmpistri_4c", |a| a.pcmpistri(xmm0, xmm1, 0x4C).map(|_| ())),
+        ("pcmpistri_18", |a| a.pcmpistri(xmm0, xmm1, 0x18).map(|_| ())), // negate
+        ("pcmpistri_01", |a| a.pcmpistri(xmm0, xmm1, 0x01).map(|_| ())), // words EqualAny
+        ("pcmpistri_09", |a| a.pcmpistri(xmm0, xmm1, 0x09).map(|_| ())), // words EqualEach
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_1571u64.wrapping_add(name.len() as u64 * 53));
+        for trial in 0..64 {
+            let mut xmm = [0u128; 16];
+            for lane in [0usize, 1] {
+                let mut v = 0u128;
+                for k in 0..16 {
+                    v |= ((rng.next() % 5) as u128) << (8 * k);
+                }
+                xmm[lane] = v;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+    // Memory second-operand form.
+    let memcase = mem("pcmpistri xmm0,[rbx],0x0c", asm(|a| a.pcmpistri(xmm0, xmmword_ptr(rbx), 0x0Cu32)));
+    run_case(&memcase, 48, 0x0157_1A9Au64);
+}
+
+#[test]
 fn pmaddwd_ground_truth() {
     // PMADDWD dword0 = a[0]*b[0] + a[1]*b[1] (signed 16-bit lanes).
     // a = [0x0002, 0x0003, ...], b = [0x0005, 0x0007, ...]:

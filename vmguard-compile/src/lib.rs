@@ -2258,6 +2258,18 @@ impl Compiler {
                     self.b.xmm_insertps_rm(*dst, addr, *imm);
                 }
             },
+            Op::XmmPcmpistri { src1, src2, imm } => {
+                // Implicit ECX destination; CF/ZF/SF/OF set by the op, AF cleared.
+                let dst = self.gpr[RCX as usize];
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_pcmpistri_rr(dst, *src1, *s, CF, ZF, SF, OF, *imm),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pcmpistri_rm(dst, *src1, addr, CF, ZF, SF, OF, *imm);
+                    }
+                }
+                self.clear_flag(AF);
+            }
             Op::XmmPackedSadbw { dst, src } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_psadbw_rr(*dst, *s),
                 XmmMem::Mem(m) => {
