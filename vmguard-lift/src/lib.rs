@@ -1324,6 +1324,15 @@ fn is_sse(instr: &Instruction) -> bool {
         Cvtsi2sd | Cvtsi2ss | Cvtsd2ss | Cvtss2sd => true,
         Cvtdq2ps | Cvtps2dq | Cvttps2dq => true,
         Vcvtdq2ps | Vcvtps2dq | Vcvttps2dq => instr.op_register(0).is_xmm(),
+        // Width-changing packed conversions (register source only, XMM↔XMM).
+        Cvtps2pd | Cvtpd2ps | Cvtdq2pd | Cvtpd2dq | Cvttpd2dq => {
+            instr.op_kind(1) == OpKind::Register && instr.op_register(1).is_xmm()
+        }
+        Vcvtps2pd | Vcvtpd2ps | Vcvtdq2pd | Vcvtpd2dq | Vcvttpd2dq => {
+            instr.op_register(0).is_xmm()
+                && instr.op_kind(1) == OpKind::Register
+                && instr.op_register(1).is_xmm()
+        }
         Cvttsd2si | Cvttss2si | Cvtsd2si | Cvtss2si => true,
         // VEX scalar float→int: 2-operand (GPR dst, XMM/mem src), same layout as SSE.
         Vcvttsd2si | Vcvttss2si | Vcvtsd2si | Vcvtss2si => true,
@@ -1494,6 +1503,30 @@ fn lift_sse(instr: &Instruction) -> Op {
             let src = match xmm_operand(instr, 1) {
                 Some(x) => x,
                 None => return unsupported(instr),
+            };
+            return Op::XmmCvtPacked { kind, dst, src };
+        }
+        Cvtps2pd | Cvtpd2ps | Cvtdq2pd | Cvtpd2dq | Cvttpd2dq | Vcvtps2pd | Vcvtpd2ps
+        | Vcvtdq2pd | Vcvtpd2dq | Vcvttpd2dq => {
+            // Width-changing packed conversions (register source only). VEX forms
+            // route in pure-frontend (all single-source).
+            let kind = match instr.mnemonic() {
+                Cvtps2pd | Vcvtps2pd => 3u8,
+                Cvtpd2ps | Vcvtpd2ps => 4,
+                Cvtdq2pd | Vcvtdq2pd => 5,
+                Cvtpd2dq | Vcvtpd2dq => 6,
+                _ => 7, // Cvttpd2dq | Vcvttpd2dq
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => XmmMem::Xmm(s),
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
             };
             return Op::XmmCvtPacked { kind, dst, src };
         }
@@ -4774,18 +4807,48 @@ fn fp_to_int(val: f64, truncate: bool, dst64: bool) -> u64 {
 /// (truncate). Out-of-range/NaN → 0x8000_0000. Mirrored bit-for-bit in vm-core.
 fn fp_cvt_packed(s: u128, kind: u8) -> u128 {
     let lane = |i: u32| ((s >> (i * 32)) & 0xFFFF_FFFF) as u32;
-    let mut out = 0u128;
-    for i in 0..4u32 {
-        let r: u32 = match kind {
-            0 => (lane(i) as i32 as f32).to_bits(),
-            _ => {
-                let v = f32::from_bits(lane(i)) as f64;
-                fp_to_int(v, kind == 2, false) as u32
+    let qword = |i: u32| ((s >> (i * 64)) & (u64::MAX as u128)) as u64;
+    match kind {
+        // Same-width 32-bit lane conversions (4 lanes).
+        0..=2 => {
+            let mut out = 0u128;
+            for i in 0..4u32 {
+                let r: u32 = if kind == 0 {
+                    (lane(i) as i32 as f32).to_bits()
+                } else {
+                    fp_to_int(f32::from_bits(lane(i)) as f64, kind == 2, false) as u32
+                };
+                out |= (r as u128) << (i * 32);
             }
-        };
-        out |= (r as u128) << (i * 32);
+            out
+        }
+        // PS2PD: low 2 f32 → 2 f64 (widen).
+        3 => {
+            let d0 = f64::to_bits(f32::from_bits(lane(0)) as f64) as u128;
+            let d1 = f64::to_bits(f32::from_bits(lane(1)) as f64) as u128;
+            d0 | (d1 << 64)
+        }
+        // PD2PS: 2 f64 → 2 f32 in the low 64 bits, upper 64 zeroed.
+        4 => {
+            let f0 = f32::to_bits(f64::from_bits(qword(0)) as f32) as u128;
+            let f1 = f32::to_bits(f64::from_bits(qword(1)) as f32) as u128;
+            f0 | (f1 << 32)
+        }
+        // DQ2PD: low 2 i32 → 2 f64.
+        5 => {
+            let d0 = f64::to_bits(lane(0) as i32 as f64) as u128;
+            let d1 = f64::to_bits(lane(1) as i32 as f64) as u128;
+            d0 | (d1 << 64)
+        }
+        // PD2DQ (round) / TTPD2DQ (truncate): 2 f64 → 2 i32 low 64, upper zeroed.
+        6..=7 => {
+            let trunc = kind == 7;
+            let r0 = fp_to_int(f64::from_bits(qword(0)), trunc, false) as u32 as u128;
+            let r1 = fp_to_int(f64::from_bits(qword(1)), trunc, false) as u32 as u128;
+            r0 | (r1 << 32)
+        }
+        _ => 0,
     }
-    out
 }
 
 /// Packed integer add/sub over `16 / lane_bytes` lanes, each modulo

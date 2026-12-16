@@ -532,18 +532,48 @@ fn fp_haddsub_packed(a: u128, b: u128, sub: bool, dbl: bool) -> u128 {
 /// (truncate). Out-of-range/NaN → 0x8000_0000. Mirrored in vmguard-lift.
 fn fp_cvt_packed(s: u128, kind: u8) -> u128 {
     let lane = |i: u32| ((s >> (i * 32)) & 0xFFFF_FFFF) as u32;
-    let mut out = 0u128;
-    for i in 0..4u32 {
-        let r: u32 = match kind {
-            0 => (lane(i) as i32 as f32).to_bits(),
-            _ => {
-                let v = f32::from_bits(lane(i)) as f64;
-                fp_to_int(v, kind == 2, false) as u32
+    let qword = |i: u32| ((s >> (i * 64)) & (u64::MAX as u128)) as u64;
+    match kind {
+        // Same-width 32-bit lane conversions (4 lanes).
+        0..=2 => {
+            let mut out = 0u128;
+            for i in 0..4u32 {
+                let r: u32 = if kind == 0 {
+                    (lane(i) as i32 as f32).to_bits()
+                } else {
+                    fp_to_int(f32::from_bits(lane(i)) as f64, kind == 2, false) as u32
+                };
+                out |= (r as u128) << (i * 32);
             }
-        };
-        out |= (r as u128) << (i * 32);
+            out
+        }
+        // PS2PD: low 2 f32 → 2 f64 (widen, fills the full 128 bits).
+        3 => {
+            let d0 = f64::to_bits(f32::from_bits(lane(0)) as f64) as u128;
+            let d1 = f64::to_bits(f32::from_bits(lane(1)) as f64) as u128;
+            d0 | (d1 << 64)
+        }
+        // PD2PS: 2 f64 → 2 f32 in the low 64 bits, upper 64 zeroed.
+        4 => {
+            let f0 = f32::to_bits(f64::from_bits(qword(0)) as f32) as u128;
+            let f1 = f32::to_bits(f64::from_bits(qword(1)) as f32) as u128;
+            f0 | (f1 << 32)
+        }
+        // DQ2PD: low 2 i32 → 2 f64.
+        5 => {
+            let d0 = f64::to_bits(lane(0) as i32 as f64) as u128;
+            let d1 = f64::to_bits(lane(1) as i32 as f64) as u128;
+            d0 | (d1 << 64)
+        }
+        // PD2DQ (round) / TTPD2DQ (truncate): 2 f64 → 2 i32 low 64, upper zeroed.
+        6..=7 => {
+            let trunc = kind == 7;
+            let r0 = fp_to_int(f64::from_bits(qword(0)), trunc, false) as u32 as u128;
+            let r1 = fp_to_int(f64::from_bits(qword(1)), trunc, false) as u32 as u128;
+            r0 | (r1 << 32)
+        }
+        _ => 0,
     }
-    out
 }
 
 /// Scalar FP → signed-integer conversion matching x86 CVT(T)SS/SD2SI,

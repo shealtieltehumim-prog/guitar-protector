@@ -4713,6 +4713,100 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn packed_cvt_width_ground_truth() {
+    let pd = |a: f64, b: f64| (f64::to_bits(a) as u128) | ((f64::to_bits(b) as u128) << 64);
+
+    // CVTPS2PD xmm0, xmm1: low 2 f32 → 2 f64.
+    let b = asm(|a| a.cvtps2pd(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "cvtps2pd should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = 0xDEAD_BEEF_DEAD_BEEF_0000_0000_0000_0000u128
+        | (f32::to_bits(1.5) as u128)
+        | ((f32::to_bits(-2.25) as u128) << 32); // low f32 lanes 1.5, -2.25; upper ignored
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], pd(1.5, -2.25), "cvtps2pd widen");
+
+    // CVTPD2DQ xmm0, xmm1: 2 f64 → 2 i32 (round ties-even), upper 64 zeroed.
+    let b = asm(|a| a.cvtpd2dq(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = pd(2.5, 3.5); // ties-even → 2, 4
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0x0000_0000_0000_0000_0000_0004_0000_0002u128, "cvtpd2dq");
+
+    // VCVTDQ2PD xmm0, xmm1: low 2 i32 → 2 f64.
+    let b = asm(|a| a.vcvtdq2pd(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vcvtdq2pd should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_0000_0000_FFFF_FFF9_0000_0005u128; // low dwords 5, -7
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], pd(5.0, -7.0), "vcvtdq2pd");
+
+    // CVTPD2PS xmm0, xmm1: 2 f64 → 2 f32 in low 64, upper 64 zeroed.
+    let b = asm(|a| a.cvtpd2ps(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = pd(3.5, -4.0);
+    assert!(m.run(&l.ops));
+    let expect = (f32::to_bits(3.5) as u128) | ((f32::to_bits(-4.0) as u128) << 32);
+    assert_eq!(m.xmm[0], expect, "cvtpd2ps narrow, upper zeroed");
+}
+
+#[test]
+fn packed_cvt_width_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    // (name, build, src_is_f64_pair, src_is_f32_low2, src_is_i32_low2)
+    let variants: &[(&str, Build, u8)] = &[
+        ("cvtps2pd", |a| a.cvtps2pd(xmm0, xmm1).map(|_| ()), 1),
+        ("cvtpd2ps", |a| a.cvtpd2ps(xmm2, xmm3).map(|_| ()), 0),
+        ("cvtdq2pd", |a| a.cvtdq2pd(xmm4, xmm5).map(|_| ()), 2),
+        ("cvtpd2dq", |a| a.cvtpd2dq(xmm6, xmm7).map(|_| ()), 0),
+        ("cvttpd2dq", |a| a.cvttpd2dq(xmm8, xmm9).map(|_| ()), 0),
+        ("vcvtps2pd", |a| a.vcvtps2pd(xmm0, xmm1).map(|_| ()), 1),
+        ("vcvtpd2ps", |a| a.vcvtpd2ps(xmm2, xmm3).map(|_| ()), 0),
+        ("vcvtdq2pd", |a| a.vcvtdq2pd(xmm4, xmm5).map(|_| ()), 2),
+        ("vcvtpd2dq", |a| a.vcvtpd2dq(xmm6, xmm7).map(|_| ()), 0),
+        ("vcvttpd2dq", |a| a.vcvttpd2dq(xmm8, xmm9).map(|_| ()), 0),
+        ("cvtps2pd_d_eq_s", |a| a.cvtps2pd(xmm0, xmm0).map(|_| ()), 1),
+    ];
+    for (name, build, srckind) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_CD74u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..32 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = match srckind {
+                    // two finite f64 lanes
+                    0 => {
+                        let a = (rng.next() % 2_000_000) as f64 / 1000.0 - 1000.0;
+                        let b = (rng.next() % 2_000_000) as f64 / 1000.0 - 1000.0;
+                        (f64::to_bits(a) as u128) | ((f64::to_bits(b) as u128) << 64)
+                    }
+                    // two finite f32 lanes in low 64, rest random
+                    1 => {
+                        let a = f32::to_bits((rng.next() % 200_000) as f32 / 100.0 - 1000.0);
+                        let b = f32::to_bits((rng.next() % 200_000) as f32 / 100.0 - 1000.0);
+                        (a as u128) | ((b as u128) << 32) | ((rng.next() as u128) << 64)
+                    }
+                    // two i32 lanes in low 64, rest random
+                    _ => {
+                        (rng.next() as u32 as u128)
+                            | (((rng.next() as u32) as u128) << 32)
+                            | ((rng.next() as u128) << 64)
+                    }
+                };
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn packed_cvt_ground_truth() {
     let f4 = |a: f32, b: f32, c: f32, d: f32| {
         (f32::to_bits(a) as u128)

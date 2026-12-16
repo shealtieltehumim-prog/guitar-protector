@@ -2722,6 +2722,29 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 97 — width-changing packed conversions: SSE **and** VEX (gap fill)
+
+Completes the packed-conversion family started at inc96: the
+width-changing forms CVTPS2PD (2×f32→2×f64, widen), CVTPD2PS
+(2×f64→2×f32, narrow, upper 64 zeroed), CVTDQ2PD (2×i32→2×f64),
+CVTPD2DQ (2×f64→2×i32, round) and CVTTPD2DQ (truncate), plus all five
+VEX forms. These extend the existing `Op::XmmCvtPacked` with five new
+`kind` values (3–7) and extend the shared `fp_cvt_packed` helper in both
+vm-core and the lifter — **no new VM opcode**. f64→i32 reuses the
+exact-x86 `fp_to_int`; narrowing forms zero the upper 64 bits; widening
+f32→f64 and i32→f64 are exact. Register source only (the widen-from-m64
+forms would need per-mnemonic memory widths), so the VEX forms route in
+pure-frontend and the 256-bit-source VEX encodings are correctly left
+unsupported. 2 new pipeline tests (234 total): `packed_cvt_width_ground_truth`
+(CVTPS2PD widen, CVTPD2DQ ties-even `[2.5,3.5]→[2,4]`, VCVTDQ2PD, CVTPD2PS
+with upper-zeroing) and an 11-variant sweep over all ten mnemonics plus a
+`dst == src` case, with source lanes seeded as finite f64 / f32 / i32 as
+each op requires. (Two `0|1|2` / `6|7` match arms were rewritten as
+`0..=2` / `6..=7` ranges to keep clippy clean.)
+
+**Counts.** vmguard-lift 30 · vmguard-compile 234 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 96 — packed 32-bit conversions: SSE **and** VEX (gap fill)
 
 Fills a gap noted at inc95: the packed int↔float conversions were
