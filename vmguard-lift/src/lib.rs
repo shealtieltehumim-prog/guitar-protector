@@ -807,6 +807,11 @@ pub enum Op {
     /// AES-NI AESENC/AESENCLAST: one AES encryption round on `dst` (ShiftRows,
     /// SubBytes, and — unless `last` — MixColumns), then XOR the round key `src`.
     XmmAesEnc { dst: u8, src: XmmMem, last: bool },
+    /// AES-NI AESDEC/AESDECLAST: one AES decryption round on `dst` (InvShiftRows,
+    /// InvSubBytes, and — unless `last` — InvMixColumns), then XOR round key `src`.
+    XmmAesDec { dst: u8, src: XmmMem, last: bool },
+    /// AES-NI AESIMC: `dst = InvMixColumns(src)` (no round-key XOR).
+    XmmAesImc { dst: u8, src: XmmMem },
     /// PSADBW — sum of absolute differences of unsigned bytes. For each
     /// 64-bit half, `sum(|a[i]-b[i]|)` over its eight bytes is placed in the
     /// low word of that qword; the rest of each qword is zeroed. `src` is an
@@ -1794,7 +1799,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pmaddwd => true,
         Pmuludq => true,
         Pmuldq => true,
-        Aesenc | Aesenclast => true,
+        Aesenc | Aesenclast | Aesdec | Aesdeclast | Aesimc => true,
         Psadbw => true,
         Vpmaddwd | Vpmuludq | Vpmuldq | Vpsadbw => instr.op_register(0).is_xmm(),
         Pshufb => true,
@@ -2409,6 +2414,29 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             let last = instr.mnemonic() == Mnemonic::Aesenclast;
             return Op::XmmAesEnc { dst, src, last };
+        }
+        Aesdec | Aesdeclast => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            let last = instr.mnemonic() == Mnemonic::Aesdeclast;
+            return Op::XmmAesDec { dst, src, last };
+        }
+        Aesimc => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmAesImc { dst, src };
         }
         Psadbw => {
             let dst = match xmm_operand(instr, 0) {
@@ -4761,6 +4789,21 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = aes_enc_round(a, b, *last);
                 }
+                Op::XmmAesDec { dst, src, last } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = aes_dec_round(a, b, *last);
+                }
+                Op::XmmAesImc { dst, src } => {
+                    let v = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = aes_imc(v);
+                }
                 Op::XmmPackedSadbw { dst, src } => {
                     let a = self.xmm[*dst as usize];
                     let b = match src {
@@ -6220,6 +6263,69 @@ fn aes_enc_round(state: u128, rk: u128, last: bool) -> u128 {
         out |= (byte as u128) << (8 * i);
     }
     out ^ rk
+}
+
+const fn build_aes_inv_sbox() -> [u8; 256] {
+    let fwd = build_aes_sbox();
+    let mut inv = [0u8; 256];
+    let mut x = 0;
+    while x < 256 {
+        inv[fwd[x] as usize] = x as u8;
+        x += 1;
+    }
+    inv
+}
+static AES_INV_SBOX: [u8; 256] = build_aes_inv_sbox();
+
+fn aes_bytes(v: u128) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    for (i, byte) in b.iter_mut().enumerate() {
+        *byte = (v >> (8 * i)) as u8;
+    }
+    b
+}
+fn aes_pack(b: &[u8; 16]) -> u128 {
+    let mut out = 0u128;
+    for (i, &byte) in b.iter().enumerate() {
+        out |= (byte as u128) << (8 * i);
+    }
+    out
+}
+fn aes_inv_mix_columns(sr: &[u8; 16]) -> [u8; 16] {
+    let mut o = [0u8; 16];
+    for c in 0..4usize {
+        let s0 = sr[4 * c];
+        let s1 = sr[4 * c + 1];
+        let s2 = sr[4 * c + 2];
+        let s3 = sr[4 * c + 3];
+        o[4 * c] = aes_gf_mul(s0, 14) ^ aes_gf_mul(s1, 11) ^ aes_gf_mul(s2, 13) ^ aes_gf_mul(s3, 9);
+        o[4 * c + 1] = aes_gf_mul(s0, 9) ^ aes_gf_mul(s1, 14) ^ aes_gf_mul(s2, 11) ^ aes_gf_mul(s3, 13);
+        o[4 * c + 2] = aes_gf_mul(s0, 13) ^ aes_gf_mul(s1, 9) ^ aes_gf_mul(s2, 14) ^ aes_gf_mul(s3, 11);
+        o[4 * c + 3] = aes_gf_mul(s0, 11) ^ aes_gf_mul(s1, 13) ^ aes_gf_mul(s2, 9) ^ aes_gf_mul(s3, 14);
+    }
+    o
+}
+
+/// One AES decryption round: InvShiftRows, InvSubBytes, optionally InvMixColumns
+/// (`last` omits it), then XOR the round key. Mirrors vm-core.
+fn aes_dec_round(state: u128, rk: u128, last: bool) -> u128 {
+    let b = aes_bytes(state);
+    let mut sr = [0u8; 16];
+    for row in 0..4usize {
+        for col in 0..4usize {
+            sr[row + 4 * col] = b[row + 4 * ((col + 4 - row) % 4)];
+        }
+    }
+    for x in sr.iter_mut() {
+        *x = AES_INV_SBOX[*x as usize];
+    }
+    let mixed = if last { sr } else { aes_inv_mix_columns(&sr) };
+    aes_pack(&mixed) ^ rk
+}
+
+/// AESIMC: InvMixColumns of a 128-bit value (no round-key XOR). Mirrors vm-core.
+fn aes_imc(v: u128) -> u128 {
+    aes_pack(&aes_inv_mix_columns(&aes_bytes(v)))
 }
 
 /// PSADBW — sum of absolute differences of unsigned bytes. Each 64-bit half

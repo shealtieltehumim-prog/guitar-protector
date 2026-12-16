@@ -454,6 +454,21 @@ pub const XMM_AESENC_RM: u8 = 0x8F;
 pub const XMM_AESENCLAST_RR: u8 = 0x90;
 /// `XMM_AESENCLAST_RM dst_xmm, addr_reg` — same, round key from memory.
 pub const XMM_AESENCLAST_RM: u8 = 0x91;
+/// `XMM_AESDEC_RR dst_xmm, src_xmm` — AES-NI AESDEC: one AES decryption round
+/// (InvShiftRows, InvSubBytes, InvMixColumns) on `dst`, then XOR round key `src`.
+pub const XMM_AESDEC_RR: u8 = 0x92;
+/// `XMM_AESDEC_RM dst_xmm, addr_reg` — same, round key from memory.
+pub const XMM_AESDEC_RM: u8 = 0x93;
+/// `XMM_AESDECLAST_RR dst_xmm, src_xmm` — AESDECLAST: last decryption round
+/// (InvShiftRows, InvSubBytes, no InvMixColumns), then XOR round key `src`.
+pub const XMM_AESDECLAST_RR: u8 = 0x94;
+/// `XMM_AESDECLAST_RM dst_xmm, addr_reg` — same, round key from memory.
+pub const XMM_AESDECLAST_RM: u8 = 0x95;
+/// `XMM_AESIMC_RR dst_xmm, src_xmm` — AESIMC: InvMixColumns(`src`) → `dst`
+/// (no round-key XOR), used to derive the decryption round keys.
+pub const XMM_AESIMC_RR: u8 = 0x96;
+/// `XMM_AESIMC_RM dst_xmm, addr_reg` — same, src from memory.
+pub const XMM_AESIMC_RM: u8 = 0x97;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1051,6 +1066,70 @@ fn aes_enc_round(state: u128, rk: u128, last: bool) -> u128 {
         out |= (byte as u128) << (8 * i);
     }
     out ^ rk
+}
+
+const fn build_aes_inv_sbox() -> [u8; 256] {
+    let fwd = build_aes_sbox();
+    let mut inv = [0u8; 256];
+    let mut x = 0;
+    while x < 256 {
+        inv[fwd[x] as usize] = x as u8;
+        x += 1;
+    }
+    inv
+}
+static AES_INV_SBOX: [u8; 256] = build_aes_inv_sbox();
+
+fn aes_bytes(v: u128) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    for (i, byte) in b.iter_mut().enumerate() {
+        *byte = (v >> (8 * i)) as u8;
+    }
+    b
+}
+fn aes_pack(b: &[u8; 16]) -> u128 {
+    let mut out = 0u128;
+    for (i, &byte) in b.iter().enumerate() {
+        out |= (byte as u128) << (8 * i);
+    }
+    out
+}
+fn aes_inv_mix_columns(sr: &[u8; 16]) -> [u8; 16] {
+    let mut o = [0u8; 16];
+    for c in 0..4usize {
+        let s0 = sr[4 * c];
+        let s1 = sr[4 * c + 1];
+        let s2 = sr[4 * c + 2];
+        let s3 = sr[4 * c + 3];
+        o[4 * c] = aes_gf_mul(s0, 14) ^ aes_gf_mul(s1, 11) ^ aes_gf_mul(s2, 13) ^ aes_gf_mul(s3, 9);
+        o[4 * c + 1] = aes_gf_mul(s0, 9) ^ aes_gf_mul(s1, 14) ^ aes_gf_mul(s2, 11) ^ aes_gf_mul(s3, 13);
+        o[4 * c + 2] = aes_gf_mul(s0, 13) ^ aes_gf_mul(s1, 9) ^ aes_gf_mul(s2, 14) ^ aes_gf_mul(s3, 11);
+        o[4 * c + 3] = aes_gf_mul(s0, 11) ^ aes_gf_mul(s1, 13) ^ aes_gf_mul(s2, 9) ^ aes_gf_mul(s3, 14);
+    }
+    o
+}
+
+/// One AES decryption round: InvShiftRows, InvSubBytes, optionally
+/// InvMixColumns (`last` omits it), then XOR the round key. Mirrors the lifter.
+fn aes_dec_round(state: u128, rk: u128, last: bool) -> u128 {
+    let b = aes_bytes(state);
+    // InvShiftRows: row r rotates right by r.
+    let mut sr = [0u8; 16];
+    for row in 0..4usize {
+        for col in 0..4usize {
+            sr[row + 4 * col] = b[row + 4 * ((col + 4 - row) % 4)];
+        }
+    }
+    for x in sr.iter_mut() {
+        *x = AES_INV_SBOX[*x as usize];
+    }
+    let mixed = if last { sr } else { aes_inv_mix_columns(&sr) };
+    aes_pack(&mixed) ^ rk
+}
+
+/// AESIMC: InvMixColumns of a 128-bit value (no round-key XOR). Mirrors the lifter.
+fn aes_imc(v: u128) -> u128 {
+    aes_pack(&aes_inv_mix_columns(&aes_bytes(v)))
 }
 
 /// PSADBW — per 64-bit half, sum of absolute unsigned-byte differences,
@@ -2239,6 +2318,36 @@ impl Builder {
     }
     pub fn xmm_aesenclast_rm(&mut self, dst: u8, addr: Reg) {
         self.u8(XMM_AESENCLAST_RM);
+        self.u8(dst);
+        self.r(addr);
+    }
+    pub fn xmm_aesdec_rr(&mut self, dst: u8, src: u8) {
+        self.u8(XMM_AESDEC_RR);
+        self.u8(dst);
+        self.u8(src);
+    }
+    pub fn xmm_aesdec_rm(&mut self, dst: u8, addr: Reg) {
+        self.u8(XMM_AESDEC_RM);
+        self.u8(dst);
+        self.r(addr);
+    }
+    pub fn xmm_aesdeclast_rr(&mut self, dst: u8, src: u8) {
+        self.u8(XMM_AESDECLAST_RR);
+        self.u8(dst);
+        self.u8(src);
+    }
+    pub fn xmm_aesdeclast_rm(&mut self, dst: u8, addr: Reg) {
+        self.u8(XMM_AESDECLAST_RM);
+        self.u8(dst);
+        self.r(addr);
+    }
+    pub fn xmm_aesimc_rr(&mut self, dst: u8, src: u8) {
+        self.u8(XMM_AESIMC_RR);
+        self.u8(dst);
+        self.u8(src);
+    }
+    pub fn xmm_aesimc_rm(&mut self, dst: u8, addr: Reg) {
+        self.u8(XMM_AESIMC_RM);
         self.u8(dst);
         self.r(addr);
     }
@@ -3799,6 +3908,43 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, aes_enc_round(a, b, true));
+                }
+                XMM_AESDEC_RR => {
+                    let (d, s) = (c.xmm()?, c.xmm()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, aes_dec_round(a, b, false));
+                }
+                XMM_AESDEC_RM => {
+                    let (d, addr_reg) = (c.xmm()?, c.reg()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, aes_dec_round(a, b, false));
+                }
+                XMM_AESDECLAST_RR => {
+                    let (d, s) = (c.xmm()?, c.xmm()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, aes_dec_round(a, b, true));
+                }
+                XMM_AESDECLAST_RM => {
+                    let (d, addr_reg) = (c.xmm()?, c.reg()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, aes_dec_round(a, b, true));
+                }
+                XMM_AESIMC_RR => {
+                    let (d, s) = (c.xmm()?, c.xmm()?);
+                    let v = self.get_xmm(s);
+                    self.set_xmm(d, aes_imc(v));
+                }
+                XMM_AESIMC_RM => {
+                    let (d, addr_reg) = (c.xmm()?, c.reg()?);
+                    let addr = self.get(addr_reg)?;
+                    let v = self.load_mem128(addr, 16);
+                    self.set_xmm(d, aes_imc(v));
                 }
                 XMM_PSADBW_RR => {
                     let (d, s) = (c.xmm()?, c.xmm()?);

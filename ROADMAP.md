@@ -3094,6 +3094,39 @@ straightforward to add the same way (anchored by a decrypt KAT).
 **Counts.** vmguard-lift 30 · vmguard-compile 280 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 126 — AES-NI decrypt round (AESDEC / AESDECLAST / AESIMC)
+
+Completes the AES block path. AESDEC/AESDECLAST (`Op::XmmAesDec { dst,
+src, last }`) and AESIMC (`Op::XmmAesImc { dst, src }`) are lifted,
+compiled to new VM opcodes `XMM_AESDEC_RR/RM` (0x92/0x93),
+`XMM_AESDECLAST_RR/RM` (0x94/0x95) and `XMM_AESIMC_RR/RM` (0x96/0x97),
+and executed by `aes_dec_round()` / `aes_imc()` — mirrored in vmguard-lift
+and vm-core. The inverse S-box is derived from the forward one
+(`inv[sbox[x]] = x`); the round applies InvShiftRows (row r rotates
+*right* by r), InvSubBytes, InvMixColumns (the `[14 11 13 9]` matrix,
+omitted for the last round) and the round-key XOR; AESIMC is just
+InvMixColumns with no XOR, used to build the decryption key schedule.
+
+**External anchor (decrypt KAT):** `aesdec_kat` recovers the plaintext
+`00112233…ff` from the canonical ciphertext `69c4e0d8…` using the
+equivalent inverse cipher that AES-NI decryption requires — `PXOR` rk10,
+then nine `AESDEC` rounds on `AESIMC`-transformed middle keys, then
+`AESDECLAST` on rk0 — and asserts the compiled VM reproduces the exact
+plaintext. This exercises AESDEC, AESDECLAST and AESIMC together and
+validates the inverse S-box, InvShiftRows and InvMixColumns against a
+public constant (math proven first in a standalone scratch program).
+Plus `aesdec_pipeline_agreement`: a random-vector differential over all
+three ops incl. dst==src and a memory form. 2 new pipeline tests (282
+total).
+
+Still deferred: **AESKEYGENASSIST** (key-schedule assist; its RotWord/
+SubWord/Rcon are hand-verifiable, anchorable by expanding the KAT key),
+SSE4.2 string PCMPxSTRx, and 256-bit YMM. The AES block round-functions
+(encrypt + decrypt) are now complete and KAT-anchored.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 282 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

@@ -2220,6 +2220,30 @@ impl Compiler {
                     }
                 }
             },
+            Op::XmmAesDec { dst, src, last } => match src {
+                XmmMem::Xmm(s) => {
+                    if *last {
+                        self.b.xmm_aesdeclast_rr(*dst, *s);
+                    } else {
+                        self.b.xmm_aesdec_rr(*dst, *s);
+                    }
+                }
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    if *last {
+                        self.b.xmm_aesdeclast_rm(*dst, addr);
+                    } else {
+                        self.b.xmm_aesdec_rm(*dst, addr);
+                    }
+                }
+            },
+            Op::XmmAesImc { dst, src } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_aesimc_rr(*dst, *s),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_aesimc_rm(*dst, addr);
+                }
+            },
             Op::XmmPackedSadbw { dst, src } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_psadbw_rr(*dst, *s),
                 XmmMem::Mem(m) => {

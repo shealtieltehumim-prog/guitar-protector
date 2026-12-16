@@ -8500,6 +8500,171 @@ fn aesenc_pipeline_agreement() {
     run_case(&memcase, 32, 0x00AE_5C9Au64);
 }
 
+// The 11 AES-128 round keys for the FIPS-197 C.1 key 000102…0f, as u128s in
+// XMM byte order. Independent in-test key schedule (landmark-checked S-box).
+fn aes128_test_round_keys() -> [u128; 11] {
+    fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut p = 0u8;
+        for _ in 0..8 {
+            if b & 1 != 0 {
+                p ^= a;
+            }
+            let hi = a & 0x80;
+            a <<= 1;
+            if hi != 0 {
+                a ^= 0x1b;
+            }
+            b >>= 1;
+        }
+        p
+    }
+    fn gf_inv(x: u8) -> u8 {
+        if x == 0 {
+            return 0;
+        }
+        let mut r = 1u8;
+        let mut base = x;
+        let mut e = 254u32;
+        while e > 0 {
+            if e & 1 != 0 {
+                r = gf_mul(r, base);
+            }
+            base = gf_mul(base, base);
+            e >>= 1;
+        }
+        r
+    }
+    let mut sbox = [0u8; 256];
+    for x in 0..256usize {
+        let b = gf_inv(x as u8);
+        sbox[x] = b ^ b.rotate_left(1) ^ b.rotate_left(2) ^ b.rotate_left(3) ^ b.rotate_left(4) ^ 0x63;
+    }
+    assert_eq!(sbox[0x53], 0xed, "sbox landmark");
+    let key: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut w = [[0u8; 4]; 44];
+    for i in 0..4 {
+        w[i] = [key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]];
+    }
+    let rcon = [0x01u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+    for i in 4..44 {
+        let mut t = w[i - 1];
+        if i % 4 == 0 {
+            t = [t[1], t[2], t[3], t[0]];
+            for x in t.iter_mut() {
+                *x = sbox[*x as usize];
+            }
+            t[0] ^= rcon[i / 4 - 1];
+        }
+        for j in 0..4 {
+            w[i][j] = w[i - 4][j] ^ t[j];
+        }
+    }
+    let mut rks = [0u128; 11];
+    for r in 0..11 {
+        let mut v = 0u128;
+        for i in 0..4 {
+            for j in 0..4 {
+                v |= (w[4 * r + i][j] as u128) << (8 * (4 * i + j));
+            }
+        }
+        rks[r] = v;
+    }
+    rks
+}
+
+#[test]
+fn aesdec_kat() {
+    // Full AES-128 decrypt known-answer test, the external anchor for AESDEC/
+    // AESDECLAST/AESIMC: decrypt the canonical ciphertext back to the plaintext
+    // using the equivalent inverse cipher — ct ^ rk10, then 9 rounds of
+    // AESDEC on AESIMC(rk9..rk1), then AESDECLAST(rk0).
+    let rks = aes128_test_round_keys();
+    let pt: u128 = {
+        let b = [0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+        let mut v = 0u128;
+        for i in 0..16 {
+            v |= (b[i] as u128) << (8 * i);
+        }
+        v
+    };
+    let ct: u128 = {
+        let b = [0x69u8, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a];
+        let mut v = 0u128;
+        for i in 0..16 {
+            v |= (b[i] as u128) << (8 * i);
+        }
+        v
+    };
+
+    // xmm0 = ct; xmm1..=xmm11 hold rk0..rk10. AESIMC transforms the middle keys
+    // in place, then AESDEC consumes them.
+    let bytes = asm(|a| {
+        a.pxor(xmm0, xmm11)?; // ^ rk10
+        a.aesimc(xmm10, xmm10)?;
+        a.aesdec(xmm0, xmm10)?; // rk9
+        a.aesimc(xmm9, xmm9)?;
+        a.aesdec(xmm0, xmm9)?; // rk8
+        a.aesimc(xmm8, xmm8)?;
+        a.aesdec(xmm0, xmm8)?; // rk7
+        a.aesimc(xmm7, xmm7)?;
+        a.aesdec(xmm0, xmm7)?; // rk6
+        a.aesimc(xmm6, xmm6)?;
+        a.aesdec(xmm0, xmm6)?; // rk5
+        a.aesimc(xmm5, xmm5)?;
+        a.aesdec(xmm0, xmm5)?; // rk4
+        a.aesimc(xmm4, xmm4)?;
+        a.aesdec(xmm0, xmm4)?; // rk3
+        a.aesimc(xmm3, xmm3)?;
+        a.aesdec(xmm0, xmm3)?; // rk2
+        a.aesimc(xmm2, xmm2)?;
+        a.aesdec(xmm0, xmm2)?; // rk1
+        a.aesdeclast(xmm0, xmm1)?; // rk0
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "aes-dec program should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile aes-dec: {e:?}"));
+
+    let mut xmm = [0u128; 16];
+    xmm[0] = ct;
+    xmm[1..12].copy_from_slice(&rks);
+
+    let mut m = Machine::new();
+    m.xmm = xmm;
+    assert!(m.run(&lifted.ops), "aes-dec program should run");
+    assert_eq!(m.xmm[0], pt, "AES-128 decrypt KAT mismatch");
+
+    compare_once_xmm("aesdec_kat", 0, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+}
+
+#[test]
+fn aesdec_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("aesdec", |a| a.aesdec(xmm0, xmm1).map(|_| ())),
+        ("aesdec_same", |a| a.aesdec(xmm2, xmm2).map(|_| ())),
+        ("aesdeclast", |a| a.aesdeclast(xmm3, xmm4).map(|_| ())),
+        ("aesimc", |a| a.aesimc(xmm5, xmm6).map(|_| ())),
+        ("aesimc_same", |a| a.aesimc(xmm7, xmm7).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_DEC5u64.wrapping_add(name.len() as u64 * 59));
+        for trial in 0..48 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+    let memcase = mem("aesdec xmm0,[rbx]", asm(|a| a.aesdec(xmm0, xmmword_ptr(rbx))));
+    run_case(&memcase, 32, 0x00DE_C59Au64);
+}
+
 #[test]
 fn pmaddwd_ground_truth() {
     // PMADDWD dword0 = a[0]*b[0] + a[1]*b[1] (signed 16-bit lanes).
