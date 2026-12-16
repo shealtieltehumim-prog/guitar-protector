@@ -1303,6 +1303,20 @@ impl Compiler {
                 self.lower_alumem(*kind, *dst, *src, *width, *writeback);
             }
             Op::Unary { kind, dst } => self.lower_unary(*kind, *dst),
+            Op::Andn { dst, src1, src2, width } => {
+                // dst = (~src1) & src2; flags like a logical AND.
+                let a = self.read_gpr(*src1, *width);
+                let b = self.read_alusrc(*src2, *width);
+                let tmp = self.b.reg();
+                self.b.not(tmp, a);
+                let res = self.b.reg();
+                self.b.and(res, tmp, b);
+                self.clear_flag(CF);
+                self.clear_flag(OF);
+                self.clear_flag(AF);
+                self.set_szp(res, *width);
+                self.write_gpr(*dst, *width, res);
+            }
             Op::Shift { kind, dst, count } => self.lower_shift(*kind, *dst, *count)?,
             Op::Rotate { kind, dst, count } => self.lower_rotate(*kind, *dst, *count)?,
             Op::RotateCarry { kind, dst, count } => self.lower_rotate_carry(*kind, *dst, *count)?,

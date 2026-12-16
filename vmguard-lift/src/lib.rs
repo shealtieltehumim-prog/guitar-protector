@@ -400,6 +400,9 @@ pub enum Op {
     },
     /// INC/DEC/NEG/NOT on `dst`.
     Unary { kind: UnKind, dst: Gpr },
+    /// BMI1 ANDN: `dst = (~src1) & src2`, flags like a logical AND (CF=OF=AF=0,
+    /// SZP per result). `src1` is a register (VEX.vvvv), `src2` an r/m.
+    Andn { dst: Gpr, src1: Gpr, src2: AluSrc, width: Width },
     /// ALU where one operand is memory: `dst = dst <kind> src` at `width`,
     /// setting flags like [`Op::Alu`]. `writeback == false` is CMP/TEST.
     /// Exactly one of `dst`/`src` is memory (as x86 requires).
@@ -1014,6 +1017,33 @@ fn lift_alu(instr: &Instruction, kind: AluKind, writeback: bool) -> Op {
         },
         _ => unsupported(instr),
     }
+}
+
+fn lift_andn(instr: &Instruction) -> Op {
+    // ANDN r, r, r/m — 3-operand (op0=dst, op1=src1 reg, op2=src2 r/m), r32/r64.
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let src1 = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) if g.width == dst.width => g,
+            _ => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    let src2 = match instr.op_kind(2) {
+        OpKind::Register => match map_reg(instr.op_register(2)) {
+            Some(g) if g.width == dst.width => AluSrc::Reg(g),
+            _ => return unsupported(instr),
+        },
+        OpKind::Memory => match mem_ref(instr) {
+            Some(m) => AluSrc::Mem(m),
+            None => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    Op::Andn { dst, src1, src2, width: dst.width }
 }
 
 fn lift_unary(instr: &Instruction, kind: UnKind) -> Op {
@@ -3093,6 +3123,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Dec => lift_unary(instr, UnKind::Dec),
         Mnemonic::Neg => lift_unary(instr, UnKind::Neg),
         Mnemonic::Not => lift_unary(instr, UnKind::Not),
+        Mnemonic::Andn => lift_andn(instr),
         Mnemonic::Bswap => match dst_reg(instr) {
             // BSWAP is defined only for 32- and 64-bit registers.
             Some(dst) if matches!(dst.width, Width::W32 | Width::W64) => {
@@ -3504,6 +3535,17 @@ impl Machine {
                 Op::Unary { kind, dst } => {
                     let a = self.read(*dst);
                     let r = self.unary(*kind, a, dst.width);
+                    self.write(*dst, r);
+                }
+                Op::Andn { dst, src1, src2, width } => {
+                    let mask = width.mask();
+                    let a = self.read(*src1) & mask;
+                    let b = self.read_alusrc(*src2, *width) & mask;
+                    let r = (!a & b) & mask;
+                    self.cf = false;
+                    self.of = false;
+                    self.af = false;
+                    self.set_szp(r, *width);
                     self.write(*dst, r);
                 }
                 Op::Shift { kind, dst, count } => {

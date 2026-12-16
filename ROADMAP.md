@@ -2722,6 +2722,22 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 104 — BMI1 ANDN
+
+`Op::Andn { dst, src1, src2, width }` — the BMI1 three-operand
+`dst = (~src1) & src2` (src1 the VEX.vvvv register, src2 an r/m32/64),
+with flags exactly those of a logical AND (CF=OF=AF=0, SZP per result,
+matching the convention this codebase already uses for AND/TEST).
+Lowered through existing VM primitives — `not` then `and` plus the
+shared flag emitters — so **no new VM opcode**. 2 new pipeline tests
+(247 total): `andn_ground_truth` (`~0x0F0F0F0F & 0xFFFFFFFF = 0xF0F0F0F0`
+with SF set, and a zero-result case setting ZF) and a 3-variant sweep
+over r32/r64 incl. extended registers, random inputs, flags
+differential-checked.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 247 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 103 — BSWAP (byte-order reversal)
 
 A pivot from the (now effectively complete) 128-bit SIMD surface back to

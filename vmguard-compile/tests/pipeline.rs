@@ -4753,6 +4753,55 @@ fn nontemporal_move_aliases() {
 }
 
 #[test]
+fn andn_ground_truth() {
+    // ANDN eax, ebx, ecx: eax = (~ebx) & ecx.
+    let b = asm(|a| a.andn(eax, ebx, ecx).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "andn should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[3] = 0x0F0F_0F0F; // ebx
+    m.gpr[1] = 0xFFFF_FFFF; // ecx
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0xF0F0_F0F0, "andn = ~ebx & ecx");
+    assert!(m.sf, "andn SF set (MSB=1)");
+    assert!(!m.zf && !m.cf && !m.of, "andn ZF/CF/OF clear");
+
+    // Result zero → ZF set.
+    let b = asm(|a| a.andn(eax, ebx, ecx).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[3] = 0xFFFF_FFFF; // ~ebx = 0
+    m.gpr[1] = 0x1234_5678;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0, "andn zero result");
+    assert!(m.zf && !m.sf, "andn ZF set, SF clear");
+}
+
+#[test]
+fn andn_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("andn_r32", |a| a.andn(eax, ebx, ecx).map(|_| ())),
+        ("andn_r64", |a| a.andn(rax, rbx, rcx).map(|_| ())),
+        ("andn_r64_ext", |a| a.andn(r8, r9, r10).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_A4D7u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..32 {
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], [0u128; 16], None);
+        }
+    }
+}
+
+#[test]
 fn bswap_ground_truth() {
     // BSWAP r32: reverse the 4 low bytes.
     let b = asm(|a| a.bswap(eax).map(|_| ()));
