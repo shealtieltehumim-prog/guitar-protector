@@ -1643,6 +1643,13 @@ impl Compiler {
                 };
                 self.b.xmm_cvt_i2f(*dst, src_reg, *src64, *to_double);
             }
+            Op::XmmCvtPacked { kind, dst, src } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_cvt_packed_rr(*dst, *s, *kind),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_cvt_packed_rm(*dst, addr, *kind);
+                }
+            },
             Op::CvtI2F3 { dst, src1, src, src64, to_double } => {
                 // VEX VCVTSI2SS/SD: low = convert(GPR), upper from src1 via the scratch.
                 let iwidth = if *src64 { Width::W64 } else { Width::W32 };

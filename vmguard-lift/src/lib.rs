@@ -583,6 +583,10 @@ pub enum Op {
     /// "integer indefinite" (INT_MIN of the destination width) — NOT Rust's
     /// saturating `as`, which the reference `Machine` models explicitly.
     CvtF2I { dst: Gpr, src: XmmMem, from_double: bool, truncate: bool },
+    /// Packed 32-bit lane conversion (CVTDQ2PS / CVTPS2DQ / CVTTPS2DQ and their
+    /// VEX forms): four 32-bit lanes, no width change. `kind` 0 = i32→f32,
+    /// 1 = f32→i32 (round), 2 = f32→i32 (truncate). `src` is an XMM reg or m128.
+    XmmCvtPacked { kind: u8, dst: u8, src: XmmMem },
     /// Scalar square root: SQRTSD/SQRTSS. `dst[low] = sqrt(src[low])` on the
     /// low 64/32 bits (`double`), preserving `dst`'s upper bits. `src` is an
     /// XMM reg or m64/m32. (Unary: unlike the arithmetic ops, the result is a
@@ -1318,6 +1322,8 @@ fn is_sse(instr: &Instruction) -> bool {
         }
         Ucomisd | Ucomiss | Comisd | Comiss => true,
         Cvtsi2sd | Cvtsi2ss | Cvtsd2ss | Cvtss2sd => true,
+        Cvtdq2ps | Cvtps2dq | Cvttps2dq => true,
+        Vcvtdq2ps | Vcvtps2dq | Vcvttps2dq => instr.op_register(0).is_xmm(),
         Cvttsd2si | Cvttss2si | Cvtsd2si | Cvtss2si => true,
         // VEX scalar float→int: 2-operand (GPR dst, XMM/mem src), same layout as SSE.
         Vcvttsd2si | Vcvttss2si | Vcvtsd2si | Vcvtss2si => true,
@@ -1472,6 +1478,24 @@ fn lift_sse(instr: &Instruction) -> Op {
                 _ => return unsupported(instr),
             };
             return Op::CvtI2F { dst, src, src64, to_double };
+        }
+        Cvtdq2ps | Cvtps2dq | Cvttps2dq | Vcvtdq2ps | Vcvtps2dq | Vcvttps2dq => {
+            // Packed 32-bit conversion (single source). VEX forms share the layout,
+            // so they route in as a pure-frontend add onto the same Op.
+            let kind = match instr.mnemonic() {
+                Cvtdq2ps | Vcvtdq2ps => 0u8,
+                Cvtps2dq | Vcvtps2dq => 1,
+                _ => 2, // Cvttps2dq | Vcvttps2dq
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmCvtPacked { kind, dst, src };
         }
         Cvtsd2ss | Cvtss2sd => {
             let to_double = instr.mnemonic() == Cvtss2sd;
@@ -3737,6 +3761,13 @@ impl Machine {
                     let res = fp_to_int(val, *truncate, dst64);
                     self.write(*dst, res);
                 }
+                Op::XmmCvtPacked { kind, dst, src } => {
+                    let s = match src {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = fp_cvt_packed(s, *kind);
+                }
                 Op::XmmSqrt { dst, src, double } => {
                     let nbytes: u8 = if *double { 8 } else { 4 };
                     let mask = xmm_mask(nbytes);
@@ -4736,6 +4767,25 @@ fn fp_to_int(val: f64, truncate: bool, dst64: bool) -> u64 {
             (rounded as i32) as u32 as u64
         }
     }
+}
+
+/// Packed 32-bit lane conversion (CVTDQ2PS / CVTPS2DQ / CVTTPS2DQ): four 32-bit
+/// lanes, no width change. `kind` 0 = i32→f32, 1 = f32→i32 (round), 2 = f32→i32
+/// (truncate). Out-of-range/NaN → 0x8000_0000. Mirrored bit-for-bit in vm-core.
+fn fp_cvt_packed(s: u128, kind: u8) -> u128 {
+    let lane = |i: u32| ((s >> (i * 32)) & 0xFFFF_FFFF) as u32;
+    let mut out = 0u128;
+    for i in 0..4u32 {
+        let r: u32 = match kind {
+            0 => (lane(i) as i32 as f32).to_bits(),
+            _ => {
+                let v = f32::from_bits(lane(i)) as f64;
+                fp_to_int(v, kind == 2, false) as u32
+            }
+        };
+        out |= (r as u128) << (i * 32);
+    }
+    out
 }
 
 /// Packed integer add/sub over `16 / lane_bytes` lanes, each modulo

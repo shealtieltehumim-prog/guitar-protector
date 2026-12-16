@@ -2722,6 +2722,27 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 96 — packed 32-bit conversions: SSE **and** VEX (gap fill)
+
+Fills a gap noted at inc95: the packed int↔float conversions were
+unimplemented at every layer. This increment adds the clean 32-bit,
+no-width-change subset — CVTDQ2PS/CVTPS2DQ/CVTTPS2DQ and their VEX forms
+(VCVTDQ2PS/VCVTPS2DQ/VCVTTPS2DQ) — as `Op::XmmCvtPacked { kind, dst,
+src }` with a **new VM opcode** XMM_CVT_PACKED_RR/RM (0x7E/0x7F), builder,
+dispatch, and a `fp_cvt_packed` helper mirrored bit-for-bit between
+vm-core and the lifter (f32→i32 reuses the exact-x86 `fp_to_int`, so
+NaN/overflow give 0x8000_0000 and the non-truncating form rounds
+ties-to-even). All six mnemonics are single-source, so the VEX forms
+route in pure-frontend. Register and memory src. 2 new pipeline tests
+(232 total): `packed_cvt_ground_truth` (CVTDQ2PS exact, CVTTPS2DQ
+truncation incl. negatives, VCVTPS2DQ ties-to-even `[0.5,1.5,2.5,-0.5]
+→[0,2,2,0]`) and a 7-variant sweep with finite-seeded f32 lanes for the
+→i32 forms. The width-changing packed conversions (PS2PD/PD2PS/
+DQ2PD/PD2DQ) remain a follow-up.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 232 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 95 — VEX.128 scalar conversions (float↔int)
 
 Two shapes. **VCVTSS2SI/VCVTSD2SI/VCVTTSS2SI/VCVTTSD2SI** (float→int to a

@@ -4713,6 +4713,80 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn packed_cvt_ground_truth() {
+    let f4 = |a: f32, b: f32, c: f32, d: f32| {
+        (f32::to_bits(a) as u128)
+            | ((f32::to_bits(b) as u128) << 32)
+            | ((f32::to_bits(c) as u128) << 64)
+            | ((f32::to_bits(d) as u128) << 96)
+    };
+    // CVTDQ2PS xmm0, xmm1: 4 i32 lanes → 4 f32.
+    let b = asm(|a| a.cvtdq2ps(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "cvtdq2ps should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0007_0000_0064_FFFF_FFFE_0000_0001u128; // dwords 1, -2, 100, 7
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], f4(1.0, -2.0, 100.0, 7.0), "cvtdq2ps");
+
+    // CVTTPS2DQ xmm0, xmm1: 4 f32 → 4 i32 truncate.
+    let b = asm(|a| a.cvttps2dq(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = f4(1.9, -1.9, 2.5, -3.5);
+    assert!(m.run(&l.ops));
+    // trunc: 1, -1, 2, -3
+    assert_eq!(m.xmm[0], 0xFFFF_FFFD_0000_0002_FFFF_FFFF_0000_0001u128, "cvttps2dq");
+
+    // VCVTPS2DQ xmm0, xmm1 (VEX, round-ties-even): [0.5,1.5,2.5,-0.5] → [0,2,2,0].
+    let b = asm(|a| a.vcvtps2dq(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vcvtps2dq should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = f4(0.5, 1.5, 2.5, -0.5);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0x0000_0000_0000_0002_0000_0002_0000_0000u128, "vcvtps2dq ties-even");
+}
+
+#[test]
+fn packed_cvt_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build, bool)] = &[
+        ("cvtdq2ps", |a| a.cvtdq2ps(xmm0, xmm1).map(|_| ()), false),
+        ("cvtps2dq", |a| a.cvtps2dq(xmm2, xmm3).map(|_| ()), true),
+        ("cvttps2dq", |a| a.cvttps2dq(xmm4, xmm5).map(|_| ()), true),
+        ("vcvtdq2ps", |a| a.vcvtdq2ps(xmm0, xmm1).map(|_| ()), false),
+        ("vcvtps2dq", |a| a.vcvtps2dq(xmm6, xmm7).map(|_| ()), true),
+        ("vcvttps2dq", |a| a.vcvttps2dq(xmm8, xmm9).map(|_| ()), true),
+        ("cvtdq2ps_d_eq_s", |a| a.cvtdq2ps(xmm0, xmm0).map(|_| ()), false),
+    ];
+    for (name, build, float_src) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_C274u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..32 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                if *float_src {
+                    // Four finite f32 lanes so f32→i32 exercises real rounding.
+                    let mk = |x: u64| f32::to_bits(((x % 20_000) as f32) / 100.0 - 100.0);
+                    let (a, b, c, d) = (rng.next(), rng.next(), rng.next(), rng.next());
+                    *lane = (mk(a) as u128)
+                        | ((mk(b) as u128) << 32)
+                        | ((mk(c) as u128) << 64)
+                        | ((mk(d) as u128) << 96);
+                } else {
+                    *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+                }
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_cvt_ground_truth() {
     // VCVTSS2SD xmm0, xmm1, xmm2: low f64 = (f64)(src2 low f32); upper 64 from src1.
     let b = asm(|a| a.vcvtss2sd(xmm0, xmm1, xmm2).map(|_| ()));

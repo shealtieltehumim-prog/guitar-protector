@@ -391,6 +391,12 @@ pub const XMM_FARITH_P_RM: u8 = 0x7B;
 pub const XMM_FHADDSUB_RR: u8 = 0x7C;
 /// `XMM_FHADDSUB_RM dst_xmm, addr_reg, sub, dbl` — same, src from memory.
 pub const XMM_FHADDSUB_RM: u8 = 0x7D;
+/// `XMM_CVT_PACKED_RR dst_xmm, src_xmm, kind` — packed lane conversion. `kind`:
+/// 0 = CVTDQ2PS (4×i32→f32), 1 = CVTPS2DQ (4×f32→i32, round), 2 = CVTTPS2DQ
+/// (4×f32→i32, truncate). Out-of-range/NaN → 0x8000_0000 ("integer indefinite").
+pub const XMM_CVT_PACKED_RR: u8 = 0x7E;
+/// `XMM_CVT_PACKED_RM dst_xmm, addr_reg, kind` — same, src from memory.
+pub const XMM_CVT_PACKED_RM: u8 = 0x7F;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -517,6 +523,25 @@ fn fp_haddsub_packed(a: u128, b: u128, sub: bool, dbl: bool) -> u128 {
         // kind is 0/1 (add/sub), always valid, so fp_scalar never returns None.
         let r = fp_scalar(lo, hi, kind, dbl).unwrap_or(0);
         out |= ((r as u128) & lane_mask) << (j * bits);
+    }
+    out
+}
+
+/// Packed lane conversion (CVTDQ2PS / CVTPS2DQ / CVTTPS2DQ): four 32-bit lanes,
+/// no width change. `kind` 0 = i32→f32, 1 = f32→i32 (round), 2 = f32→i32
+/// (truncate). Out-of-range/NaN → 0x8000_0000. Mirrored in vmguard-lift.
+fn fp_cvt_packed(s: u128, kind: u8) -> u128 {
+    let lane = |i: u32| ((s >> (i * 32)) & 0xFFFF_FFFF) as u32;
+    let mut out = 0u128;
+    for i in 0..4u32 {
+        let r: u32 = match kind {
+            0 => (lane(i) as i32 as f32).to_bits(),
+            _ => {
+                let v = f32::from_bits(lane(i)) as f64;
+                fp_to_int(v, kind == 2, false) as u32
+            }
+        };
+        out |= (r as u128) << (i * 32);
     }
     out
 }
@@ -1491,6 +1516,18 @@ impl Builder {
         self.r(addr);
         self.u8(sub as u8);
         self.u8(dbl as u8);
+    }
+    pub fn xmm_cvt_packed_rr(&mut self, dst: u8, src: u8, kind: u8) {
+        self.u8(XMM_CVT_PACKED_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(kind);
+    }
+    pub fn xmm_cvt_packed_rm(&mut self, dst: u8, addr: Reg, kind: u8) {
+        self.u8(XMM_CVT_PACKED_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(kind);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn xmm_cmp_rr(&mut self, cf: Reg, pf: Reg, zf: Reg, src1: u8, src2: u8, dbl: bool) {
@@ -2867,6 +2904,17 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, fp_haddsub_packed(a, b, sub, dbl));
+                }
+                XMM_CVT_PACKED_RR => {
+                    let (d, s, kind) = (c.xmm()?, c.xmm()?, c.u8()?);
+                    let sv = self.get_xmm(s);
+                    self.set_xmm(d, fp_cvt_packed(sv, kind));
+                }
+                XMM_CVT_PACKED_RM => {
+                    let (d, addr_reg, kind) = (c.xmm()?, c.reg()?, c.u8()?);
+                    let addr = self.get(addr_reg)?;
+                    let sv = self.load_mem128(addr, 16);
+                    self.set_xmm(d, fp_cvt_packed(sv, kind));
                 }
                 XMM_CMP_RR => {
                     let (cf, pf, zf) = (c.reg()?, c.reg()?, c.reg()?);
