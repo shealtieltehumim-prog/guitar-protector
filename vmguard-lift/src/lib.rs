@@ -789,6 +789,7 @@ pub enum Op {
     /// the sum (others zero). `double` selects 2×f64 vs 4×f32. `src` is an
     /// XMM reg or m128.
     XmmDotProduct { double: bool, imm: u8, dst: u8, src: XmmMem },
+    XmmDotProduct3 { double: bool, imm: u8, dst: u8, src1: u8, src2: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1373,6 +1374,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Roundps | Roundpd | Roundss | Roundsd => true,
         Vroundps | Vroundpd | Vroundss | Vroundsd => instr.op_register(0).is_xmm(),
         Dpps | Dppd => true,
+        Vdpps | Vdppd => instr.op_register(0).is_xmm(),
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Vpsllw | Vpslld | Vpsllq | Vpsrlw | Vpsrld | Vpsrlq | Vpsraw | Vpsrad => {
@@ -2272,6 +2274,27 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             let imm = instr.immediate8();
             return Op::XmmDotProduct { double, imm, dst, src };
+        }
+        Vdpps | Vdppd => {
+            // 3-operand + imm8: dot product of src1 and src2 (multiply is symmetric).
+            let double = instr.mnemonic() == Vdppd;
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            let imm = instr.immediate8();
+            return Op::XmmDotProduct3 { double, imm, dst, src1, src2 };
         }
         Pmovmskb | Movmskps | Movmskpd => {
             let kind = match instr.mnemonic() {
@@ -3917,6 +3940,14 @@ impl Machine {
                     let mask = xmm_mask(nbytes);
                     let r = fp_round_one((s & mask) as u64, *double, *mode);
                     self.xmm[*dst as usize] = (upper & !mask) | ((r as u128) & mask);
+                }
+                Op::XmmDotProduct3 { double, imm, dst, src1, src2 } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = fp_dot_product(a, b, *imm, *double);
                 }
                 Op::XmmDotProduct { double, imm, dst, src } => {
                     let a = self.xmm[*dst as usize];

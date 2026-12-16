@@ -2685,6 +2685,35 @@ seeded values.
 **Counts.** vmguard-lift 30 · vmguard-compile 220 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 91 — VEX.128 VDPPS / VDPPD (3-operand + imm8)
+
+`Op::XmmDotProduct3 { double, imm, dst, src1, src2 }` — VDPPS/VDPPD
+three-operand dot product: imm[7:4] (ps) / imm[5:4] (pd) select which
+lane products enter the sum, imm[3:0] / imm[1:0] select which result
+lanes receive it (others zeroed). Lowered via the scratch XMM reusing
+the existing `xmm_dp_rr`/`_rm` builders (no new VM opcode), summed in the
+same hardware tree order as the SSE form; register and memory src2. 2
+new pipeline tests (222 total): `vex_dp_ground_truth` (VDPPS 0xF1
+`1+2+3+4=10` broadcast to lane 0, VDPPD 0x31 `2*5+3*7=31` with
+`dst == src2`) and a sweep of 4 aliasing shapes over ps- and
+pd-appropriate immediates on finite seeded values.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 222 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+**AVX-128 3-operand build-out — status after inc91.** The VEX.128
+surface now covers, each verified bit-exactly against the reference
+interpreter: bitwise, packed add/sub (incl. saturating), packed
+compare, packed multiply (incl. PMADDWD/PMULUDQ/PMULHRSW/PMADDUBSW),
+min/max, byte shuffle, pack, unpack/interleave, packed & scalar FP
+arithmetic, packed shifts, PALIGNR, PSADBW, PSIGN, integer horizontal
+add/sub, immediate blends, VROUND (packed + scalar), VDPPS/VDPPD, plus
+the single-source pure-frontend VPABS / VPMOVSX/ZX / VPSHUFD. **Still
+open:** variable-mask blends (VPBLENDVB/VBLENDVPS/VBLENDVPD — genuinely
+4-operand), FP horizontal (HADDPS/HSUBPS etc. — unimplemented at every
+layer, SSE included), and 256-bit YMM (needs a YMM bank across
+Machine/Vm/runtime/stub). None blocks the others.
+
 ---
 
 # Roadmap, honestly

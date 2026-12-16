@@ -4713,6 +4713,72 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn vex_dp_ground_truth() {
+    let mk4 = |a: f32, b: f32, c: f32, d: f32| {
+        (f32::to_bits(a) as u128)
+            | ((f32::to_bits(b) as u128) << 32)
+            | ((f32::to_bits(c) as u128) << 64)
+            | ((f32::to_bits(d) as u128) << 96)
+    };
+    // VDPPS xmm0, xmm1, xmm2, 0xF1: all 4 products summed, broadcast to lane 0 only.
+    let b = asm(|a| a.vdpps(xmm0, xmm1, xmm2, 0xF1u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vdpps should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128; // overwritten
+    m.xmm[1] = mk4(1.0, 2.0, 3.0, 4.0);
+    m.xmm[2] = mk4(1.0, 1.0, 1.0, 1.0);
+    assert!(m.run(&l.ops));
+    // sum = 1+2+3+4 = 10, only lane0
+    assert_eq!(m.xmm[0], mk4(10.0, 0.0, 0.0, 0.0), "vdpps 0xF1");
+
+    // VDPPD xmm0, xmm1, xmm0, 0x31 (dst==src2): both products summed to qword0.
+    let b = asm(|a| a.vdppd(xmm0, xmm1, xmm0, 0x31u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = (f64::to_bits(2.0) as u128) | ((f64::to_bits(3.0) as u128) << 64); // src1
+    m.xmm[0] = (f64::to_bits(5.0) as u128) | ((f64::to_bits(7.0) as u128) << 64); // src2(=dst)
+    assert!(m.run(&l.ops));
+    // 2*5 + 3*7 = 31 in qword0, 0 in qword1
+    assert_eq!(m.xmm[0], f64::to_bits(31.0) as u128, "vdppd 0x31 dst==src2");
+}
+
+#[test]
+fn vex_dp_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler, u32) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vdpps", |a, i| a.vdpps(xmm0, xmm1, xmm2, i).map(|_| ())),
+        ("vdpps_d_s1", |a, i| a.vdpps(xmm0, xmm0, xmm1, i).map(|_| ())),
+        ("vdppd_d_s2", |a, i| a.vdppd(xmm3, xmm4, xmm3, i).map(|_| ())),
+        ("vdppd", |a, i| a.vdppd(xmm5, xmm6, xmm7, i).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let is_pd = name.contains("vdppd");
+        let imms: &[u32] = if is_pd {
+            &[0x00, 0x11, 0x31, 0x33, 0x13]
+        } else {
+            &[0x00, 0xF1, 0xFF, 0x71, 0x3C, 0xAA]
+        };
+        for &imm in imms {
+            let bytes = asm(|a| build(a, imm));
+            let lifted = lift(&bytes, 0x1000);
+            assert!(lifted.fully_supported, "{name} imm={imm:#x} should lift: {:?}", lifted.ops);
+            let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+            let mut rng = Rng(0x3000_D977u64.wrapping_add(name.len() as u64 * 71 + imm as u64));
+            for trial in 0..14 {
+                let mut xmm = [0u128; 16];
+                for lane in xmm.iter_mut() {
+                    let a = (rng.next() as f64 / 1e9) - 2.0;
+                    let bb = (rng.next() as f64 / 1e9) - 2.0;
+                    *lane = (f64::to_bits(a) as u128) | ((f64::to_bits(bb) as u128) << 64);
+                }
+                compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn vex_round_ground_truth() {
     let mk4 = |a: f32, b: f32, c: f32, d: f32| {
         (f32::to_bits(a) as u128)
