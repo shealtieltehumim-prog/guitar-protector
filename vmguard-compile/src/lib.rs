@@ -1145,10 +1145,11 @@ impl Compiler {
         self.b.bind(done);
     }
 
-    fn lower_unary(&mut self, kind: UnKind, dst: Gpr) {
-        let width = dst.width;
+    /// Compute a unary op over input reg `a`, emitting the same flag effects as
+    /// the register form, and return the result reg. Shared by the register and
+    /// memory-operand lowerings.
+    fn unary_compute(&mut self, kind: UnKind, a: Reg, width: Width) -> Reg {
         let w = mem_width(width);
-        let a = self.read_gpr(dst, width);
         let res = self.b.reg();
         match kind {
             UnKind::Inc => {
@@ -1181,7 +1182,23 @@ impl Compiler {
                 self.b.bswap(res, a, nbytes);
             }
         }
+        res
+    }
+
+    fn lower_unary(&mut self, kind: UnKind, dst: Gpr) {
+        let width = dst.width;
+        let a = self.read_gpr(dst, width);
+        let res = self.unary_compute(kind, a, width);
         self.write_gpr(dst, width, res);
+    }
+
+    fn lower_unary_mem(&mut self, kind: UnKind, mem: &MemRef, width: Width) {
+        let w = mem_width(width);
+        let addr = self.effective_addr(mem);
+        let a = self.b.reg();
+        self.b.load(a, addr, w, false);
+        let res = self.unary_compute(kind, a, width);
+        self.b.store(addr, res, w);
     }
 
     /// Build a 0/1 condition value from the flag registers.
@@ -1303,6 +1320,7 @@ impl Compiler {
                 self.lower_alumem(*kind, *dst, *src, *width, *writeback);
             }
             Op::Unary { kind, dst } => self.lower_unary(*kind, *dst),
+            Op::UnaryMem { kind, mem, width } => self.lower_unary_mem(*kind, mem, *width),
             Op::Andn { dst, src1, src2, width } => {
                 // dst = (~src1) & src2; flags like a logical AND.
                 let a = self.read_gpr(*src1, *width);

@@ -815,6 +815,71 @@ fn mem_read(m: &Machine, addr: u64, n: u64) -> u128 {
 }
 
 #[test]
+fn unary_mem() {
+    // INC/DEC/NEG/NOT with a memory operand, all widths. Register forms already
+    // exist; these exercise the memory load/compute/store path with identical
+    // flag semantics (INC/DEC preserve CF; NEG sets all like 0-a; NOT no flags).
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let cases: &[(&str, Build)] = &[
+        ("inc q", |a| a.inc(qword_ptr(rbx)).map(|_| ())),
+        ("inc d", |a| a.inc(dword_ptr(rbx)).map(|_| ())),
+        ("inc w", |a| a.inc(word_ptr(rbx)).map(|_| ())),
+        ("inc b", |a| a.inc(byte_ptr(rbx)).map(|_| ())),
+        ("dec q", |a| a.dec(qword_ptr(rbx)).map(|_| ())),
+        ("dec d", |a| a.dec(dword_ptr(rbx)).map(|_| ())),
+        ("dec w", |a| a.dec(word_ptr(rbx)).map(|_| ())),
+        ("dec b", |a| a.dec(byte_ptr(rbx)).map(|_| ())),
+        ("neg q", |a| a.neg(qword_ptr(rbx)).map(|_| ())),
+        ("neg d", |a| a.neg(dword_ptr(rbx)).map(|_| ())),
+        ("neg w", |a| a.neg(word_ptr(rbx)).map(|_| ())),
+        ("neg b", |a| a.neg(byte_ptr(rbx)).map(|_| ())),
+        ("not q", |a| a.not(qword_ptr(rbx)).map(|_| ())),
+        ("not d", |a| a.not(dword_ptr(rbx)).map(|_| ())),
+        ("not w", |a| a.not(word_ptr(rbx)).map(|_| ())),
+        ("not b", |a| a.not(byte_ptr(rbx)).map(|_| ())),
+    ];
+    for (name, build) in cases {
+        let c = mem(name, asm(*build));
+        run_case(&c, 200, 0x11_AC_0000 ^ (name.len() as u64 * 131));
+    }
+
+    // Ground-truth: INC byte wrap 0xFF→0x00 with CF left as it was (set here),
+    // ZF=1, OF=0 (0x7F→0x80 would be the OF case, checked next).
+    let l = lift(&asm(|a| a.inc(byte_ptr(rbx))), 0x1000);
+    assert!(l.fully_supported, "inc byte should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE;
+    m.seed_mem(MEM_BASE, &[0xFF]);
+    m.cf = true;
+    assert!(m.run(&l.ops));
+    assert_eq!(mem_read(&m, MEM_BASE, 1), 0x00, "inc 0xFF → 0x00");
+    assert!(m.zf && !m.of && m.cf, "inc wrap: ZF=1, OF=0, CF preserved (set)");
+    // INC byte 0x7F → 0x80: OF=1 (signed overflow), CF still preserved (clear).
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE;
+    m.seed_mem(MEM_BASE, &[0x7F]);
+    m.cf = false;
+    assert!(m.run(&l.ops));
+    assert_eq!(mem_read(&m, MEM_BASE, 1), 0x80);
+    assert!(m.of && !m.cf && m.sf && !m.zf, "inc 0x7F→0x80: OF=1, CF preserved, SF=1");
+
+    // NEG dword 0 → 0, CF=0; NEG of nonzero sets CF=1.
+    let ln = lift(&asm(|a| a.neg(dword_ptr(rbx))), 0x1000);
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE;
+    m.seed_mem(MEM_BASE, &0u32.to_le_bytes());
+    assert!(m.run(&ln.ops));
+    assert_eq!(mem_read(&m, MEM_BASE, 4), 0, "neg 0 → 0");
+    assert!(!m.cf && m.zf, "neg 0: CF=0, ZF=1");
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE;
+    m.seed_mem(MEM_BASE, &5u32.to_le_bytes());
+    assert!(m.run(&ln.ops));
+    assert_eq!(mem_read(&m, MEM_BASE, 4) as u32, 0u32.wrapping_sub(5), "neg 5 → -5");
+    assert!(m.cf, "neg nonzero: CF=1");
+}
+
+#[test]
 fn cmpxchg8b_kat() {
     // CMPXCHG8B [rsi]: compare EDX:EAX with the 64-bit memory operand. Semantics
     // (and the fact that ONLY ZF changes) were confirmed against the real

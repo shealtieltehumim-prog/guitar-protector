@@ -3277,6 +3277,32 @@ Remaining deferred: 256-bit YMM (Windows-CI Ctx transfer).
 **Counts.** vmguard-lift 32 · vmguard-compile 290 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 133 — INC/DEC/NEG/NOT with a memory operand
+
+The register forms were covered since P26; their memory-operand forms (very
+common: `inc qword [rbx]`, `neg dword [mem]`, …) lifted to `Unsupported`.
+Added `Op::UnaryMem { kind, mem, width }` alongside the register `Op::Unary`
+(BSWAP stays register-only). The lifter routes a memory op0 to it; the
+reference `Machine` reads the operand, applies the existing `unary` helper
+(so the flag semantics are bit-identical to the register path — INC/DEC
+preserve CF and set OF/AF/SZP, NEG is `0-a` touching all flags, NOT touches
+none) and writes back. In the compiler the shared body was factored into
+`unary_compute(kind, a, width) -> Reg`; the register lowering is read→compute
+→write and the new `lower_unary_mem` is load→compute→store — so no new VM
+opcode. 1 new pipeline test (291 total): `unary_mem` sweeps all four ops ×
+widths 8/16/32/64 through `run_case`, plus ground-truth checks (INC byte
+0xFF→0x00 with CF preserved and ZF=1; 0x7F→0x80 with OF=1; NEG 0 → CF=0,
+NEG nonzero → CF=1).
+
+Remaining deferred: 256-bit YMM (Windows-CI Ctx transfer). Other known gaps
+(found by an empirical lift-scan this increment, parked as separate work):
+CMPPS/CMPSS/CMPPD (predicated compares), MAXPS/MINPS/SQRTPS (packed),
+BT-family + 2-operand IMUL with a memory operand, XLATB, PUSHFQ/POPFQ,
+MASKMOVDQU; RCPPS/RSQRTPS stay out (CPU-approximate, not bit-reproducible).
+
+**Counts.** vmguard-lift 32 · vmguard-compile 291 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

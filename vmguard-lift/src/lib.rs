@@ -426,6 +426,9 @@ pub enum Op {
     },
     /// INC/DEC/NEG/NOT on `dst`.
     Unary { kind: UnKind, dst: Gpr },
+    /// INC/DEC/NEG/NOT on a memory operand (same flag effects as the register
+    /// form). BSWAP never takes this form.
+    UnaryMem { kind: UnKind, mem: MemRef, width: Width },
     /// BMI1 ANDN: `dst = (~src1) & src2`, flags like a logical AND (CF=OF=AF=0,
     /// SZP per result). `src1` is a register (VEX.vvvv), `src2` an r/m.
     Andn { dst: Gpr, src1: Gpr, src2: AluSrc, width: Width },
@@ -1338,9 +1341,16 @@ fn lift_andn(instr: &Instruction) -> Op {
 }
 
 fn lift_unary(instr: &Instruction, kind: UnKind) -> Op {
-    match dst_reg(instr) {
-        Some(dst) => Op::Unary { kind, dst },
-        None => unsupported(instr),
+    match instr.op_kind(0) {
+        OpKind::Register => match dst_reg(instr) {
+            Some(dst) => Op::Unary { kind, dst },
+            None => unsupported(instr),
+        },
+        OpKind::Memory => match (mem_ref(instr), mem_width(instr)) {
+            (Some(mem), Some(width)) => Op::UnaryMem { kind, mem, width },
+            _ => unsupported(instr),
+        },
+        _ => unsupported(instr),
     }
 }
 
@@ -4085,6 +4095,13 @@ impl Machine {
                     let a = self.read(*dst);
                     let r = self.unary(*kind, a, dst.width);
                     self.write(*dst, r);
+                }
+                Op::UnaryMem { kind, mem, width } => {
+                    let ea = self.ea(mem);
+                    let nbytes = (width.bits() / 8) as u8;
+                    let a = self.load_n(ea, nbytes) as u64;
+                    let r = self.unary(*kind, a, *width);
+                    self.store_n(ea, nbytes, r as u128);
                 }
                 Op::Andn { dst, src1, src2, width } => {
                     let mask = width.mask();
