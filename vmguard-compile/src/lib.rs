@@ -2684,7 +2684,67 @@ impl Compiler {
                     self.b.xor(CF, CF, one);
                 }
             },
-            Op::Lahf => return Err(CompileError::Unsupported("LAHF".into())),
+            Op::Lahf => {
+                // AH = SF<<7 | ZF<<6 | AF<<4 | PF<<2 | 1<<1 | CF.
+                let w = MemWidth::B8;
+                let i2 = self.imm(2);
+                let i4 = self.imm(4);
+                let i6 = self.imm(6);
+                let i7 = self.imm(7);
+                let pf2 = self.b.reg();
+                self.b.shl(pf2, PF, i2, w);
+                let af4 = self.b.reg();
+                self.b.shl(af4, AF, i4, w);
+                let zf6 = self.b.reg();
+                self.b.shl(zf6, ZF, i6, w);
+                let sf7 = self.b.reg();
+                self.b.shl(sf7, SF, i7, w);
+                let b0 = self.b.reg();
+                self.b.or(b0, CF, i2); // CF | (1<<1)
+                let b1 = self.b.reg();
+                self.b.or(b1, b0, pf2);
+                let b2 = self.b.reg();
+                self.b.or(b2, b1, af4);
+                let b3 = self.b.reg();
+                self.b.or(b3, b2, zf6);
+                let byte = self.b.reg();
+                self.b.or(byte, b3, sf7);
+                // rax = (rax & ~0xFF00) | (byte << 8)
+                let rax = self.gpr[RAX as usize];
+                let keep = self.imm(!0xFF00u64);
+                let masked = self.b.reg();
+                self.b.and(masked, rax, keep);
+                let i8 = self.imm(8);
+                let byte8 = self.b.reg();
+                self.b.shl(byte8, byte, i8, w);
+                self.b.or(rax, masked, byte8);
+            }
+            Op::Sahf => {
+                // Set CF/PF/AF/ZF/SF from AH (bits 8..16 of RAX); OF untouched.
+                let w = MemWidth::B8;
+                let rax = self.gpr[RAX as usize];
+                let one = self.one;
+                let i8 = self.imm(8);
+                let ah = self.b.reg();
+                self.b.shr(ah, rax, i8, w); // ah = rax >> 8
+                self.b.and(CF, ah, one); // CF = ah & 1
+                let i2 = self.imm(2);
+                let t2 = self.b.reg();
+                self.b.shr(t2, ah, i2, w);
+                self.b.and(PF, t2, one);
+                let i4 = self.imm(4);
+                let t4 = self.b.reg();
+                self.b.shr(t4, ah, i4, w);
+                self.b.and(AF, t4, one);
+                let i6 = self.imm(6);
+                let t6 = self.b.reg();
+                self.b.shr(t6, ah, i6, w);
+                self.b.and(ZF, t6, one);
+                let i7 = self.imm(7);
+                let t7 = self.b.reg();
+                self.b.shr(t7, ah, i7, w);
+                self.b.and(SF, t7, one);
+            }
             Op::Unsupported(m) => return Err(CompileError::Unsupported(m.clone())),
         }
         Ok(())

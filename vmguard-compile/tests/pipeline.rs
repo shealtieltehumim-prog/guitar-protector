@@ -1112,6 +1112,45 @@ fn addcarryx_pipeline() {
 }
 
 #[test]
+fn lahf_sahf() {
+    // LAHF: AH = SF<<7 | ZF<<6 | AF<<4 | PF<<2 | (1<<1) | CF; AL and the rest of
+    // RAX are preserved; no flags change.
+    let b = asm(|a| a.lahf());
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "lahf should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[0] = 0xDEAD_BEEF_1234_0000;
+    m.sf = true;
+    m.zf = false;
+    m.af = true;
+    m.pf = false;
+    m.cf = true;
+    assert!(m.run(&l.ops));
+    assert_eq!((m.gpr[0] >> 8) & 0xFF, 0x93, "lahf AH byte (0x80|0x10|0x02|0x01)");
+    assert_eq!(m.gpr[0] & 0xFF, 0x00, "lahf preserves AL");
+    assert_eq!(m.gpr[0] >> 16, 0xDEAD_BEEF_1234, "lahf preserves the rest of rax");
+
+    // SAHF: set CF/PF/AF/ZF/SF from AH=0xC5 (1100_0101); OF must survive.
+    let b = asm(|a| a.sahf());
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[0] = 0x0000_C500;
+    m.of = true;
+    assert!(m.run(&l.ops));
+    assert!(m.sf && m.zf && !m.af && m.pf && m.cf, "sahf flags from AH=0xC5");
+    assert!(m.of, "sahf leaves OF untouched");
+
+    // Differential across random states.
+    let cases = vec![
+        reg("lahf", asm(|a| a.lahf())),
+        reg("sahf", asm(|a| a.sahf())),
+    ];
+    for c in &cases {
+        run_case(c, 128, 0x0A5F_9A7 ^ c.name.len() as u64);
+    }
+}
+
+#[test]
 fn shifts_cl() {
     // CL-count shifts: run_case's random RCX exercises counts 0, 1 and >1.
     // Compared against Machine on all six flags (AF unchanged on both).

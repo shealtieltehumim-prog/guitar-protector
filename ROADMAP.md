@@ -2976,6 +2976,24 @@ protect 11.  clippy clean; Windows check passes. — closes the last gap
 in the packed-integer-multiply family (PMULUDQ/PMULDQ/PMULHW/PMULHUW/
 PMULHRSW/PMADDWD/PMADDUBSW all covered).
 
+### Increment 120 — LAHF (compile) + SAHF (full)
+
+Closes a real virtualization hole: `Op::Lahf` had lifted since P22 but
+the compiler returned `Unsupported("LAHF")`, so any routine using it
+could not be protected; `SAHF` was not lifted at all. Both are now
+end-to-end. **No new VM opcode** — they compose from the existing
+shift/and/or over the flag registers. LAHF builds the byte
+`SF<<7 | ZF<<6 | AF<<4 | PF<<2 | (1<<1) | CF` and splices it into bits
+8..16 of RAX (`rax = (rax & ~0xFF00) | (byte << 8)`), preserving AL and
+the rest; SAHF shifts AH down and masks out CF/PF/AF/ZF/SF, leaving OF
+and the register file untouched. 1 new pipeline test (276 total):
+`lahf_sahf` pins LAHF's `0x93` byte (with AL and the upper bytes of RAX
+preserved) and SAHF decoding `AH=0xC5` while OF survives, then a
+2-case `run_case` differential over random flag/register states.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 276 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

@@ -540,6 +540,8 @@ pub enum Op {
     CarryFlag { op: CarryOp },
     /// Load SF/ZF/AF/PF/CF into AH (bit 1 reads 1), matching `lahf`.
     Lahf,
+    /// Store AH into SF/ZF/AF/PF/CF (`sahf`). OF is unaffected.
+    Sahf,
     /// Unconditional near jump to another op (by index into the op list).
     Jmp { target: usize },
     /// Conditional near jump: if `cc` holds, go to `target`, else fall through.
@@ -3591,6 +3593,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Clc => Op::CarryFlag { op: CarryOp::Clear },
         Mnemonic::Cmc => Op::CarryFlag { op: CarryOp::Complement },
         Mnemonic::Lahf => Op::Lahf,
+        Mnemonic::Sahf => Op::Sahf,
         Mnemonic::Pause => Op::Pause,
         Mnemonic::Cpuid => Op::Cpuid,
         Mnemonic::Rdtsc => Op::Rdtsc { with_pid: false },
@@ -5138,6 +5141,14 @@ impl Machine {
                         | (self.cf as u64);
                     self.gpr[RAX as usize] =
                         (self.gpr[RAX as usize] & !0xFF00) | (byte << 8);
+                }
+                Op::Sahf => {
+                    let ah = (self.gpr[RAX as usize] >> 8) & 0xFF;
+                    self.cf = ah & 1 != 0;
+                    self.pf = (ah >> 2) & 1 != 0;
+                    self.af = (ah >> 4) & 1 != 0;
+                    self.zf = (ah >> 6) & 1 != 0;
+                    self.sf = (ah >> 7) & 1 != 0;
                 }
                 // Control-flow and terminators are handled by `run`.
                 Op::Jmp { .. } | Op::Jcc { .. } | Op::Loop { .. } | Op::Ret | Op::Unsupported(_)
