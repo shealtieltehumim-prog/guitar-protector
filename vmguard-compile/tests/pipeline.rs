@@ -805,6 +805,144 @@ fn cmpxchg_pipeline() {
     compare_once("reg equal non-aliased", 0, &regl, &regp, gpr, flags, None);
 }
 
+// Read `n` little-endian bytes from a Machine's memory into a u128.
+fn mem_read(m: &Machine, addr: u64, n: u64) -> u128 {
+    let mut v = 0u128;
+    for i in 0..n {
+        v |= (*m.mem.get(&(addr + i)).unwrap_or(&0) as u128) << (8 * i);
+    }
+    v
+}
+
+#[test]
+fn cmpxchg8b_kat() {
+    // CMPXCHG8B [rsi]: compare EDX:EAX with the 64-bit memory operand. Semantics
+    // (and the fact that ONLY ZF changes) were confirmed against the real
+    // `lock cmpxchg8b` on this x86-64 host.
+    let b = asm(|a| a.cmpxchg8b(qword_ptr(rsi)));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "cmpxchg8b should lift: {:?}", l.ops);
+
+    // Equal: [mem] == EDX:EAX → ZF=1, [mem] ← ECX:EBX, EAX/EDX unchanged, the
+    // other five flags preserved.
+    let mut m = Machine::new();
+    m.gpr[6] = MEM_BASE; // rsi
+    m.seed_mem(MEM_BASE, &0x1111_2222_3333_4444u64.to_le_bytes());
+    m.gpr[0] = 0x3333_4444; // eax (low of expected)
+    m.gpr[2] = 0x1111_2222; // edx (high of expected)
+    m.gpr[3] = 0xCCCC_DDDD; // ebx (new low)
+    m.gpr[1] = 0xAAAA_BBBB; // ecx (new high)
+    m.cf = true;
+    m.pf = true;
+    m.af = true;
+    m.sf = true;
+    m.of = true;
+    m.zf = false;
+    assert!(m.run(&l.ops));
+    assert_eq!(mem_read(&m, MEM_BASE, 8), 0xAAAA_BBBB_CCCC_DDDD, "8B equal store ECX:EBX");
+    assert!(m.zf, "8B equal → ZF=1");
+    assert!(m.cf && m.pf && m.af && m.sf && m.of, "8B other flags preserved");
+    assert_eq!(m.gpr[0], 0x3333_4444, "8B equal → EAX unchanged");
+    assert_eq!(m.gpr[2], 0x1111_2222, "8B equal → EDX unchanged");
+
+    // Not equal: ZF=0, EDX:EAX ← [mem] (32-bit writes zero-extend RAX/RDX), mem
+    // untouched, other flags preserved (here starting all-clear).
+    let mut m = Machine::new();
+    m.gpr[6] = MEM_BASE;
+    m.seed_mem(MEM_BASE, &0xDEAD_BEEF_F00D_CAFEu64.to_le_bytes());
+    m.gpr[0] = 0x1; // eax ≠ mem low
+    m.gpr[2] = 0x2;
+    m.gpr[0] |= 0xFFFF_FFFF_0000_0000; // dirty upper bits to prove zero-extension
+    m.gpr[2] |= 0xFFFF_FFFF_0000_0000;
+    assert!(m.run(&l.ops));
+    assert!(!m.zf, "8B neq → ZF=0");
+    assert_eq!(m.gpr[0], 0xF00D_CAFE, "8B neq → EAX = mem low, zero-extended");
+    assert_eq!(m.gpr[2], 0xDEAD_BEEF, "8B neq → EDX = mem high, zero-extended");
+    assert_eq!(mem_read(&m, MEM_BASE, 8), 0xDEAD_BEEF_F00D_CAFE, "8B neq → mem untouched");
+
+    // Pipeline differential: random sweep (dominated by the not-equal path:
+    // exercises the load + zero-extension + flag preservation) via [rbx].
+    run_case(&mem("cmpxchg8b [rbx]", asm(|a| a.cmpxchg8b(qword_ptr(rbx)))), 400, 0x8B_C0DE);
+
+    // Crafted equal state through the compiled VM (pins the equal store path).
+    let ep = compile(&l).unwrap();
+    let flags = [true, true, false, false, true, false];
+    let mut gpr = [0u64; 16];
+    gpr[6] = MEM_BASE + 64; // rsi
+    gpr[0] = 0x3333_4444;
+    gpr[2] = 0x1111_2222;
+    gpr[3] = 0x0C0C_0D0D;
+    gpr[1] = 0x0A0A_0B0B;
+    let mut seed = [0u8; MEM_LEN];
+    seed[64..72].copy_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
+    compare_once("cmpxchg8b equal", 0, &l, &ep, gpr, flags, Some(&seed));
+}
+
+#[test]
+fn cmpxchg16b_kat() {
+    // CMPXCHG16B [rsi]: the 128-bit form, RDX:RAX vs m128, RCX:RBX written back.
+    // Hardware-confirmed (only ZF changes).
+    let b = asm(|a| a.cmpxchg16b(xmmword_ptr(rsi)));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "cmpxchg16b should lift: {:?}", l.ops);
+
+    // Equal.
+    let mut m = Machine::new();
+    m.gpr[6] = MEM_BASE;
+    m.seed_mem(MEM_BASE, &0x1111_2222_3333_4444_5555_6666_7777_8888u128.to_le_bytes());
+    m.gpr[0] = 0x5555_6666_7777_8888; // rax (low qword)
+    m.gpr[2] = 0x1111_2222_3333_4444; // rdx (high qword)
+    m.gpr[3] = 0xCAFE_F00D_DEAD_BEEF; // rbx (new low)
+    m.gpr[1] = 0x0123_4567_89AB_CDEF; // rcx (new high)
+    m.cf = true;
+    m.pf = true;
+    m.af = true;
+    m.sf = true;
+    m.of = true;
+    m.zf = false;
+    assert!(m.run(&l.ops));
+    assert_eq!(
+        mem_read(&m, MEM_BASE, 16),
+        0x0123_4567_89AB_CDEF_CAFE_F00D_DEAD_BEEF,
+        "16B equal store RCX:RBX"
+    );
+    assert!(m.zf && m.cf && m.pf && m.af && m.sf && m.of, "16B equal flags");
+    assert_eq!(m.gpr[0], 0x5555_6666_7777_8888, "16B equal → RAX unchanged");
+    assert_eq!(m.gpr[2], 0x1111_2222_3333_4444, "16B equal → RDX unchanged");
+
+    // Not equal.
+    let mut m = Machine::new();
+    m.gpr[6] = MEM_BASE;
+    m.seed_mem(MEM_BASE, &0xAAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0000_1111u128.to_le_bytes());
+    m.gpr[0] = 0x1; // ≠ mem low qword
+    m.gpr[2] = 0x2;
+    assert!(m.run(&l.ops));
+    assert!(!m.zf, "16B neq → ZF=0");
+    assert_eq!(m.gpr[0], 0xEEEE_FFFF_0000_1111, "16B neq → RAX = mem low qword");
+    assert_eq!(m.gpr[2], 0xAAAA_BBBB_CCCC_DDDD, "16B neq → RDX = mem high qword");
+    assert_eq!(
+        mem_read(&m, MEM_BASE, 16),
+        0xAAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0000_1111,
+        "16B neq → mem untouched"
+    );
+
+    // Pipeline differential (not-equal path) via [rbx].
+    run_case(&mem("cmpxchg16b [rbx]", asm(|a| a.cmpxchg16b(xmmword_ptr(rbx)))), 400, 0x16_C0DE);
+
+    // Crafted equal state through the compiled VM.
+    let ep = compile(&l).unwrap();
+    let flags = [false, true, false, false, false, true];
+    let mut gpr = [0u64; 16];
+    gpr[6] = MEM_BASE + 64; // rsi
+    gpr[0] = 0x5555_6666_7777_8888;
+    gpr[2] = 0x1111_2222_3333_4444;
+    gpr[3] = 0x0C0C_0C0C_0D0D_0D0D;
+    gpr[1] = 0x0A0A_0A0A_0B0B_0B0B;
+    let mut seed = [0u8; MEM_LEN];
+    seed[64..80].copy_from_slice(&0x1111_2222_3333_4444_5555_6666_7777_8888u128.to_le_bytes());
+    compare_once("cmpxchg16b equal", 0, &l, &ep, gpr, flags, Some(&seed));
+}
+
 #[test]
 fn xchg_mem_ground_truth() {
     // XCHG [rbx], ecx: [rbx]=0x1111, ecx=0x2222 → [rbx]=0x2222, ecx=0x1111. No flags.

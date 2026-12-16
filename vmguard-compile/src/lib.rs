@@ -29,7 +29,7 @@ use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
 use vmguard_lift::{
     AluKind, AluSrc, BitCountKind, BitTestKind, BlsKind, CarryOp, Cc, DepKind, ExtSrc, FpArithKind, Gpr, Lifted, MaskKind,
-    MemRef, MulKind, Op, Operand, RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind,
+    MemRef, MulKind, Op, Operand, RAX, RBX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind,
     StringKind, UnKind, Width, XmmBitKind, XmmLaneKind, XmmMem, XmmShiftCount,
 };
 
@@ -1617,6 +1617,20 @@ impl Compiler {
                         self.b.store(addr, new_dest, w);
                         self.write_gpr(acc, *width, new_acc);
                     }
+                }
+            }
+            Op::CmpxchgPair { mem, wide } => {
+                // CMPXCHG8B/16B: all semantics in one VM opcode, which reads the
+                // RAX/RBX/RCX/RDX regs + the address and writes ZF (only).
+                let addr = self.effective_addr(mem);
+                let rax = self.gpr[RAX as usize];
+                let rbx = self.gpr[RBX as usize];
+                let rcx = self.gpr[RCX as usize];
+                let rdx = self.gpr[RDX as usize];
+                if *wide {
+                    self.b.cmpxchg16b(addr, rax, rbx, rcx, rdx, ZF);
+                } else {
+                    self.b.cmpxchg8b(addr, rax, rbx, rcx, rdx, ZF);
                 }
             }
             Op::AddCarryX { use_of, dst, src, width } => {

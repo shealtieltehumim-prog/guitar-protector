@@ -3253,6 +3253,30 @@ SSE4.2 string family is now covered.
 **Counts.** vmguard-lift 32 · vmguard-compile 288 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 132 — CMPXCHG8B / CMPXCHG16B (lock-free CAS)
+
+The 64-/128-bit compare-exchange primitives behind the Windows interlocked
+APIs. `Op::CmpxchgPair { mem, wide }` compares `EDX:EAX` (`RDX:RAX` when
+`wide`) with the memory operand: equal → ZF=1 and store `ECX:EBX`
+(`RCX:RBX`); otherwise ZF=0 and load the memory value into `EDX:EAX`
+(`RDX:RAX`, the 8B form zero-extending the 32-bit writes). The exact
+semantics — in particular that **only ZF** is touched while CF/PF/AF/SF/OF
+are preserved — were confirmed against the real `lock cmpxchg8b` /
+`cmpxchg16b` on this x86-64 host before anything was ported. Being a chunky,
+multi-register memory RMW, it is a dedicated VM opcode (`CMPXCHG8B` 0xA4 /
+`CMPXCHG16B` 0xA5, each reading the addr + RAX/RBX/RCX/RDX regs and writing
+only ZF) rather than open-coded micro-ops. 2 new pipeline tests (290 total):
+`cmpxchg8b_kat` and `cmpxchg16b_kat`, each pinning the hardware-confirmed
+equal case (store of the new pair, ZF=1, other flags preserved, acc
+unchanged) and not-equal case (acc←mem with zero-extension, mem untouched),
+plus a random `run_case` sweep (not-equal path + flag preservation) and a
+crafted compiled-VM equal state that exercises the store path.
+
+Remaining deferred: 256-bit YMM (Windows-CI Ctx transfer).
+
+**Counts.** vmguard-lift 32 · vmguard-compile 290 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

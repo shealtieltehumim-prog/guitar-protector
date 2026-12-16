@@ -509,6 +509,14 @@ pub const XMM_PCMPESTRM_RR: u8 = 0xA2;
 /// `XMM_PCMPESTRM_RM s1_xmm, addr_reg, eax, edx, cf, zf, sf, of, imm8` — same,
 /// second string from memory.
 pub const XMM_PCMPESTRM_RM: u8 = 0xA3;
+/// `CMPXCHG8B addr_reg, rax, rbx, rcx, rdx, zf` — compare the 64-bit value at
+/// `[addr]` with `EDX:EAX`. Equal → ZF=1 and store `ECX:EBX`; else ZF=0 and load
+/// `[addr]` into `EDX:EAX` (32-bit writes zero-extend). Only `zf` is written.
+pub const CMPXCHG8B: u8 = 0xA4;
+/// `CMPXCHG16B addr_reg, rax, rbx, rcx, rdx, zf` — the 128-bit form against
+/// `RDX:RAX` / `RCX:RBX`. Equal → ZF=1 and store `RCX:RBX`; else ZF=0 and load
+/// `[addr]` into `RDX:RAX`. Only `zf` is written.
+pub const CMPXCHG16B: u8 = 0xA5;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2711,6 +2719,26 @@ impl Builder {
         self.r(of);
         self.u8(imm);
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn cmpxchg8b(&mut self, addr: Reg, rax: Reg, rbx: Reg, rcx: Reg, rdx: Reg, zf: Reg) {
+        self.u8(CMPXCHG8B);
+        self.r(addr);
+        self.r(rax);
+        self.r(rbx);
+        self.r(rcx);
+        self.r(rdx);
+        self.r(zf);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn cmpxchg16b(&mut self, addr: Reg, rax: Reg, rbx: Reg, rcx: Reg, rdx: Reg, zf: Reg) {
+        self.u8(CMPXCHG16B);
+        self.r(addr);
+        self.r(rax);
+        self.r(rbx);
+        self.r(rcx);
+        self.r(rdx);
+        self.r(zf);
+    }
     pub fn xmm_psadbw_rr(&mut self, dst: u8, src: u8) {
         self.u8(XMM_PSADBW_RR);
         self.u8(dst);
@@ -4463,6 +4491,43 @@ impl Vm {
                     self.set(zf, fz as u64)?;
                     self.set(sf, fs as u64)?;
                     self.set(of, fo as u64)?;
+                }
+                CMPXCHG8B => {
+                    let addr_reg = c.reg()?;
+                    let (rax, rbx, rcx, rdx, zf) =
+                        (c.reg()?, c.reg()?, c.reg()?, c.reg()?, c.reg()?);
+                    let addr = self.get(addr_reg)?;
+                    let memval = self.load_mem(addr, MemWidth::B8, false);
+                    let acc = ((self.get(rdx)? & 0xFFFF_FFFF) << 32) | (self.get(rax)? & 0xFFFF_FFFF);
+                    if memval == acc {
+                        let new =
+                            ((self.get(rcx)? & 0xFFFF_FFFF) << 32) | (self.get(rbx)? & 0xFFFF_FFFF);
+                        self.store_mem(addr, MemWidth::B8, new);
+                        self.set(zf, 1)?;
+                    } else {
+                        self.set(rax, memval & 0xFFFF_FFFF)?;
+                        self.set(rdx, memval >> 32)?;
+                        self.set(zf, 0)?;
+                    }
+                }
+                CMPXCHG16B => {
+                    let addr_reg = c.reg()?;
+                    let (rax, rbx, rcx, rdx, zf) =
+                        (c.reg()?, c.reg()?, c.reg()?, c.reg()?, c.reg()?);
+                    let addr = self.get(addr_reg)?;
+                    let lo = self.load_mem(addr, MemWidth::B8, false);
+                    let hi = self.load_mem(addr.wrapping_add(8), MemWidth::B8, false);
+                    if lo == self.get(rax)? && hi == self.get(rdx)? {
+                        let nlo = self.get(rbx)?;
+                        let nhi = self.get(rcx)?;
+                        self.store_mem(addr, MemWidth::B8, nlo);
+                        self.store_mem(addr.wrapping_add(8), MemWidth::B8, nhi);
+                        self.set(zf, 1)?;
+                    } else {
+                        self.set(rax, lo)?;
+                        self.set(rdx, hi)?;
+                        self.set(zf, 0)?;
+                    }
                 }
                 XMM_PSADBW_RR => {
                     let (d, s) = (c.xmm()?, c.xmm()?);

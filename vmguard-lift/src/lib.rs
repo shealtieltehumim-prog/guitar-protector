@@ -532,6 +532,13 @@ pub enum Op {
     /// accumulator is loaded with `dst` (and `dst` is written back unchanged).
     /// `dst` is an r/m, `src` a register of the same width.
     Cmpxchg { dst: Rm, src: Gpr, width: Width },
+    /// CMPXCHG8B / CMPXCHG16B: compare `EDX:EAX` (or `RDX:RAX` when `wide`) with
+    /// the memory operand. If equal, set ZF=1 and store `ECX:EBX` (`RCX:RBX`);
+    /// otherwise clear ZF and load the memory value into `EDX:EAX` (`RDX:RAX`).
+    /// Only ZF is affected — CF/PF/AF/SF/OF are preserved. The register halves
+    /// are hi:lo = (RDX,RAX)/(RCX,RBX); for the 8B form the 32-bit writes to
+    /// EAX/EDX zero-extend.
+    CmpxchgPair { mem: MemRef, wide: bool },
     /// ADX ADCX/ADOX: `dst = dst + src + flag`, where `flag` (and the carry-out
     /// it receives) is OF when `use_of`, else CF — the *only* flag affected.
     /// `src` is an r/m; r32/r64.
@@ -3671,6 +3678,14 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Movbe => lift_movbe(instr),
         Mnemonic::Xadd => lift_xadd(instr),
         Mnemonic::Cmpxchg => lift_cmpxchg(instr),
+        Mnemonic::Cmpxchg8b => match mem_ref(instr) {
+            Some(mem) if instr.op_kind(0) == OpKind::Memory => Op::CmpxchgPair { mem, wide: false },
+            _ => unsupported(instr),
+        },
+        Mnemonic::Cmpxchg16b => match mem_ref(instr) {
+            Some(mem) if instr.op_kind(0) == OpKind::Memory => Op::CmpxchgPair { mem, wide: true },
+            _ => unsupported(instr),
+        },
         Mnemonic::Adcx => lift_addcarryx(instr, false),
         Mnemonic::Adox => lift_addcarryx(instr, true),
         Mnemonic::Lea => match (dst_reg(instr), mem_ref(instr)) {
@@ -4344,6 +4359,42 @@ impl Machine {
                         // the write-back before the accumulator is overwritten.
                         self.write_rm(*dst, *width, temp);
                         self.write(acc, temp);
+                    }
+                }
+                Op::CmpxchgPair { mem, wide } => {
+                    // CMPXCHG8B/16B: compare the acc pair with memory; equal →
+                    // ZF=1 and store the new pair; else ZF=0 and load memory into
+                    // the acc pair. Only ZF changes.
+                    let ea = self.ea(mem);
+                    if *wide {
+                        let memval = self.load_n(ea, 16);
+                        let acc = ((self.gpr[RDX as usize] as u128) << 64)
+                            | self.gpr[RAX as usize] as u128;
+                        if memval == acc {
+                            let new = ((self.gpr[RCX as usize] as u128) << 64)
+                                | self.gpr[RBX as usize] as u128;
+                            self.store_n(ea, 16, new);
+                            self.zf = true;
+                        } else {
+                            self.write(Gpr { idx: RAX, width: Width::W64 }, memval as u64);
+                            self.write(Gpr { idx: RDX, width: Width::W64 }, (memval >> 64) as u64);
+                            self.zf = false;
+                        }
+                    } else {
+                        let memval = self.load_n(ea, 8) as u64;
+                        let lo = self.gpr[RAX as usize] & 0xFFFF_FFFF;
+                        let hi = self.gpr[RDX as usize] & 0xFFFF_FFFF;
+                        let acc = (hi << 32) | lo;
+                        if memval == acc {
+                            let nlo = self.gpr[RBX as usize] & 0xFFFF_FFFF;
+                            let nhi = self.gpr[RCX as usize] & 0xFFFF_FFFF;
+                            self.store_n(ea, 8, (((nhi << 32) | nlo) as u128) & 0xFFFF_FFFF_FFFF_FFFF);
+                            self.zf = true;
+                        } else {
+                            self.write(Gpr { idx: RAX, width: Width::W32 }, memval & 0xFFFF_FFFF);
+                            self.write(Gpr { idx: RDX, width: Width::W32 }, memval >> 32);
+                            self.zf = false;
+                        }
                     }
                 }
                 Op::AddCarryX { use_of, dst, src, width } => {
