@@ -3354,6 +3354,30 @@ PUSHFQ/POPFQ, MASKMOVDQU.
 **Counts.** vmguard-lift 32 · vmguard-compile 293 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 136 — 2-/3-operand IMUL with a memory source
+
+`imul dst,[mem]` and `imul dst,[mem],imm` (common for array/struct index
+arithmetic) lifted to `Unsupported`, because the IR `Operand` has no memory
+variant. Rather than widen `Operand` (which many ops consume), added a
+targeted `Op::ImulMem { dst, mem, other, width }` = `[mem] * other`, where
+`other` is `dst` (2-operand) or the immediate (3-operand). The reference
+`Machine` loads the operand and reuses the existing `imul` helper, and the
+compiler factors the multiply+overflow into `imul_from_vals` shared by the
+register and memory lowerings — so CF/OF (signed overflow) and the
+untouched-SF/ZF/PF/AF behaviour are identical to the register IMUL, and no
+new VM opcode is needed. The single memory operand is always op1, so the
+lifter routes on `op_kind(1)==Memory`. Extended the `imul` pipeline test
+(still 293): five memory-source `run_case` sweeps (r32/r64, 2- and 3-op incl.
+negative imm) plus a ground-truth overflow KAT (`0x10000*0x10000` → low32 0,
+CF=OF=1).
+
+Remaining deferred: 256-bit YMM (Windows-CI Ctx transfer). Still parked from
+the lift-scan: BT-family with a memory operand, XLATB, PUSHFQ/POPFQ,
+MASKMOVDQU.
+
+**Counts.** vmguard-lift 32 · vmguard-compile 293 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

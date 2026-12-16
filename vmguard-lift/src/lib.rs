@@ -478,6 +478,10 @@ pub enum Op {
     /// `dst = a * b` (two-/three-operand IMUL; low `dst.width` bits). Sets
     /// CF/OF on signed overflow; SF/ZF/PF/AF undefined. W32/W64 only.
     Imul { dst: Gpr, a: Operand, b: Operand },
+    /// Two-/three-operand IMUL with a memory source: `dst = [mem] * other`,
+    /// where `other` is `dst` itself (2-operand `imul dst,[mem]`) or an
+    /// immediate (3-operand `imul dst,[mem],imm`). Flags as [`Op::Imul`].
+    ImulMem { dst: Gpr, mem: MemRef, other: Operand, width: Width },
     /// 1-operand MUL/IMUL: `RDX:RAX = RAX * src` (`signed` picks IMUL). Low
     /// half → RAX, high half → RDX; CF=OF when the high half is significant;
     /// SF/ZF/PF/AF undefined. W32/W64 only.
@@ -1465,6 +1469,25 @@ fn lift_imul(instr: &Instruction) -> Op {
         Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
         _ => return unsupported(instr),
     };
+    // Memory source: `imul dst,[mem]` (2-op) or `imul dst,[mem],imm` (3-op).
+    // The single memory operand is always op1.
+    if instr.op_kind(1) == OpKind::Memory {
+        let (mem, width) = match (mem_ref(instr), mem_width(instr)) {
+            (Some(m), Some(wd)) if matches!(wd, Width::W32 | Width::W64) && wd == dst.width => {
+                (m, wd)
+            }
+            _ => return unsupported(instr),
+        };
+        let other = match instr.op_count() {
+            2 => Operand::Reg(dst),
+            3 => match operand_of(instr, 2) {
+                Some(o) => o,
+                None => return unsupported(instr),
+            },
+            _ => return unsupported(instr),
+        };
+        return Op::ImulMem { dst, mem, other, width };
+    }
     let (a, b) = match instr.op_count() {
         // imul dst, src   →   dst = dst * src
         2 => (Some(Operand::Reg(dst)), operand_of(instr, 1)),
@@ -4279,6 +4302,14 @@ impl Machine {
                     let w = dst.width;
                     let av = self.operand(*a, w);
                     let bv = self.operand(*b, w);
+                    let r = self.imul(av, bv, w);
+                    self.write(*dst, r);
+                }
+                Op::ImulMem { dst, mem, other, width } => {
+                    let w = *width;
+                    let nbytes = (w.bits() / 8) as u8;
+                    let av = self.load_n(self.ea(mem), nbytes) as u64;
+                    let bv = self.operand(*other, w);
                     let r = self.imul(av, bv, w);
                     self.write(*dst, r);
                 }

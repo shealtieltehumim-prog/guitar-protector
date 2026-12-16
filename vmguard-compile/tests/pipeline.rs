@@ -495,6 +495,30 @@ fn imul() {
     for c in &cases {
         run_case(c, 400, 0x1303 ^ c.name.len() as u64);
     }
+
+    // Memory-source forms: dst=rax/eax, src=[rbx]. (dst must not be rbx, the
+    // harness pointer register.)
+    let memcases = vec![
+        mem("imul2 r64,[rbx]", asm(|a| a.imul_2(rax, qword_ptr(rbx)))),
+        mem("imul2 r32,[rbx]", asm(|a| a.imul_2(eax, dword_ptr(rbx)))),
+        mem("imul3 r64,[rbx],imm", asm(|a| a.imul_3(rax, qword_ptr(rbx), 7i32))),
+        mem("imul3 r64,[rbx],negimm", asm(|a| a.imul_3(rax, qword_ptr(rbx), -5i32))),
+        mem("imul3 r32,[rbx],imm", asm(|a| a.imul_3(eax, dword_ptr(rbx), 1000i32))),
+    ];
+    for c in &memcases {
+        run_case(c, 400, 0x1303_AE ^ (c.name.len() as u64 * 17));
+    }
+
+    // Ground-truth: IMUL eax,[rbx] with 0x10000 * 0x10000 → low32 = 0, overflow.
+    let l = lift(&asm(|a| a.imul_2(eax, dword_ptr(rbx))), 0x1000);
+    assert!(l.fully_supported, "imul eax,[rbx] should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE;
+    m.gpr[0] = 0x1_0000; // eax
+    m.seed_mem(MEM_BASE, &0x1_0000u32.to_le_bytes());
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0, "imul eax,[rbx]: 0x10000^2 low32 = 0");
+    assert!(m.cf && m.of, "imul overflow → CF=OF=1");
 }
 
 #[test]

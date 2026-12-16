@@ -926,11 +926,10 @@ impl Compiler {
     }
 
     /// Lower 2-/3-operand IMUL: `dst = a * b` with CF=OF on signed overflow.
-    fn lower_imul(&mut self, dst: Gpr, a: Operand, b: Operand) {
-        let width = dst.width;
+    /// `dst = av * bv` (low `width` bits), CF=OF=signed-overflow. Shared by the
+    /// register/immediate and memory-source IMUL lowerings.
+    fn imul_from_vals(&mut self, dst: Gpr, av: Reg, bv: Reg, width: Width) {
         let w = mem_width(width);
-        let av = self.operand(a, width);
-        let bv = self.operand(b, width);
         let res = self.b.reg();
         self.b.mul_lo(res, av, bv, w);
         let ovf = self.b.reg();
@@ -939,6 +938,21 @@ impl Compiler {
         self.b.mov(OF, ovf);
         // SF/ZF/PF/AF undefined (left unchanged).
         self.write_gpr(dst, width, res);
+    }
+
+    fn lower_imul(&mut self, dst: Gpr, a: Operand, b: Operand) {
+        let width = dst.width;
+        let av = self.operand(a, width);
+        let bv = self.operand(b, width);
+        self.imul_from_vals(dst, av, bv, width);
+    }
+
+    fn lower_imul_mem(&mut self, dst: Gpr, mem: &MemRef, other: Operand, width: Width) {
+        let addr = self.effective_addr(mem);
+        let av = self.b.reg();
+        self.b.load(av, addr, mem_width(width), false);
+        let bv = self.operand(other, width);
+        self.imul_from_vals(dst, av, bv, width);
     }
 
     /// Lower 1-operand MUL/IMUL: `RDX:RAX = RAX * src`. CF=OF when the high
@@ -1463,6 +1477,9 @@ impl Compiler {
             Op::Rotate { kind, dst, count } => self.lower_rotate(*kind, *dst, *count)?,
             Op::RotateCarry { kind, dst, count } => self.lower_rotate_carry(*kind, *dst, *count)?,
             Op::Imul { dst, a, b } => self.lower_imul(*dst, *a, *b),
+            Op::ImulMem { dst, mem, other, width } => {
+                self.lower_imul_mem(*dst, mem, *other, *width)
+            }
             Op::MulWide { signed, src, width } => self.lower_mulwide(*signed, *src, *width),
             Op::DivRem { signed, src, width } => self.lower_divrem(*signed, *src, *width),
             Op::ExtendRdx { width } => self.lower_extend_rdx(*width),
