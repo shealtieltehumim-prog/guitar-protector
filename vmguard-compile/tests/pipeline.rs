@@ -4482,6 +4482,47 @@ fn pmulhrsw_pipeline_agreement() {
 }
 
 #[test]
+fn vex_pshufb_ground_truth() {
+    // VPSHUFB xmm0, xmm1 (data), xmm2 (control): result to xmm0, src1/src2 intact.
+    let b = asm(|a| a.vpshufb(xmm0, xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpshufb should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDEAD_BEEF_DEAD_BEEF_DEAD_BEEF_DEAD_BEEFu128; // overwritten
+    m.xmm[1] = 0x1F1E_1D1C_1B1A_1918_1716_1514_1312_1110u128; // data: byte j = 0x10+j
+    m.xmm[2] = 0x0000_0000_0000_0000_0000_0000_8580_0F00u128; // ctrl: 0x00,0x0F,0x80,0x85
+    assert!(m.run(&l.ops));
+    // bytes: data[0]=0x10, data[15]=0x1F, 0x80->0, 0x85->0.
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0x0000_1F10, "vpshufb low 4 bytes");
+    // src1/src2 untouched (non-destructive).
+    assert_eq!(m.xmm[1], 0x1F1E_1D1C_1B1A_1918_1716_1514_1312_1110u128, "vpshufb src1 intact");
+}
+
+#[test]
+fn vex_pshufb_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vpshufb_distinct", |a| a.vpshufb(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vpshufb_d_eq_ctrl", |a| a.vpshufb(xmm0, xmm1, xmm0).map(|_| ())),
+        ("vpshufb_d_eq_data", |a| a.vpshufb(xmm0, xmm0, xmm1).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 73));
+        for trial in 0..40 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_pminmax_ground_truth() {
     // VPMINUB xmm0, xmm1, xmm2 (distinct): unsigned byte min per lane.
     let b = asm(|a| a.vpminub(xmm0, xmm1, xmm2).map(|_| ()));

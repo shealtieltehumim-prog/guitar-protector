@@ -701,6 +701,10 @@ pub enum Op {
     /// writes 0 when the control byte's high bit is set. `src` is an XMM reg
     /// or m128.
     XmmShuffleBytes { dst: u8, src: XmmMem },
+    /// VPSHUFB — VEX.128 three-operand byte shuffle: data from `src1`,
+    /// control from `src2`, result to `dst`. 128-bit only; `src2` an XMM
+    /// reg or m128.
+    XmmShuffleBytes3 { dst: u8, src1: u8, src2: XmmMem },
     /// PABSB/PABSW/PABSD — packed absolute value of the signed lanes of
     /// `src` into `dst` (dst is write-only). `lane_bytes` is 1/2/4. The abs
     /// of INT_MIN wraps back to INT_MIN (two's-complement negate). `src` is
@@ -1300,6 +1304,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pmuludq => true,
         Psadbw => true,
         Pshufb => true,
+        Vpshufb => instr.op_register(0).is_xmm(),
         Pabsb | Pabsw | Pabsd => true,
         Palignr => true,
         Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq => {
@@ -1714,6 +1719,24 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmShuffleBytes { dst, src };
+        }
+        Vpshufb => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmShuffleBytes3 { dst, src1, src2 };
         }
         Pabsb | Pabsw | Pabsd => {
             let lane_bytes = match instr.mnemonic() {
@@ -3266,6 +3289,14 @@ impl Machine {
                 Op::XmmShuffleBytes { dst, src } => {
                     let data = self.xmm[*dst as usize];
                     let ctrl = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = shuffle_pshufb(data, ctrl);
+                }
+                Op::XmmShuffleBytes3 { dst, src1, src2 } => {
+                    let data = self.xmm[*src1 as usize];
+                    let ctrl = match src2 {
                         XmmMem::Xmm(s) => self.xmm[*s as usize],
                         XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
                     };

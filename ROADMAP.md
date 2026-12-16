@@ -2415,6 +2415,19 @@ scratch XMM, reusing `packed_minmax`. 128-bit only. 2 new pipeline tests
 **Counts.** vmguard-lift 30 · vmguard-compile 188 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 75 — VEX.128 byte shuffle (VPSHUFB, 3-operand)
+
+`Op::XmmShuffleBytes3 { dst, src1, src2 }` — VPSHUFB with data from
+`src1`, control from `src2`, result to `dst`, via the scratch XMM
+(`scratch ← src1; pshufb(scratch, src2-control); dst ← scratch`).
+Reuses `shuffle_pshufb`. 128-bit only. 2 new pipeline tests (190 total):
+`vex_pshufb_ground_truth` (selection + both zeroing control forms +
+src-operands-intact check) and a 3-way aliasing sweep (distinct,
+dst==control, dst==data).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 190 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

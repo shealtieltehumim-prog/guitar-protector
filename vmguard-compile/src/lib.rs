@@ -1843,6 +1843,19 @@ impl Compiler {
                     self.b.xmm_pshufb_rm(*dst, addr);
                 }
             },
+            Op::XmmShuffleBytes3 { dst, src1, src2 } => {
+                // scratch holds the data (src1); PSHUFB uses src2 as control.
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_pshufb_rr(VEX_SCRATCH, *s),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pshufb_rm(VEX_SCRATCH, addr);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmPackedAbs { dst, src, lane_bytes } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_pabs_rr(*dst, *s, *lane_bytes),
                 XmmMem::Mem(m) => {
