@@ -3529,6 +3529,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Mul => lift_mulwide(instr, false),
         Mnemonic::Div => lift_divrem(instr, false),
         Mnemonic::Idiv => lift_divrem(instr, true),
+        Mnemonic::Cwd => Op::ExtendRdx { width: Width::W16 },
         Mnemonic::Cdq => Op::ExtendRdx { width: Width::W32 },
         Mnemonic::Cqo => Op::ExtendRdx { width: Width::W64 },
         Mnemonic::Push => lift_push(instr),

@@ -1151,6 +1151,33 @@ fn lahf_sahf() {
 }
 
 #[test]
+fn cwd_sign_extend() {
+    // CWD: DX = sign-fill of AX; the upper bits of (R)DX are preserved.
+    let b = asm(|a| a.cwd());
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "cwd should lift: {:?}", l.ops);
+    // Negative AX (0x8000) → DX = 0xFFFF, rest of rdx untouched.
+    let mut m = Machine::new();
+    m.gpr[0] = 0x1234_8000; // AX = 0x8000
+    m.gpr[2] = 0xDEAD_BEEF_AAAA_1111;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[2] & 0xFFFF, 0xFFFF, "cwd negative → DX = 0xFFFF");
+    assert_eq!(m.gpr[2] >> 16, 0xDEAD_BEEF_AAAA, "cwd preserves the rest of rdx");
+
+    // Positive AX (0x7FFF) → DX = 0x0000.
+    let mut m = Machine::new();
+    m.gpr[0] = 0x1234_7FFF;
+    m.gpr[2] = 0xDEAD_BEEF_AAAA_1111;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[2] & 0xFFFF, 0x0000, "cwd positive → DX = 0");
+    assert_eq!(m.gpr[2] >> 16, 0xDEAD_BEEF_AAAA, "cwd preserves the rest of rdx");
+
+    // Differential across random states.
+    let case = reg("cwd", asm(|a| a.cwd()));
+    run_case(&case, 128, 0x0C_D16u64);
+}
+
+#[test]
 fn nop_class_instructions() {
     // CET landing pads, memory fences, and prefetch hints are architectural
     // no-ops in the sequential VM: they must lift (fully_supported), compile,

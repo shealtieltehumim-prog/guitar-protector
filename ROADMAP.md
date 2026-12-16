@@ -3012,6 +3012,21 @@ memory byte is left unchanged.
 **Counts.** vmguard-lift 30 · vmguard-compile 277 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 122 — CWD (16-bit sign-extend into DX)
+
+Completes the sign-extend-accumulator family: `CWD` (DX = sign-fill of
+AX) joins the already-present `CDQ` (W32) and `CQO` (W64) by routing to
+the existing width-generic `Op::ExtendRdx { width: Width::W16 }` — the
+reference `Machine` and the compiler's `lower_extend_rdx` already handle
+W16 (the DX write preserves the upper bits of RDX), so this is a
+one-line dispatch addition with no new Op or opcode. 1 new pipeline test
+(278 total): `cwd_sign_extend` pins DX = 0xFFFF for a negative AX and
+0x0000 for a positive one, each confirming the rest of RDX is preserved,
+plus a `run_case` differential over random states.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 278 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate
