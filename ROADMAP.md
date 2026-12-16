@@ -2722,6 +2722,24 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 105 — BMI1 BLSI / BLSR / BLSMSK
+
+`Op::Bls { kind, dst, src, width }` — the three BMI1 lowest-set-bit
+operations over a single r/m source: BLSI isolates it (`src & -src`),
+BLSR clears it (`src & (src-1)`), BLSMSK masks up to it (`src ^
+(src-1)`). OF=AF=0 and SZP per result for all three; CF = (src != 0) for
+BLSI, (src == 0) for BLSR/BLSMSK (BLSI's CF lowered as `(src==0) XOR 1`
+off the existing `fzero` primitive). Lowered through existing VM
+sub/and/xor + flag emitters — **no new VM opcode**. 2 new pipeline tests
+(249 total): `bls_ground_truth` (src 0x58 → BLSI 0x08/CF=1, BLSR
+0x50/CF=0, BLSMSK 0x0F/CF=0, plus the `src == 0` edge where BLSMSK
+yields all-ones with CF set, ZF clear) and a 6-variant sweep over
+r32/r64 with ~20% zero inputs to exercise the edges, flags
+differential-checked.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 249 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 104 — BMI1 ANDN
 
 `Op::Andn { dst, src1, src2, width }` — the BMI1 three-operand

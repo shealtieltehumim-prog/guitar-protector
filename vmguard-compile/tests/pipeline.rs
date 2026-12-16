@@ -4753,6 +4753,61 @@ fn nontemporal_move_aliases() {
 }
 
 #[test]
+fn bls_ground_truth() {
+    // src = 0x58 = 0b1011000 (lowest set bit at position 3).
+    // BLSI → 0x08 (CF=src!=0=1), BLSR → 0x50 (CF=src==0=0), BLSMSK → 0x0F (CF=0).
+    let run1 = |build: fn(&mut CodeAssembler) -> Result<(), IcedError>| {
+        let b = asm(build);
+        let l = lift(&b, 0x1000);
+        assert!(l.fully_supported, "bls should lift: {:?}", l.ops);
+        let mut m = Machine::new();
+        m.gpr[3] = 0x58; // ebx
+        assert!(m.run(&l.ops));
+        (m.gpr[0], m.cf)
+    };
+    assert_eq!(run1(|a| a.blsi(eax, ebx).map(|_| ())), (0x08, true), "blsi");
+    assert_eq!(run1(|a| a.blsr(eax, ebx).map(|_| ())), (0x50, false), "blsr");
+    assert_eq!(run1(|a| a.blsmsk(eax, ebx).map(|_| ())), (0x0F, false), "blsmsk");
+
+    // src = 0 edges: BLSI → 0 (CF=0, ZF=1); BLSR → 0 (CF=1); BLSMSK → all-ones (CF=1).
+    let b = asm(|a| a.blsmsk(rax, rbx).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[3] = 0; // rbx = 0
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], u64::MAX, "blsmsk(0) = all ones");
+    assert!(m.cf && !m.zf, "blsmsk(0): CF set, ZF clear");
+}
+
+#[test]
+fn bls_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("blsi_r32", |a| a.blsi(eax, ebx).map(|_| ())),
+        ("blsr_r32", |a| a.blsr(ecx, edx).map(|_| ())),
+        ("blsmsk_r32", |a| a.blsmsk(esi, edi).map(|_| ())),
+        ("blsi_r64", |a| a.blsi(rax, rbx).map(|_| ())),
+        ("blsr_r64", |a| a.blsr(r8, r9).map(|_| ())),
+        ("blsmsk_r64", |a| a.blsmsk(r10, r11).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_B15Du64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..32 {
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                // Mix in some sparse/zero values to exercise the edge cases too.
+                *g = if rng.next().is_multiple_of(5) { 0 } else { ((rng.next() as u64) << 32) | rng.next() as u64 };
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], [0u128; 16], None);
+        }
+    }
+}
+
+#[test]
 fn andn_ground_truth() {
     // ANDN eax, ebx, ecx: eax = (~ebx) & ecx.
     let b = asm(|a| a.andn(eax, ebx, ecx).map(|_| ()));

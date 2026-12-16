@@ -28,7 +28,7 @@
 use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
 use vmguard_lift::{
-    AluKind, AluSrc, BitCountKind, BitTestKind, Cc, ExtSrc, FpArithKind, Gpr, Lifted, MaskKind,
+    AluKind, AluSrc, BitCountKind, BitTestKind, BlsKind, Cc, ExtSrc, FpArithKind, Gpr, Lifted, MaskKind,
     MemRef, MulKind, Op, Operand, RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind,
     StringKind, UnKind, Width, XmmBitKind, XmmLaneKind, XmmMem, XmmShiftCount,
 };
@@ -1312,6 +1312,41 @@ impl Compiler {
                 let res = self.b.reg();
                 self.b.and(res, tmp, b);
                 self.clear_flag(CF);
+                self.clear_flag(OF);
+                self.clear_flag(AF);
+                self.set_szp(res, *width);
+                self.write_gpr(*dst, *width, res);
+            }
+            Op::Bls { kind, dst, src, width } => {
+                let w = mem_width(*width);
+                let s = self.read_alusrc(*src, *width);
+                let res = self.b.reg();
+                match kind {
+                    BlsKind::Blsi => {
+                        let neg = self.b.reg();
+                        self.b.sub(neg, self.zero, s); // -src
+                        self.b.and(res, s, neg);
+                    }
+                    BlsKind::Blsr => {
+                        let t = self.b.reg();
+                        self.b.sub(t, s, self.one); // src-1
+                        self.b.and(res, s, t);
+                    }
+                    BlsKind::Blsmsk => {
+                        let t = self.b.reg();
+                        self.b.sub(t, s, self.one); // src-1
+                        self.b.xor(res, s, t);
+                    }
+                }
+                // CF: Blsi → (src != 0); Blsr/Blsmsk → (src == 0).
+                match kind {
+                    BlsKind::Blsi => {
+                        let z = self.b.reg();
+                        self.b.fzero(z, s, w);
+                        self.b.xor(CF, z, self.one); // 1 - (src==0) = (src!=0)
+                    }
+                    _ => self.b.fzero(CF, s, w),
+                }
                 self.clear_flag(OF);
                 self.clear_flag(AF);
                 self.set_szp(res, *width);

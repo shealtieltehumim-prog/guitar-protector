@@ -168,6 +168,17 @@ pub enum UnKind {
     Bswap,
 }
 
+/// BMI1 lowest-set-bit op selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlsKind {
+    /// BLSI: isolate lowest set bit — `src & -src`.
+    Blsi,
+    /// BLSR: clear lowest set bit — `src & (src-1)`.
+    Blsr,
+    /// BLSMSK: mask up to and including lowest set bit — `src ^ (src-1)`.
+    Blsmsk,
+}
+
 /// Shift kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShiftKind {
@@ -403,6 +414,10 @@ pub enum Op {
     /// BMI1 ANDN: `dst = (~src1) & src2`, flags like a logical AND (CF=OF=AF=0,
     /// SZP per result). `src1` is a register (VEX.vvvv), `src2` an r/m.
     Andn { dst: Gpr, src1: Gpr, src2: AluSrc, width: Width },
+    /// BMI1 lowest-set-bit ops over a single r/m source. Blsi = `src & -src`,
+    /// Blsr = `src & (src-1)`, Blsmsk = `src ^ (src-1)`. OF=AF=0, SZP per result;
+    /// CF = (src != 0) for Blsi, (src == 0) for Blsr/Blsmsk.
+    Bls { kind: BlsKind, dst: Gpr, src: AluSrc, width: Width },
     /// ALU where one operand is memory: `dst = dst <kind> src` at `width`,
     /// setting flags like [`Op::Alu`]. `writeback == false` is CMP/TEST.
     /// Exactly one of `dst`/`src` is memory (as x86 requires).
@@ -1017,6 +1032,26 @@ fn lift_alu(instr: &Instruction, kind: AluKind, writeback: bool) -> Op {
         },
         _ => unsupported(instr),
     }
+}
+
+fn lift_bls(instr: &Instruction, kind: BlsKind) -> Op {
+    // BLSI/BLSR/BLSMSK dst, r/m — 2-operand (op0=dst reg, op1=src r/m), r32/r64.
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let src = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) if g.width == dst.width => AluSrc::Reg(g),
+            _ => return unsupported(instr),
+        },
+        OpKind::Memory => match mem_ref(instr) {
+            Some(m) => AluSrc::Mem(m),
+            None => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    Op::Bls { kind, dst, src, width: dst.width }
 }
 
 fn lift_andn(instr: &Instruction) -> Op {
@@ -3124,6 +3159,9 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Neg => lift_unary(instr, UnKind::Neg),
         Mnemonic::Not => lift_unary(instr, UnKind::Not),
         Mnemonic::Andn => lift_andn(instr),
+        Mnemonic::Blsi => lift_bls(instr, BlsKind::Blsi),
+        Mnemonic::Blsr => lift_bls(instr, BlsKind::Blsr),
+        Mnemonic::Blsmsk => lift_bls(instr, BlsKind::Blsmsk),
         Mnemonic::Bswap => match dst_reg(instr) {
             // BSWAP is defined only for 32- and 64-bit registers.
             Some(dst) if matches!(dst.width, Width::W32 | Width::W64) => {
@@ -3543,6 +3581,20 @@ impl Machine {
                     let b = self.read_alusrc(*src2, *width) & mask;
                     let r = (!a & b) & mask;
                     self.cf = false;
+                    self.of = false;
+                    self.af = false;
+                    self.set_szp(r, *width);
+                    self.write(*dst, r);
+                }
+                Op::Bls { kind, dst, src, width } => {
+                    let mask = width.mask();
+                    let s = self.read_alusrc(*src, *width) & mask;
+                    let (r, cf) = match kind {
+                        BlsKind::Blsi => ((s & s.wrapping_neg()) & mask, s != 0),
+                        BlsKind::Blsr => ((s & s.wrapping_sub(1)) & mask, s == 0),
+                        BlsKind::Blsmsk => ((s ^ s.wrapping_sub(1)) & mask, s == 0),
+                    };
+                    self.cf = cf;
                     self.of = false;
                     self.af = false;
                     self.set_szp(r, *width);
