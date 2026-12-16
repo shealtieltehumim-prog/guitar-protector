@@ -1637,7 +1637,7 @@ fn lift_bittest(instr: &Instruction, kind: BitTestKind) -> Op {
             Some(g) => Operand::Reg(g),
             _ => return unsupported(instr),
         },
-        OpKind::Immediate8 => Operand::Imm(instr.immediate(1) as u64),
+        OpKind::Immediate8 => Operand::Imm(instr.immediate(1)),
         _ => return unsupported(instr),
     };
     Op::BitTest { kind, dst, idx }
@@ -1657,7 +1657,7 @@ fn lift_shiftdouble(instr: &Instruction, right: bool) -> Op {
             Some(g) => Operand::Reg(g),
             _ => return unsupported(instr),
         },
-        OpKind::Immediate8 => Operand::Imm(instr.immediate(2) as u64),
+        OpKind::Immediate8 => Operand::Imm(instr.immediate(2)),
         _ => return unsupported(instr),
     };
     Op::ShiftDouble { right, dst, src, count, width: dst.width }
@@ -4256,7 +4256,7 @@ impl Machine {
                 Op::Crc32 { dst, src, src_width } => {
                     let data = self.read_alusrc(*src, *src_width) & src_width.mask();
                     let crc_in = (self.read(*dst) & 0xFFFF_FFFF) as u32;
-                    let nbytes = (src_width.bits() / 8) as u32;
+                    let nbytes = src_width.bits() / 8;
                     let r = crc32_accumulate(crc_in, data, nbytes) as u64;
                     self.write(*dst, r);
                 }

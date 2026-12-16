@@ -7,6 +7,12 @@
 //! every snippet from many randomized initial states (registers, flags and a
 //! shared memory region) and require the final 16 GPRs, six flags and memory
 //! to agree exactly.
+//!
+//! Style lints are relaxed for this file: hex operand/flag constants are grouped
+//! to mirror instruction encodings rather than in uniform nibbles, and the
+//! randomized-state loops index several parallel arrays (GPRs, flag regs, …) by
+//! the same counter, which reads more clearly than zipped iterators.
+#![allow(clippy::unusual_byte_groupings, clippy::needless_range_loop)]
 
 use iced_x86::code_asm::*;
 
@@ -1446,7 +1452,7 @@ fn call_indirect_rip() {
             vm.regs[gpr_reg(i) as usize] = gpr[i];
         }
         for (i, b) in fn_ptr.to_le_bytes().iter().enumerate() {
-            vm.mem.insert(iat_addr + i as u64, b.clone());
+            vm.mem.insert(iat_addr + i as u64, *b);
         }
         let res = vm.run(&prog);
         assert_eq!(
@@ -4255,7 +4261,7 @@ fn packed_shift_xmm_and_mem_count() {
         gpr[RAX as usize] = MEM_BASE + 0x80;
         let mut xmm = [0u128; 16];
         xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
-        let count = (rng.next() % 80) as u64; // exercises >= 64 over-shift
+        let count = rng.next() % 80; // exercises >= 64 over-shift
         let mut seed = vec![0u8; 0xA0];
         seed[0x80..0x88].copy_from_slice(&count.to_le_bytes());
         compare_once_xmm("psrlq_mem", trial, &lrm, &prm, gpr, [false; 6], xmm, Some(&seed));
@@ -5370,7 +5376,7 @@ fn mulx_pipeline_agreement() {
         for trial in 0..32 {
             let mut gpr = [0u64; 16];
             for g in gpr.iter_mut() {
-                *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+                *g = (rng.next() << 32) | rng.next();
             }
             compare_once_xmm(name, trial, &lifted, &prog, gpr, [true, true, true, true, true, true], [0u128; 16], None);
         }
@@ -5426,7 +5432,7 @@ fn rorx_pipeline_agreement() {
             for trial in 0..10 {
                 let mut gpr = [0u64; 16];
                 for g in gpr.iter_mut() {
-                    *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+                    *g = (rng.next() << 32) | rng.next();
                 }
                 compare_once_xmm(name, trial, &lifted, &prog, gpr, [true, false, true, false, true, false], [0u128; 16], None);
             }
@@ -5488,7 +5494,7 @@ fn shiftx_pipeline_agreement() {
         for trial in 0..32 {
             let mut gpr = [0u64; 16];
             for g in gpr.iter_mut() {
-                *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+                *g = (rng.next() << 32) | rng.next();
             }
             // Pre-set all flags to a known pattern; SHLX/SHRX/SARX must preserve them.
             compare_once_xmm(name, trial, &lifted, &prog, gpr, [true, true, true, true, true, true], [0u128; 16], None);
@@ -5566,7 +5572,7 @@ fn bextr_pipeline_agreement() {
         for trial in 0..48 {
             let mut gpr = [0u64; 16];
             for g in gpr.iter_mut() {
-                *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+                *g = (rng.next() << 32) | rng.next();
             }
             if trial % 2 == 0 {
                 let start = rng.next() % *width_bits;
@@ -5655,7 +5661,7 @@ fn bzhi_pipeline_agreement() {
         for trial in 0..48 {
             let mut gpr = [0u64; 16];
             for g in gpr.iter_mut() {
-                *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+                *g = (rng.next() << 32) | rng.next();
             }
             if trial % 2 == 0 {
                 gpr[*idx_reg] = rng.next() % (*width_bits + 1);
@@ -5713,7 +5719,7 @@ fn bls_pipeline_agreement() {
             let mut gpr = [0u64; 16];
             for g in gpr.iter_mut() {
                 // Mix in some sparse/zero values to exercise the edge cases too.
-                *g = if rng.next().is_multiple_of(5) { 0 } else { ((rng.next() as u64) << 32) | rng.next() as u64 };
+                *g = if rng.next().is_multiple_of(5) { 0 } else { (rng.next() << 32) | rng.next() };
             }
             compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], [0u128; 16], None);
         }
@@ -5762,7 +5768,7 @@ fn andn_pipeline_agreement() {
         for trial in 0..32 {
             let mut gpr = [0u64; 16];
             for g in gpr.iter_mut() {
-                *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+                *g = (rng.next() << 32) | rng.next();
             }
             compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], [0u128; 16], None);
         }
@@ -5807,7 +5813,7 @@ fn bswap_pipeline_agreement() {
         for trial in 0..32 {
             let mut gpr = [0u64; 16];
             for g in gpr.iter_mut() {
-                *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+                *g = (rng.next() << 32) | rng.next();
             }
             compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], [0u128; 16], None);
         }
@@ -5868,7 +5874,7 @@ fn crc32_pipeline_agreement() {
         for trial in 0..32 {
             let mut gpr = [0u64; 16];
             for g in gpr.iter_mut() {
-                *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+                *g = (rng.next() << 32) | rng.next();
             }
             compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], [0u128; 16], None);
         }

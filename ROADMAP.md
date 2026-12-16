@@ -3027,6 +3027,23 @@ plus a `run_case` differential over random states.
 **Counts.** vmguard-lift 30 · vmguard-compile 278 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 123 — clippy cleanup (warning-clean build)
+
+A consolidation pass, no behaviour change: the workspace now passes
+`cargo clippy` with zero warnings, so real issues are no longer hidden
+behind a wall of pre-existing style noise. Removed redundant same-type
+casts (`instr.immediate(..) as u64`, `(bits()/8) as u32`) and a
+`.clone()` on a `Copy` byte, dropped parentheses clippy flagged, and —
+for the differential test file, whose hex constants are grouped to
+mirror instruction encodings and whose randomized-state loops index
+several parallel arrays by one counter — added a scoped
+`#![allow(clippy::unusual_byte_groupings, clippy::needless_range_loop)]`
+with a comment explaining why. All 278 + 196 tests still pass; Windows
+check still passes.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 278 · vm-core 196 ·
+protect 11.  clippy fully clean (no filter); Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate
