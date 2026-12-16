@@ -556,6 +556,12 @@ pub enum Op {
     Lahf,
     /// Store AH into SF/ZF/AF/PF/CF (`sahf`). OF is unaffected.
     Sahf,
+    /// PUSHFQ — push the 64-bit RFLAGS image onto the stack. Only the modeled
+    /// arithmetic flags (CF/PF/AF/ZF/SF/OF) and the mandatory bit 1 are present;
+    /// unmodeled bits (DF/IF/…) are pushed as 0.
+    Pushfq,
+    /// POPFQ — pop RFLAGS from the stack into the modeled arithmetic flags.
+    Popfq,
     /// Unconditional near jump to another op (by index into the op list).
     Jmp { target: usize },
     /// Conditional near jump: if `cc` holds, go to `target`, else fall through.
@@ -3873,6 +3879,8 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Cmc => Op::CarryFlag { op: CarryOp::Complement },
         Mnemonic::Lahf => Op::Lahf,
         Mnemonic::Sahf => Op::Sahf,
+        Mnemonic::Pushfq => Op::Pushfq,
+        Mnemonic::Popfq => Op::Popfq,
         Mnemonic::Pause => Op::Pause,
         Mnemonic::Cpuid => Op::Cpuid,
         Mnemonic::Rdtsc => Op::Rdtsc { with_pid: false },
@@ -5647,6 +5655,29 @@ impl Machine {
                     self.af = (ah >> 4) & 1 != 0;
                     self.zf = (ah >> 6) & 1 != 0;
                     self.sf = (ah >> 7) & 1 != 0;
+                }
+                Op::Pushfq => {
+                    let flags = (self.cf as u64)
+                        | 1u64 << 1
+                        | (self.pf as u64) << 2
+                        | (self.af as u64) << 4
+                        | (self.zf as u64) << 6
+                        | (self.sf as u64) << 7
+                        | (self.of as u64) << 11;
+                    let sp = self.gpr[RSP as usize].wrapping_sub(8);
+                    self.gpr[RSP as usize] = sp;
+                    self.store(sp, Width::W64, flags);
+                }
+                Op::Popfq => {
+                    let sp = self.gpr[RSP as usize];
+                    let v = self.load(sp, Width::W64);
+                    self.gpr[RSP as usize] = sp.wrapping_add(8);
+                    self.cf = v & 1 != 0;
+                    self.pf = (v >> 2) & 1 != 0;
+                    self.af = (v >> 4) & 1 != 0;
+                    self.zf = (v >> 6) & 1 != 0;
+                    self.sf = (v >> 7) & 1 != 0;
+                    self.of = (v >> 11) & 1 != 0;
                 }
                 // Control-flow and terminators are handled by `run`.
                 Op::Jmp { .. } | Op::Jcc { .. } | Op::Loop { .. } | Op::Ret | Op::Unsupported(_)

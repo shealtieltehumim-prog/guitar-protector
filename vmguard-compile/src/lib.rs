@@ -2982,6 +2982,65 @@ impl Compiler {
                 self.b.shr(t7, ah, i7, w);
                 self.b.and(SF, t7, one);
             }
+            Op::Pushfq => {
+                // Assemble the RFLAGS image (CF | 1<<1 | PF<<2 | AF<<4 | ZF<<6 |
+                // SF<<7 | OF<<11) and push it; unmodeled bits are 0.
+                let w = MemWidth::B8;
+                let pf2 = self.b.reg();
+                let i = self.imm(2);
+                self.b.shl(pf2, PF, i, w);
+                let af4 = self.b.reg();
+                let i = self.imm(4);
+                self.b.shl(af4, AF, i, w);
+                let zf6 = self.b.reg();
+                let i = self.imm(6);
+                self.b.shl(zf6, ZF, i, w);
+                let sf7 = self.b.reg();
+                let i = self.imm(7);
+                self.b.shl(sf7, SF, i, w);
+                let of11 = self.b.reg();
+                let i = self.imm(11);
+                self.b.shl(of11, OF, i, w);
+                let one_bit1 = self.imm(2);
+                let a0 = self.b.reg();
+                self.b.or(a0, CF, one_bit1);
+                let a1 = self.b.reg();
+                self.b.or(a1, a0, pf2);
+                let a2 = self.b.reg();
+                self.b.or(a2, a1, af4);
+                let a3 = self.b.reg();
+                self.b.or(a3, a2, zf6);
+                let a4 = self.b.reg();
+                self.b.or(a4, a3, sf7);
+                let flags = self.b.reg();
+                self.b.or(flags, a4, of11);
+                // push flags: rsp -= 8; [rsp] = flags.
+                let sp = self.gpr[4];
+                let eight = self.imm(8);
+                let nsp = self.b.reg();
+                self.b.sub(nsp, sp, eight);
+                self.b.mov(sp, nsp);
+                self.b.store(nsp, flags, MemWidth::B8);
+            }
+            Op::Popfq => {
+                // v = [rsp]; rsp += 8; distribute bits to the flag regs.
+                let w = MemWidth::B8;
+                let sp = self.gpr[4];
+                let v = self.b.reg();
+                self.b.load(v, sp, MemWidth::B8, false);
+                let eight = self.imm(8);
+                let nsp = self.b.reg();
+                self.b.add(nsp, sp, eight);
+                self.b.mov(sp, nsp);
+                let one = self.one;
+                self.b.and(CF, v, one);
+                for (flag, pos) in [(PF, 2u64), (AF, 4), (ZF, 6), (SF, 7), (OF, 11)] {
+                    let ipos = self.imm(pos);
+                    let t = self.b.reg();
+                    self.b.shr(t, v, ipos, w);
+                    self.b.and(flag, t, one);
+                }
+            }
             Op::Unsupported(m) => return Err(CompileError::Unsupported(m.clone())),
         }
         Ok(())

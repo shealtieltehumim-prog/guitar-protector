@@ -639,6 +639,46 @@ fn push_pop() {
 }
 
 #[test]
+fn pushfq_popfq() {
+    // Both layers use the same (random) RSP, so the sparse-memory + flag compare
+    // is valid. PUSHFQ reads the modeled flags into the RFLAGS image; POPFQ
+    // restores them. Round-trip and value-inspection cases.
+    let cases = vec![
+        mem("pushfq; popfq", asm(|a| { a.pushfq()?; a.popfq() })),
+        mem("pushfq; pop rax", asm(|a| { a.pushfq()?; a.pop(rax) })),
+        mem("push imm; popfq", asm(|a| { a.push(0x8D5i32)?; a.popfq() })),
+        mem("pushfq;pushfq;popfq;popfq", asm(|a| { a.pushfq()?; a.pushfq()?; a.popfq()?; a.popfq() })),
+    ];
+    for c in &cases {
+        run_case(c, 300, 0xF1A6 ^ (c.name.len() as u64 * 29));
+    }
+
+    // Ground-truth: CF=ZF=OF=1 (others 0) → RFLAGS image = 1 | 1<<1 | 1<<6 |
+    // 1<<11 = 0x843. PUSHFQ then read the pushed qword.
+    let lp = lift(&asm(|a| a.pushfq()), 0x1000);
+    assert!(lp.fully_supported, "pushfq should lift: {:?}", lp.ops);
+    let mut m = Machine::new();
+    m.gpr[4] = MEM_BASE + 128; // rsp
+    m.cf = true;
+    m.zf = true;
+    m.of = true;
+    assert!(m.run(&lp.ops));
+    assert_eq!(m.gpr[4], MEM_BASE + 120, "pushfq: rsp -= 8");
+    assert_eq!(mem_read(&m, MEM_BASE + 120, 8), 0x843, "pushfq RFLAGS image");
+
+    // POPFQ ground-truth: a qword with SF and PF set → only those flags become 1.
+    let lpop = lift(&asm(|a| a.popfq()), 0x1000);
+    let mut m = Machine::new();
+    m.gpr[4] = MEM_BASE + 64;
+    // bits: PF(1<<2)=4, SF(1<<7)=0x80, plus some unmodeled bits (1<<9) ignored.
+    m.seed_mem(MEM_BASE + 64, &(0x84u64 | (1 << 9)).to_le_bytes());
+    assert!(m.run(&lpop.ops));
+    assert_eq!(m.gpr[4], MEM_BASE + 72, "popfq: rsp += 8");
+    assert!(m.pf && m.sf, "popfq set PF,SF");
+    assert!(!m.cf && !m.af && !m.zf && !m.of, "popfq cleared the rest");
+}
+
+#[test]
 fn alu_with_memory() {
     // rbx (PTR_GPR) points into the seeded buffer; mem operands stay in range.
     let cases = vec![

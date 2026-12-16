@@ -3426,6 +3426,27 @@ the lift-scan: XLATB, PUSHFQ/POPFQ, MASKMOVDQU. The BT family is now complete.
 **Counts.** vmguard-lift 32 · vmguard-compile 295 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 139 — PUSHFQ / POPFQ
+
+Save/restore the flags image through the stack. `Op::Pushfq` assembles the
+RFLAGS value from the modeled arithmetic flags — `CF | 1<<1 | PF<<2 | AF<<4 |
+ZF<<6 | SF<<7 | OF<<11` — and pushes it (the unmodeled bits DF/IF/… are 0,
+consistent with the rest of the VM, which does not track them); `Op::Popfq`
+pops and distributes those bit positions back to the flag regs. Built from
+existing micro-ops (the same shl/or flag-assembly as LAHF plus the push
+sequence, and shr/and extraction plus the pop sequence), so no new VM opcode.
+1 new pipeline test (296 total): `pushfq_popfq` runs round-trip, value-pop
+(`pushfq; pop rax`), arbitrary-load (`push imm; popfq`) and nested
+differentials over random flags/RSP, plus ground-truth KATs (CF=ZF=OF → image
+`0x843`; a stack qword with PF+SF+an unmodeled bit → only PF/SF set, rest
+cleared).
+
+Remaining deferred: 256-bit YMM (Windows-CI Ctx transfer). Still parked from
+the lift-scan: XLATB, MASKMOVDQU.
+
+**Counts.** vmguard-lift 32 · vmguard-compile 296 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate
