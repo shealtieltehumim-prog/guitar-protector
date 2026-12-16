@@ -815,6 +815,96 @@ fn mem_read(m: &Machine, addr: u64, n: u64) -> u128 {
 }
 
 #[test]
+fn packed_fp_minmax_sqrt() {
+    // Interesting f32/f64 lane patterns (incl. NaN / ±0 / ±Inf / negatives): the
+    // per-lane model was matched bit-for-bit to real MIN/MAX/SQRT PS/PD on this
+    // host over 20k cases; here we pin the reference Machine == compiled VM.
+    let pool32: [u32; 8] = [
+        0.0f32.to_bits(),
+        (-0.0f32).to_bits(),
+        1.5f32.to_bits(),
+        (-2.5f32).to_bits(),
+        f32::NAN.to_bits(),
+        f32::INFINITY.to_bits(),
+        (-1.0f32).to_bits(),
+        9.0f32.to_bits(),
+    ];
+    let pool64: [u64; 8] = [
+        0.0f64.to_bits(),
+        (-0.0f64).to_bits(),
+        1.5f64.to_bits(),
+        (-2.5f64).to_bits(),
+        f64::NAN.to_bits(),
+        f64::INFINITY.to_bits(),
+        (-1.0f64).to_bits(),
+        16.0f64.to_bits(),
+    ];
+
+    // SQRTPS numeric KAT on the reference Machine: [4,9,16,25] → [2,3,4,5].
+    let packf32 = |v: [f32; 4]| -> u128 {
+        let mut x = 0u128;
+        for (i, f) in v.iter().enumerate() {
+            x |= (f.to_bits() as u128) << (32 * i);
+        }
+        x
+    };
+    let l = lift(&asm(|a| a.sqrtps(xmm0, xmm1)), 0x1000);
+    assert!(l.fully_supported, "sqrtps should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = packf32([4.0, 9.0, 16.0, 25.0]);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], packf32([2.0, 3.0, 4.0, 5.0]), "sqrtps [4,9,16,25]");
+
+    // RR differential across the six ops with random interesting lanes.
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build, bool)] = &[
+        ("sqrtps", |a| a.sqrtps(xmm0, xmm1).map(|_| ()), false),
+        ("sqrtpd", |a| a.sqrtpd(xmm0, xmm1).map(|_| ()), true),
+        ("minps", |a| a.minps(xmm0, xmm1).map(|_| ()), false),
+        ("maxps", |a| a.maxps(xmm0, xmm1).map(|_| ()), false),
+        ("minpd", |a| a.minpd(xmm0, xmm1).map(|_| ()), true),
+        ("maxpd", |a| a.maxpd(xmm0, xmm1).map(|_| ()), true),
+    ];
+    for (name, build, dbl) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0xF9_0000 ^ (name.len() as u64 * 97));
+        for trial in 0..96 {
+            let mut xmm = [0u128; 16];
+            for lane in [0usize, 1] {
+                let mut v = 0u128;
+                if *dbl {
+                    for k in 0..2 {
+                        v |= (pool64[(rng.next() % 8) as usize] as u128) << (64 * k);
+                    }
+                } else {
+                    for k in 0..4 {
+                        v |= (pool32[(rng.next() % 8) as usize] as u128) << (32 * k);
+                    }
+                }
+                xmm[lane] = v;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+
+    // Memory-source form (src2 from [rbx]): seed the operand and check once.
+    let memb = asm(|a| a.minps(xmm0, xmmword_ptr(rbx)));
+    let meml = lift(&memb, 0x1000);
+    assert!(meml.fully_supported);
+    let memp = compile(&meml).unwrap();
+    let mut xmm = [0u128; 16];
+    xmm[0] = packf32([1.0, 5.0, f32::NAN, -0.0]);
+    let mut gpr = [0u64; 16];
+    gpr[3] = MEM_BASE + 64; // rbx
+    let mut seed = [0u8; MEM_LEN];
+    seed[64..80].copy_from_slice(&packf32([2.0, 3.0, 7.0, 0.0]).to_le_bytes());
+    compare_once_xmm("minps [rbx]", 0, &meml, &memp, gpr, [false; 6], xmm, Some(&seed));
+}
+
+#[test]
 fn unary_mem() {
     // INC/DEC/NEG/NOT with a memory operand, all widths. Register forms already
     // exist; these exercise the memory load/compute/store path with identical

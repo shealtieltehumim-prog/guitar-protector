@@ -693,6 +693,14 @@ pub enum Op {
     /// `src`. Operates on the low 64/32 bits (`double`), preserving `dst`'s
     /// upper bits. `src` is an XMM reg or m64/m32.
     XmmMinMax { dst: u8, src: XmmMem, is_max: bool, double: bool },
+    /// Packed FP square root: SQRTPS (4×f32) / SQRTPD (2×f64). Each lane is the
+    /// IEEE square root of the corresponding `src` lane (sqrt(−0)=−0, sqrt(neg)
+    /// =NaN); `dst` is fully overwritten.
+    XmmFpSqrtPacked { dst: u8, src: XmmMem, double: bool },
+    /// Packed FP min/max: MINPS/MAXPS (4×f32) / MINPD/MAXPD (2×f64). Each lane
+    /// uses the same `(dst OP src) ? dst : src` rule as the scalar form (so a
+    /// NaN lane or an equal pair yields the `src` lane).
+    XmmFpMinMaxPacked { dst: u8, src: XmmMem, is_max: bool, double: bool },
     /// 128-bit packed bitwise logic: PXOR/PAND/POR/PANDN and the float-typed
     /// aliases XORPS/XORPD/ANDPS/ANDPD/ORPS/ORPD/ANDNPS/ANDNPD. Operates on
     /// the whole 128-bit register: `dst = dst OP src`. `src` is an XMM reg or
@@ -1810,6 +1818,8 @@ fn is_sse(instr: &Instruction) -> bool {
         Vcvtsd2ss | Vcvtss2sd | Vcvtsi2sd | Vcvtsi2ss => instr.op_register(0).is_xmm(),
         Sqrtsd | Sqrtss => true,
         Minsd | Maxsd | Minss | Maxss => true,
+        Sqrtps | Sqrtpd => true,
+        Minps | Maxps | Minpd | Maxpd => true,
         Pxor | Pand | Por | Pandn => true,
         Xorps | Xorpd | Andps | Andpd | Orps | Orpd | Andnps | Andnpd => true,
         // VEX.128 three-operand bitwise (dst must be XMM; 256-bit YMM unsupported).
@@ -2114,6 +2124,31 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmMinMax { dst, src, is_max, double };
+        }
+        Sqrtps | Sqrtpd => {
+            let double = instr.mnemonic() == Sqrtpd;
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmFpSqrtPacked { dst, src, double };
+        }
+        Minps | Maxps | Minpd | Maxpd => {
+            let is_max = matches!(instr.mnemonic(), Maxps | Maxpd);
+            let double = matches!(instr.mnemonic(), Minpd | Maxpd);
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmFpMinMaxPacked { dst, src, is_max, double };
         }
         Pxor | Pand | Por | Pandn | Xorps | Xorpd | Andps | Andpd | Orps | Orpd | Andnps
         | Andnpd => {
@@ -4776,6 +4811,21 @@ impl Machine {
                     let di = *dst as usize;
                     self.xmm[di] = (self.xmm[di] & !mask) | ((bits as u128) & mask);
                 }
+                Op::XmmFpSqrtPacked { dst, src, double } => {
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = fp_packed_sqrt(b, *double);
+                }
+                Op::XmmFpMinMaxPacked { dst, src, is_max, double } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = fp_packed_minmax(a, b, *is_max, *double);
+                }
                 Op::XmmBitwise { kind, dst, src } => {
                     let a = self.xmm[*dst as usize];
                     let b = match src {
@@ -7109,6 +7159,40 @@ fn fp_minmax(a: u64, b: u64, is_max: bool, double: bool) -> u64 {
         if is_max { x > y } else { x < y }
     };
     if take_a { a } else { b }
+}
+
+/// Packed FP square root (SQRTPS/SQRTPD): sqrt each lane of `src`. Mirrored in
+/// vm-core.
+fn fp_packed_sqrt(src: u128, double: bool) -> u128 {
+    let (lanes, bits) = if double { (2u32, 64u32) } else { (4u32, 32u32) };
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let s = ((src >> shift) & lane_mask) as u64;
+        let r = if double {
+            f64::from_bits(s).sqrt().to_bits()
+        } else {
+            f32::from_bits(s as u32).sqrt().to_bits() as u64
+        };
+        out |= ((r as u128) & lane_mask) << shift;
+    }
+    out
+}
+
+/// Packed FP min/max (MINPS/MAXPS/MINPD/MAXPD): per lane, the same
+/// `(dst OP src) ? dst : src` rule as [`fp_minmax`]. Mirrored in vm-core.
+fn fp_packed_minmax(a: u128, b: u128, is_max: bool, double: bool) -> u128 {
+    let (lanes, bits) = if double { (2u32, 64u32) } else { (4u32, 32u32) };
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = ((a >> shift) & lane_mask) as u64;
+        let bv = ((b >> shift) & lane_mask) as u64;
+        out |= ((fp_minmax(av, bv, is_max, double) as u128) & lane_mask) << shift;
+    }
+    out
 }
 
 /// Scalar FP compare (UCOMIS/COMIS) → `(ZF, PF, CF)`. Unordered (either

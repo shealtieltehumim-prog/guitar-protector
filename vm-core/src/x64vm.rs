@@ -517,6 +517,16 @@ pub const CMPXCHG8B: u8 = 0xA4;
 /// `RDX:RAX` / `RCX:RBX`. Equal → ZF=1 and store `RCX:RBX`; else ZF=0 and load
 /// `[addr]` into `RDX:RAX`. Only `zf` is written.
 pub const CMPXCHG16B: u8 = 0xA5;
+/// `XMM_FSQRT_P_RR dst_xmm, src_xmm, dbl` — packed FP sqrt (SQRTPS/SQRTPD):
+/// each lane of `dst` ← sqrt of the matching `src` lane.
+pub const XMM_FSQRT_P_RR: u8 = 0xA6;
+/// `XMM_FSQRT_P_RM dst_xmm, addr_reg, dbl` — same, source from memory.
+pub const XMM_FSQRT_P_RM: u8 = 0xA7;
+/// `XMM_FMINMAX_P_RR dst_xmm, src_xmm, is_max, dbl` — packed FP min/max
+/// (MINPS/MAXPS/MINPD/MAXPD), per-lane `(dst OP src) ? dst : src`.
+pub const XMM_FMINMAX_P_RR: u8 = 0xA8;
+/// `XMM_FMINMAX_P_RM dst_xmm, addr_reg, is_max, dbl` — same, src from memory.
+pub const XMM_FMINMAX_P_RM: u8 = 0xA9;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1887,6 +1897,34 @@ fn fp_sqrt(src_bits: u64, dbl: bool) -> u64 {
     }
 }
 
+/// Packed FP sqrt (SQRTPS/SQRTPD): sqrt each lane. Mirrors the lifter.
+fn fp_packed_sqrt(src: u128, dbl: bool) -> u128 {
+    let (lanes, bits) = if dbl { (2u32, 64u32) } else { (4u32, 32u32) };
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let s = ((src >> shift) & lane_mask) as u64;
+        out |= ((fp_sqrt(s, dbl) as u128) & lane_mask) << shift;
+    }
+    out
+}
+
+/// Packed FP min/max (MINPS/MAXPS/MINPD/MAXPD): per-lane [`fp_minmax`].
+/// Mirrors the lifter.
+fn fp_packed_minmax(a: u128, b: u128, is_max: bool, dbl: bool) -> u128 {
+    let (lanes, bits) = if dbl { (2u32, 64u32) } else { (4u32, 32u32) };
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = ((a >> shift) & lane_mask) as u64;
+        let bv = ((b >> shift) & lane_mask) as u64;
+        out |= ((fp_minmax(av, bv, is_max, dbl) as u128) & lane_mask) << shift;
+    }
+    out
+}
+
 /// Scalar FP→FP conversion on raw bits → `(result_bits, dst_bytes)`.
 /// `to_double`=true widens single→double (exact); false narrows double→single
 /// (round-to-nearest). Matches the lifter's `Machine`.
@@ -2341,6 +2379,32 @@ impl Builder {
     }
     pub fn xmm_minmax_rm(&mut self, dst: u8, addr: Reg, is_max: bool, dbl: bool) {
         self.u8(XMM_MINMAX_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(is_max as u8);
+        self.u8(dbl as u8);
+    }
+    pub fn xmm_fsqrt_p_rr(&mut self, dst: u8, src: u8, dbl: bool) {
+        self.u8(XMM_FSQRT_P_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(dbl as u8);
+    }
+    pub fn xmm_fsqrt_p_rm(&mut self, dst: u8, addr: Reg, dbl: bool) {
+        self.u8(XMM_FSQRT_P_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(dbl as u8);
+    }
+    pub fn xmm_fminmax_p_rr(&mut self, dst: u8, src: u8, is_max: bool, dbl: bool) {
+        self.u8(XMM_FMINMAX_P_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(is_max as u8);
+        self.u8(dbl as u8);
+    }
+    pub fn xmm_fminmax_p_rm(&mut self, dst: u8, addr: Reg, is_max: bool, dbl: bool) {
+        self.u8(XMM_FMINMAX_P_RM);
         self.u8(dst);
         self.r(addr);
         self.u8(is_max as u8);
@@ -4067,6 +4131,30 @@ impl Vm {
                     let bits = fp_minmax(a, b, is_max, dbl);
                     let cur = self.get_xmm(d);
                     self.set_xmm(d, (cur & !mask) | ((bits as u128) & mask));
+                }
+                XMM_FSQRT_P_RR => {
+                    let (d, s, dbl) = (c.xmm()?, c.xmm()?, c.u8()? != 0);
+                    self.set_xmm(d, fp_packed_sqrt(self.get_xmm(s), dbl));
+                }
+                XMM_FSQRT_P_RM => {
+                    let (d, addr_reg, dbl) = (c.xmm()?, c.reg()?, c.u8()? != 0);
+                    let addr = self.get(addr_reg)?;
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, fp_packed_sqrt(b, dbl));
+                }
+                XMM_FMINMAX_P_RR => {
+                    let (d, s, is_max, dbl) = (c.xmm()?, c.xmm()?, c.u8()? != 0, c.u8()? != 0);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, fp_packed_minmax(a, b, is_max, dbl));
+                }
+                XMM_FMINMAX_P_RM => {
+                    let (d, addr_reg, is_max, dbl) =
+                        (c.xmm()?, c.reg()?, c.u8()? != 0, c.u8()? != 0);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, fp_packed_minmax(a, b, is_max, dbl));
                 }
                 XMM_BIT_RR => {
                     let (d, s, kind) = (c.xmm()?, c.xmm()?, c.u8()?);

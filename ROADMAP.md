@@ -3303,6 +3303,30 @@ MASKMOVDQU; RCPPS/RSQRTPS stay out (CPU-approximate, not bit-reproducible).
 **Counts.** vmguard-lift 32 · vmguard-compile 291 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 134 — packed FP MIN/MAX/SQRT (MINPS/MAXPS/SQRTPS + PD)
+
+The packed float versions of the scalar min/max/sqrt (the scalar forms, and
+packed *integer* min/max, already existed). `Op::XmmFpSqrtPacked` and
+`Op::XmmFpMinMaxPacked` apply the proven scalar `fp_sqrt`/`fp_minmax` helpers
+per lane (4×f32 for the PS forms, 2×f64 for PD) via new `fp_packed_sqrt` /
+`fp_packed_minmax` mirrored in both the lifter `Machine` and vm-core, behind
+new VM opcodes `XMM_FSQRT_P_RR/RM` (0xA6/0xA7) and `XMM_FMINMAX_P_RR/RM`
+(0xA8/0xA9). The per-lane model — including the x86 `(dst OP src) ? dst :
+src` rule that returns the `src` lane on a NaN or an equal pair, and
+sqrt(−0)=−0 / sqrt(neg)=NaN — was matched bit-for-bit against the real
+`_mm_min/max/sqrt_ps/pd` on this host over 20 000 random cases (NaN / ±0 /
+±Inf / negative lanes) before porting. 1 new pipeline test (292 total):
+`packed_fp_minmax_sqrt` pins the SQRTPS [4,9,16,25]→[2,3,4,5] numeric KAT,
+runs a 6-op random differential over the interesting-lane pool, and checks
+the memory-source form.
+
+Remaining deferred: 256-bit YMM (Windows-CI Ctx transfer). Still parked from
+the lift-scan: CMPPS/CMPSS/CMPPD (predicated compares), BT-family + 2-operand
+IMUL with a memory operand, XLATB, PUSHFQ/POPFQ, MASKMOVDQU.
+
+**Counts.** vmguard-lift 32 · vmguard-compile 292 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

@@ -2015,6 +2015,20 @@ impl Compiler {
                     self.b.xmm_minmax_rm(*dst, addr, *is_max, *double);
                 }
             },
+            Op::XmmFpSqrtPacked { dst, src, double } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_fsqrt_p_rr(*dst, *s, *double),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_fsqrt_p_rm(*dst, addr, *double);
+                }
+            },
+            Op::XmmFpMinMaxPacked { dst, src, is_max, double } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_fminmax_p_rr(*dst, *s, *is_max, *double),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_fminmax_p_rm(*dst, addr, *is_max, *double);
+                }
+            },
             Op::XmmBitwise { kind, dst, src } => {
                 let k = match kind {
                     XmmBitKind::And => 0,
