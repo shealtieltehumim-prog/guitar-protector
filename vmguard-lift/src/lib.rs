@@ -659,6 +659,7 @@ pub enum Op {
     /// SHUFPS: dst dwords ← dst[imm0], dst[imm1], src[imm2], src[imm3].
     /// SHUFPD: dst qwords ← dst[imm0], src[imm1]. `src` is an XMM register.
     Shufp { dst: u8, src: u8, imm: u8, double: bool },
+    Shufp3 { dst: u8, src1: u8, src2: u8, imm: u8, double: bool },
     /// PUNPCKL/H*/UNPCKL/HPS/PD: interleave the low (`high`=false) or high
     /// (`high`=true) `lanes/2` lanes of `dst` and `src`, lane size
     /// `lane_bytes` ∈ {1,2,4,8}. Result lane `2i` ← dst lane, `2i+1` ← src
@@ -1353,6 +1354,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Movlhps | Movhlps => true,
         Pshufd | Shufps | Shufpd => true,
         Vpshufd => instr.op_register(0).is_xmm(),
+        Vshufps | Vshufpd => instr.op_register(0).is_xmm(),
         Punpcklbw | Punpcklwd | Punpckldq | Punpcklqdq => true,
         Punpckhbw | Punpckhwd | Punpckhdq | Punpckhqdq => true,
         Vpunpcklbw | Vpunpcklwd | Vpunpckldq | Vpunpcklqdq => instr.op_register(0).is_xmm(),
@@ -2242,6 +2244,30 @@ fn lift_sse(instr: &Instruction) -> Op {
                 Shufps => Op::Shufp { dst, src, imm, double: false },
                 _ => Op::Shufp { dst, src, imm, double: true },
             };
+        }
+        Vshufps | Vshufpd => {
+            // 3-operand + imm8: low lanes selected from src1, high lanes from src2.
+            let double = instr.mnemonic() == Vshufpd;
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match instr.op_kind(2) {
+                OpKind::Register => match xmm_idx(instr.op_register(2)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let imm = instr.immediate8();
+            return Op::Shufp3 { dst, src1, src2, imm, double };
         }
         Punpcklbw | Punpcklwd | Punpckldq | Punpcklqdq | Punpckhbw | Punpckhwd | Punpckhdq
         | Punpckhqdq | Unpcklps | Unpckhps | Unpcklpd | Unpckhpd => {
@@ -3637,6 +3663,11 @@ impl Machine {
                 Op::Shufp { dst, src, imm, double } => {
                     let d = self.xmm[*dst as usize];
                     let s = self.xmm[*src as usize];
+                    self.xmm[*dst as usize] = shuffle_shufp(d, s, *imm, *double);
+                }
+                Op::Shufp3 { dst, src1, src2, imm, double } => {
+                    let d = self.xmm[*src1 as usize]; // low lanes selected from src1
+                    let s = self.xmm[*src2 as usize]; // high lanes selected from src2
                     self.xmm[*dst as usize] = shuffle_shufp(d, s, *imm, *double);
                 }
                 Op::XmmUnpack { high, dst, src, lane_bytes } => {

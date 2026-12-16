@@ -2523,6 +2523,23 @@ every aliasing shape, low lanes seeded with clean finite values).
 **Counts.** vmguard-lift 30 · vmguard-compile 202 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 82 — VEX.128 shuffle VSHUFPS / VSHUFPD (3-operand + imm8)
+
+`Op::Shufp3 { dst, src1, src2, imm, double }` — VSHUFPS/VSHUFPD,
+three-operand immediate FP shuffle: the low lanes of the result are
+selected (by the low imm bits) from **src1**, the high lanes (by the
+high imm bits) from **src2**. Lowered via the scratch XMM reusing the
+existing `xmm_shufp` builder (no new VM opcode); register src2 only,
+matching the SSE form. The scratch pattern (`scratch ← src1; shufp
+scratch, src2, imm; dst ← scratch`) preserves the low-from-src1 /
+high-from-src2 split and the `dst == src2` alias. 2 new pipeline tests
+(204 total): `vex_shufp_ground_truth` (VSHUFPS imm 0xD8 pinning each
+selected lane, VSHUFPD imm 2 with `dst == src2`) and a sweep of 5
+aliasing shapes × 8 immediates (0x00/1B/4E/D8/E4/FF/39/93).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 204 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

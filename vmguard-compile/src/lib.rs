@@ -2052,6 +2052,13 @@ impl Compiler {
             }
             Op::Pshufd { dst, src, imm } => self.b.xmm_pshufd(*dst, *src, *imm),
             Op::Shufp { dst, src, imm, double } => self.b.xmm_shufp(*dst, *src, *imm, *double),
+            Op::Shufp3 { dst, src1, src2, imm, double } => {
+                // Non-commutative: low lanes from src1, high lanes from src2.
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                self.b.xmm_shufp(VEX_SCRATCH, *src2, *imm, *double);
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmUnpack { high, dst, src, lane_bytes } => {
                 self.b.xmm_unpck(*dst, *src, *high, *lane_bytes)
             }

@@ -4713,6 +4713,66 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn vex_shufp_ground_truth() {
+    // VSHUFPS xmm0, xmm1, xmm2, 0xD8: dwords 0,1 from src1; dwords 2,3 from src2.
+    // imm=0b11_01_10_00 → [src1.d0, src1.d2, src2.d1, src2.d3].
+    let b = asm(|a| a.vshufps(xmm0, xmm1, xmm2, 0xD8u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vshufps should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128; // overwritten
+    m.xmm[1] = 0x0000_00A3_0000_00A2_0000_00A1_0000_00A0u128; // src1 dwords A0..A3
+    m.xmm[2] = 0x0000_00B3_0000_00B2_0000_00B1_0000_00B0u128; // src2 dwords B0..B3
+    assert!(m.run(&l.ops));
+    // [d0=A0, d2=A2, (src2)d1=B1, d3=B3]
+    assert_eq!(
+        m.xmm[0], 0x0000_00B3_0000_00B1_0000_00A2_0000_00A0u128,
+        "vshufps 0xD8: low from src1, high from src2"
+    );
+
+    // VSHUFPD xmm0, xmm1, xmm0, 2 (dst==src2): q0 from src1.q[0], q1 from src2.q[1].
+    let b = asm(|a| a.vshufpd(xmm0, xmm1, xmm0, 2u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_0000_AA11_0000_0000_0000_AA00u128; // src1 qwords AA00, AA11
+    m.xmm[0] = 0x0000_0000_0000_BB11_0000_0000_0000_BB00u128; // src2(=dst) qwords BB00, BB11
+    assert!(m.run(&l.ops));
+    // imm=0b10 → q0 = src1.q0 = AA00 ; q1 = src2.q1 = BB11
+    assert_eq!(
+        m.xmm[0], 0x0000_0000_0000_BB11_0000_0000_0000_AA00u128,
+        "vshufpd imm=2 dst==src2: q0 from src1, q1 from old-dst"
+    );
+}
+
+#[test]
+fn vex_shufp_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler, u32) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vshufps", |a, i| a.vshufps(xmm0, xmm1, xmm2, i).map(|_| ())),
+        ("vshufps_d_s1", |a, i| a.vshufps(xmm0, xmm0, xmm1, i).map(|_| ())),
+        ("vshufpd", |a, i| a.vshufpd(xmm3, xmm4, xmm5, i).map(|_| ())),
+        ("vshufpd_d_s2", |a, i| a.vshufpd(xmm6, xmm7, xmm6, i).map(|_| ())),
+        ("vshufps_same", |a, i| a.vshufps(xmm8, xmm8, xmm8, i).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        for imm in [0x00u32, 0x1B, 0x4E, 0xD8, 0xE4, 0xFF, 0x39, 0x93] {
+            let bytes = asm(|a| build(a, imm));
+            let lifted = lift(&bytes, 0x1000);
+            assert!(lifted.fully_supported, "{name} imm={imm:#x} should lift: {:?}", lifted.ops);
+            let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+            let mut rng = Rng(0x3000_5F17u64.wrapping_add(name.len() as u64 * 71 + imm as u64));
+            for trial in 0..16 {
+                let mut xmm = [0u128; 16];
+                for lane in xmm.iter_mut() {
+                    *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+                }
+                compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn vex_scalar_fp_ground_truth() {
     // VADDSS xmm0, xmm1, xmm2 (distinct): low f32 = src1+src2; upper 96 bits
     // come from SRC1 (not dst, not src2) — the VEX scalar wrinkle.
