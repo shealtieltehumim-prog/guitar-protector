@@ -616,6 +616,11 @@ pub enum Op {
     /// `dst = minmax(src1, src2)` over `lane_bytes` (1/2/4) lanes. `max`
     /// selects max vs min; `signed` the comparison. 128-bit only.
     XmmPackedMinMax3 { max: bool, signed: bool, lane_bytes: u8, dst: u8, src1: u8, src2: XmmMem },
+    /// VEX.128 saturating packed add/sub (VPADDSB/W, VPADDUSB/W, VPSUBSB/W,
+    /// VPSUBUSB/W), three-operand `dst = sat(src1 ± src2)` over `lane_bytes`
+    /// (1/2) lanes; `signed` selects signed vs unsigned saturation. 128-bit
+    /// only; `src2` an XMM reg or m128.
+    XmmPackedSat3 { sub: bool, signed: bool, lane_bytes: u8, dst: u8, src1: u8, src2: XmmMem },
     /// Packed integer add/sub: PADDB/W/D/Q and PSUBB/W/D/Q. Splits the 128-bit
     /// register into `16 / lane_bytes` lanes of `lane_bytes` ∈ {1,2,4,8} and
     /// does `dst[i] = dst[i] ± src[i]` per lane with wraparound (modular, no
@@ -1292,6 +1297,9 @@ fn is_sse(instr: &Instruction) -> bool {
             instr.op_register(0).is_xmm()
         }
         Paddsb | Paddsw | Paddusb | Paddusw | Psubsb | Psubsw | Psubusb | Psubusw => true,
+        Vpaddsb | Vpaddsw | Vpaddusb | Vpaddusw | Vpsubsb | Vpsubsw | Vpsubusb | Vpsubusw => {
+            instr.op_register(0).is_xmm()
+        }
         Pmullw | Pmulld | Pmulhw | Pmulhuw => true,
         Vpmullw | Vpmulld | Vpmulhw | Vpmulhuw => instr.op_register(0).is_xmm(),
         Packsswb | Packssdw | Packuswb | Packusdw => true,
@@ -1550,6 +1558,30 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedSat { sub, signed, dst, src, lane_bytes };
+        }
+        Vpaddsb | Vpaddsw | Vpaddusb | Vpaddusw | Vpsubsb | Vpsubsw | Vpsubusb | Vpsubusw => {
+            let sub = matches!(instr.mnemonic(), Vpsubsb | Vpsubsw | Vpsubusb | Vpsubusw);
+            let signed = matches!(instr.mnemonic(), Vpaddsb | Vpaddsw | Vpsubsb | Vpsubsw);
+            let lane_bytes = match instr.mnemonic() {
+                Vpaddsb | Vpaddusb | Vpsubsb | Vpsubusb => 1,
+                _ => 2, // *w
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedSat3 { sub, signed, lane_bytes, dst, src1, src2 };
         }
         Pmullw | Pmulld | Pmulhw | Pmulhuw => {
             let kind = match instr.mnemonic() {
@@ -3196,6 +3228,14 @@ impl Machine {
                 Op::XmmPackedSat { sub, signed, dst, src, lane_bytes } => {
                     let a = self.xmm[*dst as usize];
                     let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_sat(a, b, *sub, *signed, *lane_bytes);
+                }
+                Op::XmmPackedSat3 { sub, signed, lane_bytes, dst, src1, src2 } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
                         XmmMem::Xmm(s) => self.xmm[*s as usize],
                         XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
                     };

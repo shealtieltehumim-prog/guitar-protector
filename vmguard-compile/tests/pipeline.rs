@@ -4556,6 +4556,60 @@ fn vex_pshufb_pipeline_agreement() {
 }
 
 #[test]
+fn vex_psat_ground_truth() {
+    // VPADDSB xmm0, xmm1, xmm2 (distinct): signed byte saturating add.
+    // 0x7F(127) + 0x01 = 128 saturates to +127 = 0x7F.
+    let b = asm(|a| a.vpaddsb(xmm0, xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpaddsb should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128; // overwritten
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_007Fu128; // byte0 = 127
+    m.xmm[2] = 0x0000_0000_0000_0000_0000_0000_0000_0001u128; // byte0 = 1
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFF, 0x7F, "vpaddsb saturates to +127");
+
+    // VPSUBUSW xmm0, xmm1, xmm0 (dst==src2): unsigned word saturating sub.
+    // 0x0001 - 0x0005 underflows -> saturates to 0.
+    let b = asm(|a| a.vpsubusw(xmm0, xmm1, xmm0).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_0001u128; // src1 word0 = 1
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_0005u128; // src2 word0 = 5
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x0000, "vpsubusw saturates to 0");
+}
+
+#[test]
+fn vex_psat_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vpaddsb", |a| a.vpaddsb(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vpaddsw_d_s2", |a| a.vpaddsw(xmm0, xmm1, xmm0).map(|_| ())),
+        ("vpaddusb", |a| a.vpaddusb(xmm3, xmm4, xmm5).map(|_| ())),
+        ("vpaddusw", |a| a.vpaddusw(xmm6, xmm7, xmm6).map(|_| ())),
+        ("vpsubsb_d_s1", |a| a.vpsubsb(xmm0, xmm0, xmm1).map(|_| ())),
+        ("vpsubsw", |a| a.vpsubsw(xmm8, xmm9, xmm10).map(|_| ())),
+        ("vpsubusb", |a| a.vpsubusb(xmm11, xmm12, xmm13).map(|_| ())),
+        ("vpsubusw", |a| a.vpsubusw(xmm0, xmm1, xmm2).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 79));
+        for trial in 0..40 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_pminmax_ground_truth() {
     // VPMINUB xmm0, xmm1, xmm2 (distinct): unsigned byte min per lane.
     let b = asm(|a| a.vpminub(xmm0, xmm1, xmm2).map(|_| ()));

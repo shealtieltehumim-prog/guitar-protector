@@ -2441,6 +2441,18 @@ source only (as PSHUFD). 2 new pipeline tests (192 total):
 **Counts.** vmguard-lift 30 · vmguard-compile 192 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 77 — VEX.128 saturating add/sub (3-operand)
+
+`Op::XmmPackedSat3 { sub, signed, lane_bytes, dst, src1, src2 }` —
+VPADDSB/W, VPADDUSB/W, VPSUBSB/W, VPSUBUSB/W, three-operand
+`dst = sat(src1 ± src2)` over 1/2-byte lanes with signed/unsigned
+saturation, via the scratch XMM, reusing `packed_sat`. 2 new pipeline
+tests (194 total): `vex_psat_ground_truth` (VPADDSB `127+1→+127`,
+VPSUBUSW `1-5→0` with `dst == src2`) and an 8-mnemonic aliasing sweep.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 194 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly
