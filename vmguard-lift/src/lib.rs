@@ -1336,6 +1336,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pshufb => true,
         Vpshufb => instr.op_register(0).is_xmm(),
         Pabsb | Pabsw | Pabsd => true,
+        Vpabsb | Vpabsw | Vpabsd => instr.op_register(0).is_xmm(),
         Palignr => true,
         Vpalignr => instr.op_register(0).is_xmm(),
         Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq => {
@@ -1343,6 +1344,10 @@ fn is_sse(instr: &Instruction) -> bool {
         }
         Pmovzxbw | Pmovzxbd | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq => {
             instr.op_register(1).is_xmm()
+        }
+        Vpmovsxbw | Vpmovsxbd | Vpmovsxbq | Vpmovsxwd | Vpmovsxwq | Vpmovsxdq | Vpmovzxbw
+        | Vpmovzxbd | Vpmovzxbq | Vpmovzxwd | Vpmovzxwq | Vpmovzxdq => {
+            instr.op_register(0).is_xmm() && instr.op_register(1).is_xmm()
         }
         Pinsrb | Pinsrw | Pinsrd | Pinsrq => instr.op_kind(1) == OpKind::Register,
         Pextrb | Pextrw | Pextrd | Pextrq => instr.op_kind(0) == OpKind::Register,
@@ -1870,11 +1875,13 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             return Op::XmmShuffleBytes3 { dst, src1, src2 };
         }
-        Pabsb | Pabsw | Pabsd => {
+        Pabsb | Pabsw | Pabsd | Vpabsb | Vpabsw | Vpabsd => {
+            // VPABS* is a single-source op (no VVVV), so it maps 1:1 onto the
+            // existing 2-operand PABS* path — a pure-frontend add.
             let lane_bytes = match instr.mnemonic() {
-                Pabsb => 1,
-                Pabsw => 2,
-                _ => 4, // Pabsd
+                Pabsb | Vpabsb => 1,
+                Pabsw | Vpabsw => 2,
+                _ => 4, // Pabsd | Vpabsd
             };
             let dst = match xmm_operand(instr, 0) {
                 Some(XmmMem::Xmm(d)) => d,
@@ -1919,18 +1926,23 @@ fn lift_sse(instr: &Instruction) -> Op {
             return Op::XmmAlignr3 { dst, src1, src2, shift };
         }
         Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq | Pmovzxbw | Pmovzxbd
-        | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq => {
+        | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq | Vpmovsxbw | Vpmovsxbd | Vpmovsxbq
+        | Vpmovsxwd | Vpmovsxwq | Vpmovsxdq | Vpmovzxbw | Vpmovzxbd | Vpmovzxbq | Vpmovzxwd
+        | Vpmovzxwq | Vpmovzxdq => {
+            // VPMOVSX/ZX* is a single-source op (no VVVV) — a pure-frontend add
+            // onto the existing 2-operand PMOVSX/ZX widening path.
             let signed = matches!(
                 instr.mnemonic(),
-                Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq
+                Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq | Vpmovsxbw
+                    | Vpmovsxbd | Vpmovsxbq | Vpmovsxwd | Vpmovsxwq | Vpmovsxdq
             );
             let (src_bytes, dst_bytes) = match instr.mnemonic() {
-                Pmovsxbw | Pmovzxbw => (1u8, 2u8),
-                Pmovsxbd | Pmovzxbd => (1, 4),
-                Pmovsxbq | Pmovzxbq => (1, 8),
-                Pmovsxwd | Pmovzxwd => (2, 4),
-                Pmovsxwq | Pmovzxwq => (2, 8),
-                _ => (4, 8), // Pmovsxdq | Pmovzxdq
+                Pmovsxbw | Pmovzxbw | Vpmovsxbw | Vpmovzxbw => (1u8, 2u8),
+                Pmovsxbd | Pmovzxbd | Vpmovsxbd | Vpmovzxbd => (1, 4),
+                Pmovsxbq | Pmovzxbq | Vpmovsxbq | Vpmovzxbq => (1, 8),
+                Pmovsxwd | Pmovzxwd | Vpmovsxwd | Vpmovzxwd => (2, 4),
+                Pmovsxwq | Pmovzxwq | Vpmovsxwq | Vpmovzxwq => (2, 8),
+                _ => (4, 8), // Pmovsxdq | Pmovzxdq | Vpmovsxdq | Vpmovzxdq
             };
             let dst = match xmm_operand(instr, 0) {
                 Some(XmmMem::Xmm(d)) => d,

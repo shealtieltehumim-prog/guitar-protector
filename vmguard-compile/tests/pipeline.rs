@@ -4713,6 +4713,80 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn vex_abs_movx_ground_truth() {
+    // VPABSB xmm0, xmm1: absolute value per signed byte (|-128| stays 0x80).
+    let b = asm(|a| a.vpabsb(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpabsb should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128; // overwritten
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_017F_FF80u128; // bytes 0x80,0xFF,0x7F,0x01
+    assert!(m.run(&l.ops));
+    // |−128|=0x80, |−1|=1, |127|=0x7F, |1|=1
+    assert_eq!(m.xmm[0] & 0xFFFF_FFFF, 0x017F_0180, "vpabsb");
+
+    // VPMOVSXBW xmm0, xmm1: sign-extend low 8 bytes to 8 words.
+    let b = asm(|a| a.vpmovsxbw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0080_7FFFu128; // bytes b0=0xFF,b1=0x7F,b2=0x80
+    assert!(m.run(&l.ops));
+    // words: 0xFF→0xFFFF, 0x7F→0x007F, 0x80→0xFF80, rest 0
+    assert_eq!(
+        m.xmm[0], 0x0000_0000_0000_0000_0000_FF80_007F_FFFFu128,
+        "vpmovsxbw sign-extend"
+    );
+
+    // VPMOVZXWD xmm0, xmm1: zero-extend low 4 words to 4 dwords.
+    let b = asm(|a| a.vpmovzxwd(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_0000_0000_4444_3333_2222_FFFFu128; // words FFFF,2222,3333,4444
+    assert!(m.run(&l.ops));
+    assert_eq!(
+        m.xmm[0], 0x0000_4444_0000_3333_0000_2222_0000_FFFFu128,
+        "vpmovzxwd zero-extend (0xFFFF → 0x0000FFFF)"
+    );
+}
+
+#[test]
+fn vex_abs_movx_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vpabsb", |a| a.vpabsb(xmm0, xmm1).map(|_| ())),
+        ("vpabsw", |a| a.vpabsw(xmm2, xmm3).map(|_| ())),
+        ("vpabsd", |a| a.vpabsd(xmm4, xmm5).map(|_| ())),
+        ("vpmovsxbw", |a| a.vpmovsxbw(xmm0, xmm1).map(|_| ())),
+        ("vpmovsxbd", |a| a.vpmovsxbd(xmm2, xmm3).map(|_| ())),
+        ("vpmovsxbq", |a| a.vpmovsxbq(xmm4, xmm5).map(|_| ())),
+        ("vpmovsxwd", |a| a.vpmovsxwd(xmm6, xmm7).map(|_| ())),
+        ("vpmovsxwq", |a| a.vpmovsxwq(xmm8, xmm9).map(|_| ())),
+        ("vpmovsxdq", |a| a.vpmovsxdq(xmm10, xmm11).map(|_| ())),
+        ("vpmovzxbw", |a| a.vpmovzxbw(xmm0, xmm1).map(|_| ())),
+        ("vpmovzxbd", |a| a.vpmovzxbd(xmm2, xmm3).map(|_| ())),
+        ("vpmovzxbq", |a| a.vpmovzxbq(xmm4, xmm5).map(|_| ())),
+        ("vpmovzxwd", |a| a.vpmovzxwd(xmm6, xmm7).map(|_| ())),
+        ("vpmovzxwq", |a| a.vpmovzxwq(xmm8, xmm9).map(|_| ())),
+        ("vpmovzxdq", |a| a.vpmovzxdq(xmm10, xmm11).map(|_| ())),
+        ("vpabsd_d_eq_s", |a| a.vpabsd(xmm0, xmm0).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_AB54u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..32 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_hadd_ground_truth() {
     // VPHADDW xmm0, xmm1, xmm2: low 4 words = horizontal sums of src1, high 4 = of src2.
     let b = asm(|a| a.vphaddw(xmm0, xmm1, xmm2).map(|_| ()));

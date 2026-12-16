@@ -2634,6 +2634,23 @@ packed-FP-arith fill).
 **Counts.** vmguard-lift 30 · vmguard-compile 214 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 88 — VEX.128 single-source ops (pure-frontend)
+
+VPABSB/W/D and the twelve VPMOVSX/ZX widening forms are all single-source
+(no VVVV operand), so each maps 1:1 onto its existing 2-operand SSE lift
+path (`Op::XmmPackedAbs` / `Op::XmmPackedWiden`) — pure-frontend adds
+routing the V-mnemonics into the same blocks, with **no new Op, VM
+opcode, compiler lowering or scratch needed** (the same pattern as
+inc76's VPSHUFD). VPABS* allows a memory source (via `xmm_operand`);
+VPMOVSX/ZX* is register-source-only, matching the SSE gating. 2 new
+pipeline tests (216 total): `vex_abs_movx_ground_truth` (VPABSB incl.
+`|−128|=0x80`, VPMOVSXBW sign-extend, VPMOVZXWD zero-extend) and a
+16-variant sweep over all three VPABS widths and all twelve VPMOVSX/ZX
+forms plus a `dst == src` case.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 216 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly
