@@ -2862,6 +2862,26 @@ GPRs, flags and seeded memory.
 **Counts.** vmguard-lift 30 · vmguard-compile 265 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 114 — MOVBE (move big-endian)
+
+`Op::Movbe { reg, mem, width, load }` — move between a register and memory
+with the byte order reversed; no flags. `load` picks the direction
+(`MOVBE reg, [mem]` vs `MOVBE [mem], reg`); the lifter accepts the
+register as either operand, widths 16/32/64. The VM's existing `BSWAP`
+opcode is broadened from `nbytes ∈ {4,8}` to `{2,4,8}` (the 2-byte case
+is `((v & 0xFF) << 8) | ((v >> 8) & 0xFF)`), so every MOVBE width reuses
+one primitive — **no new opcode**. A load does `write ← bswap(load(mem))`;
+a store does `store(mem, bswap(reg))`. The 16-bit form keeps the usual
+preserve-upper register writeback. A free `bswap_width` helper mirrors
+the VM in the reference `Machine`. 2 new pipeline tests (267 total):
+`movbe_ground_truth` (the `11 22 33 44` load → `0x11223344`, the MSB-first
+store, and a 16-bit reversal that preserves the register's upper bits
+with flags untouched) and `movbe_pipeline`, a 6-case `run_case` sweep
+over d/q/w loads and stores against random GPRs, flags and seeded memory.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 267 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

@@ -1517,6 +1517,25 @@ impl Compiler {
                 self.b.store(addr, vreg, w);
                 self.write_gpr(*reg, *width, vmem);
             }
+            Op::Movbe { reg, mem, width, load } => {
+                // Byte-reverse between register and memory via the BSWAP op
+                // (nbytes ∈ {2,4,8}); no flags.
+                let w = mem_width(*width);
+                let nbytes = (width.bits() / 8) as u8;
+                let addr = self.effective_addr(mem);
+                if *load {
+                    let v = self.b.reg();
+                    self.b.load(v, addr, w, false);
+                    let sw = self.b.reg();
+                    self.b.bswap(sw, v, nbytes);
+                    self.write_gpr(*reg, *width, sw);
+                } else {
+                    let v = self.read_gpr(*reg, *width);
+                    let sw = self.b.reg();
+                    self.b.bswap(sw, v, nbytes);
+                    self.b.store(addr, sw, w);
+                }
+            }
             Op::Xadd { dst, src, width } => {
                 // temp = dst + src (ADD flags); src = old dst; dst = temp.
                 match dst {

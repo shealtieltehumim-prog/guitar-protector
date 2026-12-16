@@ -420,7 +420,8 @@ pub const XMM_MPSADBW_RM: u8 = 0x85;
 /// the bare x86 CRC32 instruction). Result is the 32-bit CRC, high bits zeroed.
 pub const CRC32: u8 = 0x86;
 /// `BSWAP dst_reg, src_reg, nbytes` — reverse the byte order of `src`'s low
-/// `nbytes` (4 or 8) bytes into `dst`. Sets no flags.
+/// `nbytes` (2, 4 or 8) bytes into `dst`. Sets no flags. (The x86 BSWAP uses
+/// 4/8; MOVBE also uses the 2-byte reversal.)
 pub const BSWAP: u8 = 0x87;
 /// `BEXTR dst_reg, src_reg, control_reg, nbytes` — extract `control[15:8]` bits
 /// of `src` starting at bit `control[7:0]`, over an `nbytes`-byte operand. Sets
@@ -3195,7 +3196,11 @@ impl Vm {
                     let dst = c.reg()?;
                     let src = self.get(c.reg()?)?;
                     let nbytes = c.u8()?;
-                    let r = if nbytes == 8 { src.swap_bytes() } else { (src as u32).swap_bytes() as u64 };
+                    let r = match nbytes {
+                        8 => src.swap_bytes(),
+                        2 => ((src & 0xFF) << 8) | ((src >> 8) & 0xFF),
+                        _ => (src as u32).swap_bytes() as u64, // 4
+                    };
                     self.set(dst, r)?;
                 }
                 BEXTR => {

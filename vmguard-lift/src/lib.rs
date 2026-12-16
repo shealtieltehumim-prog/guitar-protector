@@ -501,6 +501,9 @@ pub enum Op {
     /// Exchange a register with a memory location (no flags). `reg` and the
     /// memory operand share `width`.
     XchgMem { reg: Gpr, mem: MemRef, width: Width },
+    /// MOVBE: move with byte-order reversal between `reg` and memory (no flags).
+    /// `load` true = `MOVBE reg, [mem]`; false = `MOVBE [mem], reg`. Widths 16/32/64.
+    Movbe { reg: Gpr, mem: MemRef, width: Width, load: bool },
     /// XADD: `temp = dst + src` (full ADD flags); `src = old dst`; `dst = temp`.
     /// `dst` is an r/m, `src` a register of the same width.
     Xadd { dst: Rm, src: Gpr, width: Width },
@@ -1427,6 +1430,27 @@ fn lift_xchg(instr: &Instruction) -> Op {
             (Some(reg), Some(mem), Some(width)) if reg.width == width => Op::XchgMem { reg, mem, width },
             _ => unsupported(instr),
         },
+        _ => unsupported(instr),
+    }
+}
+
+fn lift_movbe(instr: &Instruction) -> Op {
+    // MOVBE reg, [mem] / [mem], reg — 16/32/64, register may be either operand.
+    let movbe_ok = |reg: Option<Gpr>, mem: Option<MemRef>, w: Option<Width>, load: bool| match (reg, mem, w) {
+        (Some(reg), Some(mem), Some(width))
+            if reg.width == width && matches!(width, Width::W16 | Width::W32 | Width::W64) =>
+        {
+            Op::Movbe { reg, mem, width, load }
+        }
+        _ => unsupported(instr),
+    };
+    match (instr.op_kind(0), instr.op_kind(1)) {
+        (OpKind::Register, OpKind::Memory) => {
+            movbe_ok(map_reg(instr.op_register(0)), mem_ref(instr), mem_width(instr), true)
+        }
+        (OpKind::Memory, OpKind::Register) => {
+            movbe_ok(map_reg(instr.op_register(1)), mem_ref(instr), mem_width(instr), false)
+        }
         _ => unsupported(instr),
     }
 }
@@ -3413,6 +3437,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Push => lift_push(instr),
         Mnemonic::Pop => lift_pop(instr),
         Mnemonic::Xchg => lift_xchg(instr),
+        Mnemonic::Movbe => lift_movbe(instr),
         Mnemonic::Xadd => lift_xadd(instr),
         Mnemonic::Cmpxchg => lift_cmpxchg(instr),
         Mnemonic::Lea => match (dst_reg(instr), mem_ref(instr)) {
@@ -4008,6 +4033,16 @@ impl Machine {
                     let vreg = self.read(*reg);
                     self.store(addr, *width, vreg);
                     self.write(*reg, vmem);
+                }
+                Op::Movbe { reg, mem, width, load } => {
+                    let addr = self.ea(mem);
+                    if *load {
+                        let v = self.load(addr, *width);
+                        self.write(*reg, bswap_width(v, *width));
+                    } else {
+                        let v = self.read(*reg);
+                        self.store(addr, *width, bswap_width(v, *width));
+                    }
                 }
                 Op::Xadd { dst, src, width } => {
                     // temp = dst + src (ADD flags); src = old dst; dst = temp.
@@ -5514,6 +5549,17 @@ fn mpsadbw(a: u128, b: u128, imm: u8) -> u128 {
         out |= ((sad as u16) as u128) << (i * 16);
     }
     out
+}
+
+/// Reverse the byte order of the low bytes of `v` for a MOVBE/BSWAP of the given
+/// width (2/4/8 bytes). Mirrors the VM's BSWAP opcode.
+fn bswap_width(v: u64, w: Width) -> u64 {
+    match w {
+        Width::W16 => ((v & 0xFF) << 8) | ((v >> 8) & 0xFF),
+        Width::W32 => (v as u32).swap_bytes() as u64,
+        Width::W64 => v.swap_bytes(),
+        Width::W8 => v & 0xFF,
+    }
 }
 
 /// BMI1 BEXTR: extract `len` bits of `src` starting at bit `start`, where

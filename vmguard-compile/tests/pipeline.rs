@@ -838,6 +838,60 @@ fn xchg_mem_pipeline() {
 }
 
 #[test]
+fn movbe_ground_truth() {
+    // MOVBE eax, [rbx]: memory bytes 11 22 33 44 → eax = 0x11223344 (big-endian load).
+    let b = asm(|a| a.movbe(eax, dword_ptr(rbx)));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "movbe load should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE + 64;
+    let mut seed = [0u8; MEM_LEN];
+    seed[64..68].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    m.seed_mem(MEM_BASE, &seed);
+    m.cf = true; // no flags touched
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x1122_3344, "movbe load reverses bytes");
+    assert!(m.cf, "movbe sets no flags");
+
+    // MOVBE [rbx], ecx: ecx=0x11223344 → memory bytes 11 22 33 44 (MSB first).
+    let b = asm(|a| a.movbe(dword_ptr(rbx), ecx));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE + 64;
+    m.gpr[1] = 0x1122_3344;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.load(MEM_BASE + 64, Width::W8), 0x11, "movbe store MSB first");
+    assert_eq!(m.load(MEM_BASE + 67, Width::W8), 0x44, "movbe store LSB last");
+
+    // MOVBE ax, [rbx]: 16-bit reversal; the upper bits of eax are preserved.
+    let b = asm(|a| a.movbe(ax, word_ptr(rbx)));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE + 64;
+    m.gpr[0] = 0xFFFF_0000;
+    let mut seed = [0u8; MEM_LEN];
+    seed[64..66].copy_from_slice(&[0xAA, 0xBB]);
+    m.seed_mem(MEM_BASE, &seed);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0xFFFF_AABB, "movbe r16 reverses low 2 bytes, preserves upper");
+}
+
+#[test]
+fn movbe_pipeline() {
+    let cases = vec![
+        mem("movbe eax,[rbx] d", asm(|a| a.movbe(eax, dword_ptr(rbx)))),
+        mem("movbe [rbx],ecx d", asm(|a| a.movbe(dword_ptr(rbx), ecx))),
+        mem("movbe rax,[rbx] q", asm(|a| a.movbe(rax, qword_ptr(rbx)))),
+        mem("movbe [rbx],rsi q", asm(|a| a.movbe(qword_ptr(rbx), rsi))),
+        mem("movbe ax,[rbx] w", asm(|a| a.movbe(ax, word_ptr(rbx)))),
+        mem("movbe [rbx+2],dx w", asm(|a| a.movbe(word_ptr(rbx + 2), dx))),
+    ];
+    for c in &cases {
+        run_case(c, 300, 0x0B3E_9A7 ^ c.name.len() as u64);
+    }
+}
+
+#[test]
 fn shifts_cl() {
     // CL-count shifts: run_case's random RCX exercises counts 0, 1 and >1.
     // Compared against Machine on all six flags (AF unchanged on both).
