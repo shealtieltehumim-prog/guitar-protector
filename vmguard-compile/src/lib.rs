@@ -1401,6 +1401,21 @@ impl Compiler {
                 self.clear_flag(AF);
                 self.clear_flag(PF);
             }
+            Op::Bzhi { dst, src, index, width } => {
+                // Dedicated VM op writes the result and CF (= N >= opsize); here
+                // we model ZF/SF from the result and clear OF/AF/PF.
+                let val = self.read_alusrc(*src, *width);
+                let idx = self.gpr[index.idx as usize];
+                let dst_r = self.gpr[dst.idx as usize];
+                let nbytes = (width.bits() / 8) as u8;
+                self.b.bzhi(dst_r, val, idx, CF, nbytes);
+                let w = mem_width(*width);
+                self.b.fzero(ZF, dst_r, w);
+                self.b.fsign(SF, dst_r, w);
+                self.clear_flag(OF);
+                self.clear_flag(AF);
+                self.clear_flag(PF);
+            }
             Op::Mulx { dst_hi, dst_lo, src, width } => {
                 // Unsigned wide multiply rDX * src; no flags. Write lo then hi so a
                 // shared destination keeps the high half (per SDM).

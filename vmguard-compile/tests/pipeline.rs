@@ -5016,6 +5016,93 @@ fn bextr_pipeline_agreement() {
 }
 
 #[test]
+fn bzhi_ground_truth() {
+    // BZHI eax, ebx, ecx: zero bits [N..) of src; N = ecx[7:0].
+    let b = asm(|a| a.bzhi(eax, ebx, ecx).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "bzhi should lift: {:?}", l.ops);
+
+    // N=8 < 32: keep low 8 bits; CF cleared.
+    let mut m = Machine::new();
+    m.gpr[3] = 0xFFFF_FFFF;
+    m.gpr[1] = 8;
+    m.cf = true; // must be cleared (N < opsize)
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0xFF, "bzhi keep low 8");
+    assert!(!m.cf && !m.zf && !m.sf, "bzhi N<opsize: CF=0, nonzero, bit31 clear");
+
+    // N >= opsize: src unchanged, CF set, SF from bit 31.
+    let mut m = Machine::new();
+    m.gpr[3] = 0xFFFF_FFFF;
+    m.gpr[1] = 40;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0xFFFF_FFFF, "bzhi N>=opsize unchanged");
+    assert!(m.cf && m.sf && !m.zf, "bzhi N>=opsize: CF=1, SF from bit31");
+
+    // N == opsize boundary (32): CF set (N > opsize-1), src unchanged.
+    let mut m = Machine::new();
+    m.gpr[3] = 0x1234_5678;
+    m.gpr[1] = 32;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x1234_5678, "bzhi N==opsize unchanged");
+    assert!(m.cf, "bzhi N==opsize sets CF");
+
+    // N=0 → 0, ZF set, CF clear.
+    let mut m = Machine::new();
+    m.gpr[3] = 0xDEAD_BEEF;
+    m.gpr[1] = 0;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0, "bzhi N=0 → 0");
+    assert!(m.zf && !m.cf, "bzhi N=0: ZF set, CF clear");
+
+    // r64: keep low 12, then the full-width boundary.
+    let b = asm(|a| a.bzhi(rax, rbx, rcx).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[3] = 0xFFFF_FFFF_FFFF_FFFF;
+    m.gpr[1] = 12;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0xFFF, "bzhi r64 keep low 12");
+    assert!(!m.cf, "bzhi r64 N<64: CF clear");
+
+    let mut m = Machine::new();
+    m.gpr[3] = 0xFFFF_FFFF_FFFF_FFFF;
+    m.gpr[1] = 64;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0xFFFF_FFFF_FFFF_FFFF, "bzhi r64 N==64 unchanged");
+    assert!(m.cf && m.sf, "bzhi r64 N==64: CF set, SF from bit63");
+}
+
+#[test]
+fn bzhi_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    // (name, build, index-reg gpr index, operand bits) — craft N in [0, width]
+    // on half the trials so the in-range and boundary paths are exercised, not
+    // only the N >= opsize path that random 64-bit indices mostly land on.
+    let variants: &[(&str, Build, usize, u64)] = &[
+        ("bzhi_r32", |a| a.bzhi(eax, ebx, ecx).map(|_| ()), 1, 32),
+        ("bzhi_r64", |a| a.bzhi(rdx, rsi, rdi).map(|_| ()), 7, 64),
+    ];
+    for (name, build, idx_reg, width_bits) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_B21Du64.wrapping_add(name.len() as u64 * 67));
+        for trial in 0..48 {
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+            }
+            if trial % 2 == 0 {
+                gpr[*idx_reg] = rng.next() % (*width_bits + 1);
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [true, true, true, true, true, true], [0u128; 16], None);
+        }
+    }
+}
+
+#[test]
 fn bls_ground_truth() {
     // src = 0x58 = 0b1011000 (lowest set bit at position 3).
     // BLSI → 0x08 (CF=src!=0=1), BLSR → 0x50 (CF=src==0=0), BLSMSK → 0x0F (CF=0).

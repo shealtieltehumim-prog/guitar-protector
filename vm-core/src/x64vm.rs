@@ -426,6 +426,11 @@ pub const BSWAP: u8 = 0x87;
 /// of `src` starting at bit `control[7:0]`, over an `nbytes`-byte operand. Sets
 /// no flags (the caller models ZF and clears the rest).
 pub const BEXTR: u8 = 0x88;
+/// `BZHI dst_reg, src_reg, index_reg, cf_reg, nbytes` — zero bits `[N..)` of
+/// `src`, where `N = index[7:0]`, over an `nbytes`-byte operand. Writes the
+/// result to `dst` and `N >= operand size` (as 0/1) to `cf_reg`; the caller
+/// models ZF/SF and clears the rest.
+pub const BZHI: u8 = 0x89;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -681,6 +686,22 @@ fn bextr_extract(src: u64, control: u64, nbytes: u32) -> u64 {
         temp & mask
     } else {
         temp & ((1u64 << len) - 1)
+    }
+}
+
+/// BMI2 BZHI: zero bits `[N..)` of `src`, where `N = index[7:0]`, over an
+/// `nbytes`-byte operand. Returns `(result, carry)` where `carry` is set when
+/// `N >= operand size` (the source is then kept unchanged). Mirrored bit-for-bit
+/// in vmguard-lift.
+fn bzhi_compute(src: u64, index: u64, nbytes: u32) -> (u64, bool) {
+    let opsize = nbytes * 8;
+    let mask = if opsize >= 64 { u64::MAX } else { (1u64 << opsize) - 1 };
+    let s = src & mask;
+    let n = (index & 0xFF) as u32;
+    if n >= opsize {
+        (s, true)
+    } else {
+        (s & ((1u64 << n) - 1), false)
     }
 }
 
@@ -1729,6 +1750,14 @@ impl Builder {
         self.r(dst);
         self.r(src);
         self.r(control);
+        self.u8(nbytes);
+    }
+    pub fn bzhi(&mut self, dst: Reg, src: Reg, index: Reg, cf: Reg, nbytes: u8) {
+        self.u8(BZHI);
+        self.r(dst);
+        self.r(src);
+        self.r(index);
+        self.r(cf);
         self.u8(nbytes);
     }
     #[allow(clippy::too_many_arguments)]
@@ -3175,6 +3204,16 @@ impl Vm {
                     let control = self.get(c.reg()?)?;
                     let nbytes = c.u8()?;
                     self.set(dst, bextr_extract(src, control, nbytes as u32))?;
+                }
+                BZHI => {
+                    let dst = c.reg()?;
+                    let src = self.get(c.reg()?)?;
+                    let index = self.get(c.reg()?)?;
+                    let cf = c.reg()?;
+                    let nbytes = c.u8()?;
+                    let (r, carry) = bzhi_compute(src, index, nbytes as u32);
+                    self.set(dst, r)?;
+                    self.set(cf, carry as u64)?;
                 }
                 XMM_CMP_RR => {
                     let (cf, pf, zf) = (c.reg()?, c.reg()?, c.reg()?);

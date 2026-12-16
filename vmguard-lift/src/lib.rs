@@ -428,6 +428,10 @@ pub enum Op {
     /// `start = control[7:0]` and `len = control[15:8]`. ZF per result; CF/OF
     /// cleared; SF/AF/PF cleared (SDM leaves them undefined).
     Bextr { dst: Gpr, src: AluSrc, control: Gpr, width: Width },
+    /// BMI2 BZHI: zero bits `[N..)` of `src`, where `N = index[7:0]`. CF set when
+    /// `N >= operand size` (bits kept unchanged); ZF/SF per result; OF/AF/PF
+    /// cleared (SDM leaves AF/PF undefined).
+    Bzhi { dst: Gpr, src: AluSrc, index: Gpr, width: Width },
     /// BMI2 MULX: unsigned `rDX * src` → `(dst_hi:dst_lo)` full double-width
     /// product, affecting **no** flags. The multiplicand rDX is implicit; `src`
     /// is an r/m. If `dst_hi == dst_lo`, the high half is written.
@@ -1122,6 +1126,33 @@ fn lift_bextr(instr: &Instruction) -> Op {
         _ => return unsupported(instr),
     };
     Op::Bextr { dst, src, control, width: dst.width }
+}
+
+fn lift_bzhi(instr: &Instruction) -> Op {
+    // BZHI dst, src(r/m), index(reg) — 3-operand, r32/r64. N = index[7:0].
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let src = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) if g.width == dst.width => AluSrc::Reg(g),
+            _ => return unsupported(instr),
+        },
+        OpKind::Memory => match mem_ref(instr) {
+            Some(m) => AluSrc::Mem(m),
+            None => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    let index = match instr.op_kind(2) {
+        OpKind::Register => match map_reg(instr.op_register(2)) {
+            Some(g) if g.width == dst.width => g,
+            _ => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    Op::Bzhi { dst, src, index, width: dst.width }
 }
 
 fn lift_shiftx(instr: &Instruction, kind: ShiftKind) -> Op {
@@ -3284,6 +3315,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Sarx => lift_shiftx(instr, ShiftKind::Sar),
         Mnemonic::Rorx => lift_rorx(instr),
         Mnemonic::Bextr => lift_bextr(instr),
+        Mnemonic::Bzhi => lift_bzhi(instr),
         Mnemonic::Mulx => lift_mulx(instr),
         Mnemonic::Bswap => match dst_reg(instr) {
             // BSWAP is defined only for 32- and 64-bit registers.
@@ -3753,6 +3785,19 @@ impl Machine {
                     self.cf = false;
                     self.of = false;
                     self.sf = false;
+                    self.af = false;
+                    self.pf = false;
+                }
+                Op::Bzhi { dst, src, index, width } => {
+                    let s = self.read_alusrc(*src, *width);
+                    let idx = self.read(*index);
+                    let nbytes = width.bits() / 8;
+                    let (r, carry) = bzhi_compute(s, idx, nbytes);
+                    self.write(*dst, r);
+                    self.cf = carry;
+                    self.zf = r == 0;
+                    self.sf = (r >> (width.bits() - 1)) & 1 != 0;
+                    self.of = false;
                     self.af = false;
                     self.pf = false;
                 }
@@ -5373,6 +5418,22 @@ fn bextr_extract(src: u64, control: u64, nbytes: u32) -> u64 {
         temp & mask
     } else {
         temp & ((1u64 << len) - 1)
+    }
+}
+
+/// BMI2 BZHI: zero bits `[N..)` of `src`, where `N = index[7:0]`, over an
+/// `nbytes`-byte operand. Returns `(result, carry)` where `carry` is set when
+/// `N >= operand size` (the source is then kept unchanged). Mirrored bit-for-bit
+/// in vm-core.
+fn bzhi_compute(src: u64, index: u64, nbytes: u32) -> (u64, bool) {
+    let opsize = nbytes * 8;
+    let mask = if opsize >= 64 { u64::MAX } else { (1u64 << opsize) - 1 };
+    let s = src & mask;
+    let n = (index & 0xFF) as u32;
+    if n >= opsize {
+        (s, true)
+    } else {
+        (s & ((1u64 << n) - 1), false)
     }
 }
 

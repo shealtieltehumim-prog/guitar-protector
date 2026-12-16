@@ -2764,6 +2764,29 @@ path that random 64-bit controls mostly land on.
 protect 11.  clippy clean; Windows check passes. — **BMI now complete
 except BZHI** (next: its `dst = src & ((1<<N)-1)` with CF = N ≥ opsize).
 
+### Increment 110 — BMI2 BZHI (zero high bits)
+
+`Op::Bzhi { dst, src, index, width }` — zero bits `[N..)` of `src`,
+where `N = index[7:0]`. Like BEXTR, N is a **runtime** value and the op
+clamps (`N >= opsize` keeps the source unchanged and sets CF), which the
+VM's count-masking shifts cannot express, so a dedicated VM opcode
+`BZHI` (0x89) carries the `bzhi_compute` helper (mirrored bit-for-bit in
+vmguard-lift and vm-core). The helper returns `(result, carry)` and the
+opcode writes `carry` (= N ≥ opsize, as 0/1) straight to the CF flag
+register — the same multi-output shape POPCNT uses for ZF — so the
+boundary semantics stay in one tested place. The compiler models ZF/SF
+from the result and clears OF/AF/PF (AF/PF undefined per SDM). r/m
+source. 2 new pipeline tests (259 total): `bzhi_ground_truth`
+(keep-low-8, `N >= opsize` unchanged with CF, the `N == opsize`
+boundary, `N == 0` → 0 with ZF, and 64-bit keep-low-12 plus the `N == 64`
+boundary with SF from bit 63) and a 2-variant r32/r64 sweep that crafts
+`N` in `[0, width]` on half the trials via the known index-register slot.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 259 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes. — **BMI1/BMI2 now
+fully covered** (ANDN, BLSI/BLSR/BLSMSK, SHLX/SHRX/SARX, RORX, MULX,
+BEXTR, BZHI; plus TZCNT/LZCNT from the bit-count family).
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate
