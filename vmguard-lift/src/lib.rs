@@ -806,6 +806,11 @@ pub enum Op {
     /// XMM reg or m128.
     XmmDotProduct { double: bool, imm: u8, dst: u8, src: XmmMem },
     XmmDotProduct3 { double: bool, imm: u8, dst: u8, src1: u8, src2: XmmMem },
+    /// PCLMULQDQ — carry-less (GF(2)) multiply of a selected 64-bit qword of
+    /// `dst` by a selected qword of `src`, giving a 128-bit result. `imm` bit 0
+    /// picks dst's qword, bit 4 picks src's. `src` is an XMM reg or m128.
+    XmmClmul { imm: u8, dst: u8, src: XmmMem },
+    XmmClmul3 { imm: u8, dst: u8, src1: u8, src2: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1409,6 +1414,8 @@ fn is_sse(instr: &Instruction) -> bool {
         Vroundps | Vroundpd | Vroundss | Vroundsd => instr.op_register(0).is_xmm(),
         Dpps | Dppd => true,
         Vdpps | Vdppd => instr.op_register(0).is_xmm(),
+        Pclmulqdq => true,
+        Vpclmulqdq => instr.op_register(0).is_xmm(),
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Vpsllw | Vpslld | Vpsllq | Vpsrlw | Vpsrld | Vpsrlq | Vpsraw | Vpsrad => {
@@ -2492,6 +2499,38 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             let imm = instr.immediate8();
             return Op::XmmDotProduct3 { double, imm, dst, src1, src2 };
+        }
+        Pclmulqdq => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            let imm = instr.immediate8();
+            return Op::XmmClmul { imm, dst, src };
+        }
+        Vpclmulqdq => {
+            // 3-operand: carry-less multiply of a selected qword of src1 by one of src2.
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            let imm = instr.immediate8();
+            return Op::XmmClmul3 { imm, dst, src1, src2 };
         }
         Pmovmskb | Movmskps | Movmskpd => {
             let kind = match instr.mnemonic() {
@@ -4239,6 +4278,22 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = fp_dot_product(a, b, *imm, *double);
                 }
+                Op::XmmClmul { imm, dst, src } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = clmul_select(a, b, *imm);
+                }
+                Op::XmmClmul3 { imm, dst, src1, src2 } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = clmul_select(a, b, *imm);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -4849,6 +4904,27 @@ fn fp_cvt_packed(s: u128, kind: u8) -> u128 {
         }
         _ => 0,
     }
+}
+
+/// Carry-less (GF(2)) product of two 64-bit values into a 128-bit result:
+/// XOR together `x << i` for every set bit `i` of `y`. Mirrored bit-for-bit in
+/// vm-core.
+fn clmul64(x: u64, y: u64) -> u128 {
+    let mut out = 0u128;
+    for i in 0..64u32 {
+        if (y >> i) & 1 != 0 {
+            out ^= (x as u128) << i;
+        }
+    }
+    out
+}
+
+/// PCLMULQDQ lane selection: imm bit 0 picks `a`'s qword, bit 4 picks `b`'s
+/// qword, then carry-less-multiply them. Mirrored in vm-core.
+fn clmul_select(a: u128, b: u128, imm: u8) -> u128 {
+    let qa = (a >> (64 * (imm & 1) as u32)) as u64;
+    let qb = (b >> (64 * ((imm >> 4) & 1) as u32)) as u64;
+    clmul64(qa, qb)
 }
 
 /// Packed integer add/sub over `16 / lane_bytes` lanes, each modulo

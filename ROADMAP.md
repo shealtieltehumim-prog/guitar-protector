@@ -2722,6 +2722,23 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 98 — PCLMULQDQ carry-less multiply (SSE + VEX)
+
+`Op::XmmClmul { imm, dst, src }` (SSE 2-operand) and `Op::XmmClmul3`
+(VEX VPCLMULQDQ, 3-operand via the scratch XMM) — the GF(2) carry-less
+multiply underpinning AES-GCM and CRC. imm bit 0 selects the first
+operand's qword, bit 4 the second's; their carry-less product fills the
+128-bit result. A **new VM opcode** XMM_CLMUL_RR/RM (0x80/0x81) with
+builder, dispatch, and the `clmul64`/`clmul_select` helpers mirrored
+bit-for-bit between vm-core and the lifter. Register and memory src.
+2 new pipeline tests (236 total): `clmul_ground_truth` (hand-computed
+`clmul(3,3)=5`, `clmul(0xF,0xF)=0x55`, imm lane selection, VPCLMULQDQ
+with `dst == src2`) and a sweep of 5 aliasing shapes × 6 immediates
+(incl. reserved-bit-set values to confirm only bits 0/4 are honored).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 236 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 97 — width-changing packed conversions: SSE **and** VEX (gap fill)
 
 Completes the packed-conversion family started at inc96: the

@@ -4713,6 +4713,67 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn clmul_ground_truth() {
+    // PCLMULQDQ xmm0, xmm1, 0x00: clmul(dst.q0, src.q0). clmul(3,3) = 0b11 ^ 0b110 = 5.
+    let b = asm(|a| a.pclmulqdq(xmm0, xmm1, 0x00u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pclmulqdq should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xAAAA_AAAA_AAAA_AAAA_0000_0000_0000_0003u128; // q0 = 3 (q1 ignored by imm)
+    m.xmm[1] = 0xBBBB_BBBB_BBBB_BBBB_0000_0000_0000_0003u128; // q0 = 3
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0x00000000000000000000000000000005u128, "pclmulqdq 0x00: clmul(3,3)=5");
+
+    // PCLMULQDQ xmm0, xmm1, 0x11: clmul(dst.q1, src.q1). clmul(0xF,0xF) = 0x55.
+    let b = asm(|a| a.pclmulqdq(xmm0, xmm1, 0x11u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_000F_1234_5678_9ABC_DEF0u128; // q1 = 0xF (q0 ignored)
+    m.xmm[1] = 0x0000_0000_0000_000F_FEDC_BA98_7654_3210u128; // q1 = 0xF
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0x00000000000000000000000000000055u128, "pclmulqdq 0x11: clmul(0xF,0xF)=0x55");
+
+    // VPCLMULQDQ xmm0, xmm1, xmm0, 0x10 (dst==src2): clmul(src1.q0, src2.q1).
+    let b = asm(|a| a.vpclmulqdq(xmm0, xmm1, xmm0, 0x10u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpclmulqdq should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x9999_9999_9999_9999_0000_0000_0000_0003u128; // src1.q0 = 3
+    m.xmm[0] = 0x0000_0000_0000_0003_7777_7777_7777_7777u128; // src2(=dst).q1 = 3
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0x00000000000000000000000000000005u128, "vpclmulqdq 0x10 dst==src2");
+}
+
+#[test]
+fn clmul_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler, u32) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pclmulqdq", |a, i| a.pclmulqdq(xmm0, xmm1, i).map(|_| ())),
+        ("pclmulqdq_d_eq_s", |a, i| a.pclmulqdq(xmm0, xmm0, i).map(|_| ())),
+        ("vpclmulqdq", |a, i| a.vpclmulqdq(xmm2, xmm3, xmm4, i).map(|_| ())),
+        ("vpclmulqdq_d_s1", |a, i| a.vpclmulqdq(xmm0, xmm0, xmm1, i).map(|_| ())),
+        ("vpclmulqdq_d_s2", |a, i| a.vpclmulqdq(xmm5, xmm6, xmm5, i).map(|_| ())),
+    ];
+    // Only imm bits 0 and 4 are honored; include reserved bits set to confirm masking.
+    for (name, build) in variants {
+        for imm in [0x00u32, 0x01, 0x10, 0x11, 0xFF, 0x1E] {
+            let bytes = asm(|a| build(a, imm));
+            let lifted = lift(&bytes, 0x1000);
+            assert!(lifted.fully_supported, "{name} imm={imm:#x} should lift: {:?}", lifted.ops);
+            let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+            let mut rng = Rng(0x3000_C1AEu64.wrapping_add(name.len() as u64 * 71 + imm as u64));
+            for trial in 0..12 {
+                let mut xmm = [0u128; 16];
+                for lane in xmm.iter_mut() {
+                    *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+                }
+                compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn packed_cvt_width_ground_truth() {
     let pd = |a: f64, b: f64| (f64::to_bits(a) as u128) | ((f64::to_bits(b) as u128) << 64);
 

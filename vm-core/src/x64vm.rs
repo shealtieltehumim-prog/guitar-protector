@@ -397,6 +397,12 @@ pub const XMM_FHADDSUB_RM: u8 = 0x7D;
 pub const XMM_CVT_PACKED_RR: u8 = 0x7E;
 /// `XMM_CVT_PACKED_RM dst_xmm, addr_reg, kind` — same, src from memory.
 pub const XMM_CVT_PACKED_RM: u8 = 0x7F;
+/// `XMM_CLMUL_RR dst_xmm, src_xmm, imm` — carry-less multiply (PCLMULQDQ):
+/// imm bit 0 selects dst's qword, bit 4 selects src's qword; their carry-less
+/// product fills the 128-bit result.
+pub const XMM_CLMUL_RR: u8 = 0x80;
+/// `XMM_CLMUL_RM dst_xmm, addr_reg, imm` — same, src from memory.
+pub const XMM_CLMUL_RM: u8 = 0x81;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -574,6 +580,26 @@ fn fp_cvt_packed(s: u128, kind: u8) -> u128 {
         }
         _ => 0,
     }
+}
+
+/// Carry-less (GF(2)) product of two 64-bit values into a 128-bit result:
+/// XOR together `x << i` for every set bit `i` of `y`. Mirrored in vmguard-lift.
+fn clmul64(x: u64, y: u64) -> u128 {
+    let mut out = 0u128;
+    for i in 0..64u32 {
+        if (y >> i) & 1 != 0 {
+            out ^= (x as u128) << i;
+        }
+    }
+    out
+}
+
+/// PCLMULQDQ lane selection: imm bit 0 picks `a`'s qword, bit 4 picks `b`'s
+/// qword, then carry-less-multiply them. Mirrored in vmguard-lift.
+fn clmul_select(a: u128, b: u128, imm: u8) -> u128 {
+    let qa = (a >> (64 * (imm & 1) as u32)) as u64;
+    let qb = (b >> (64 * ((imm >> 4) & 1) as u32)) as u64;
+    clmul64(qa, qb)
 }
 
 /// Scalar FP → signed-integer conversion matching x86 CVT(T)SS/SD2SI,
@@ -1558,6 +1584,18 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(kind);
+    }
+    pub fn xmm_clmul_rr(&mut self, dst: u8, src: u8, imm: u8) {
+        self.u8(XMM_CLMUL_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(imm);
+    }
+    pub fn xmm_clmul_rm(&mut self, dst: u8, addr: Reg, imm: u8) {
+        self.u8(XMM_CLMUL_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(imm);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn xmm_cmp_rr(&mut self, cf: Reg, pf: Reg, zf: Reg, src1: u8, src2: u8, dbl: bool) {
@@ -2945,6 +2983,19 @@ impl Vm {
                     let addr = self.get(addr_reg)?;
                     let sv = self.load_mem128(addr, 16);
                     self.set_xmm(d, fp_cvt_packed(sv, kind));
+                }
+                XMM_CLMUL_RR => {
+                    let (d, s, imm) = (c.xmm()?, c.xmm()?, c.u8()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, clmul_select(a, b, imm));
+                }
+                XMM_CLMUL_RM => {
+                    let (d, addr_reg, imm) = (c.xmm()?, c.reg()?, c.u8()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, clmul_select(a, b, imm));
                 }
                 XMM_CMP_RR => {
                     let (cf, pf, zf) = (c.reg()?, c.reg()?, c.reg()?);
