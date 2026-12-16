@@ -772,6 +772,7 @@ pub enum Op {
     /// (2/4/8) lane, bit `i` of `imm` selects `src` (1) or `dst` (0). `src`
     /// is an XMM reg or m128.
     XmmBlendImm { lane_bytes: u8, imm: u8, dst: u8, src: XmmMem },
+    XmmBlendImm3 { lane_bytes: u8, imm: u8, dst: u8, src1: u8, src2: XmmMem },
     /// PBLENDVB/BLENDVPS/BLENDVPD — variable blend: per `lane_bytes` (1/4/8)
     /// lane, the high bit of the corresponding lane of the implicit mask
     /// register XMM0 selects `src` (1) or `dst` (0). `src` is an XMM reg or
@@ -1366,6 +1367,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Vpsignb | Vpsignw | Vpsignd => instr.op_register(0).is_xmm(),
         Vpmaddubsw | Vpmulhrsw => instr.op_register(0).is_xmm(),
         Pblendw | Blendps | Blendpd => true,
+        Vpblendw | Vblendps | Vblendpd => instr.op_register(0).is_xmm(),
         Pblendvb | Blendvps | Blendvpd => true,
         Roundps | Roundpd | Roundss | Roundsd => true,
         Dpps | Dppd => true,
@@ -2173,6 +2175,31 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             let imm = instr.immediate8();
             return Op::XmmBlendImm { lane_bytes, imm, dst, src };
+        }
+        Vpblendw | Vblendps | Vblendpd => {
+            // 3-operand + imm8: per lane, imm bit selects src2 (1) or src1 (0).
+            let lane_bytes = match instr.mnemonic() {
+                Vpblendw => 2u8,
+                Vblendps => 4,
+                _ => 8, // Vblendpd
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            let imm = instr.immediate8();
+            return Op::XmmBlendImm3 { lane_bytes, imm, dst, src1, src2 };
         }
         Pblendvb | Blendvps | Blendvpd => {
             // Mask is the implicit XMM0; iced decodes just dst + src.
@@ -3817,6 +3844,14 @@ impl Machine {
                     let d = self.xmm[*dst as usize];
                     let s = match src {
                         XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = blend_imm(d, s, *imm, *lane_bytes);
+                }
+                Op::XmmBlendImm3 { lane_bytes, imm, dst, src1, src2 } => {
+                    let d = self.xmm[*src1 as usize]; // imm bit 0 → src1
+                    let s = match src2 {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize], // imm bit 1 → src2
                         XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
                     };
                     self.xmm[*dst as usize] = blend_imm(d, s, *imm, *lane_bytes);

@@ -2651,6 +2651,22 @@ forms plus a `dst == src` case.
 **Counts.** vmguard-lift 30 · vmguard-compile 216 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 89 — VEX.128 immediate blends (3-operand + imm8)
+
+`Op::XmmBlendImm3 { lane_bytes, imm, dst, src1, src2 }` — VPBLENDW
+(word lanes), VBLENDPS (dword), VBLENDPD (qword): per lane, imm bit `i`
+selects src2 (1) or src1 (0). Lowered via the scratch XMM reusing the
+existing `xmm_blendimm_rr`/`_rm` builders (no new VM opcode); register
+and memory src2. 2 new pipeline tests (218 total):
+`vex_blendimm_ground_truth` (VPBLENDW 0xAA even-from-src1/odd-from-src2,
+VBLENDPD imm=2 with `dst == src2`) and a sweep of 5 aliasing shapes × 8
+immediates. The *variable*-mask blends (VPBLENDVB / VBLENDVPS / VBLENDVPD)
+are genuinely 4-operand (an explicit XMM mask register rather than the
+SSE form's implicit XMM0) and are deferred to their own increment.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 218 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

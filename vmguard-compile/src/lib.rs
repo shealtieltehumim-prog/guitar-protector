@@ -2080,6 +2080,18 @@ impl Compiler {
                     self.b.xmm_blendimm_rm(*dst, addr, *imm, *lane_bytes);
                 }
             },
+            Op::XmmBlendImm3 { lane_bytes, imm, dst, src1, src2 } => {
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_blendimm_rr(VEX_SCRATCH, *s, *imm, *lane_bytes),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_blendimm_rm(VEX_SCRATCH, addr, *imm, *lane_bytes);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmBlendVar { lane_bytes, dst, src } => match src {
                 // The mask is the implicit XMM0.
                 XmmMem::Xmm(s) => self.b.xmm_blendvar_rr(*dst, *s, 0, *lane_bytes),

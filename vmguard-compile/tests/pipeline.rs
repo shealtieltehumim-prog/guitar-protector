@@ -4713,6 +4713,63 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn vex_blendimm_ground_truth() {
+    // VPBLENDW xmm0, xmm1, xmm2, 0xAA: odd words from src2, even words from src1.
+    let b = asm(|a| a.vpblendw(xmm0, xmm1, xmm2, 0xAAu32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpblendw should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDEAD_BEEF_DEAD_BEEF_DEAD_BEEF_DEAD_BEEFu128; // overwritten
+    m.xmm[1] = 0x1111_1111_1111_1111_1111_1111_1111_1111u128; // src1 words all 0x1111
+    m.xmm[2] = 0x2222_2222_2222_2222_2222_2222_2222_2222u128; // src2 words all 0x2222
+    assert!(m.run(&l.ops));
+    assert_eq!(
+        m.xmm[0], 0x2222_1111_2222_1111_2222_1111_2222_1111u128,
+        "vpblendw 0xAA: even words src1, odd words src2"
+    );
+
+    // VBLENDPD xmm0, xmm1, xmm0, 2 (dst==src2): qword0 from src1, qword1 from src2.
+    let b = asm(|a| a.vblendpd(xmm0, xmm1, xmm0, 2u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0xAAAA_AAAA_AAAA_AAAA_1111_1111_1111_1111u128; // src1 qw0=0x11.., qw1=0xAA..
+    m.xmm[0] = 0xBBBB_BBBB_BBBB_BBBB_2222_2222_2222_2222u128; // src2(=dst)
+    assert!(m.run(&l.ops));
+    assert_eq!(
+        m.xmm[0], 0xBBBB_BBBB_BBBB_BBBB_1111_1111_1111_1111u128,
+        "vblendpd imm=2 dst==src2: qw0 from src1, qw1 from old-dst"
+    );
+}
+
+#[test]
+fn vex_blendimm_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler, u32) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vpblendw", |a, i| a.vpblendw(xmm0, xmm1, xmm2, i).map(|_| ())),
+        ("vpblendw_d_s1", |a, i| a.vpblendw(xmm0, xmm0, xmm1, i).map(|_| ())),
+        ("vblendps", |a, i| a.vblendps(xmm3, xmm4, xmm5, i).map(|_| ())),
+        ("vblendpd_d_s2", |a, i| a.vblendpd(xmm6, xmm7, xmm6, i & 3).map(|_| ())),
+        ("vblendps_same", |a, i| a.vblendps(xmm8, xmm8, xmm8, i & 0xF).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        for imm in [0x00u32, 0x01, 0x55, 0xAA, 0x0F, 0xF0, 0xFF, 0x3C] {
+            let bytes = asm(|a| build(a, imm));
+            let lifted = lift(&bytes, 0x1000);
+            assert!(lifted.fully_supported, "{name} imm={imm:#x} should lift: {:?}", lifted.ops);
+            let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+            let mut rng = Rng(0x3000_B1E4u64.wrapping_add(name.len() as u64 * 71 + imm as u64));
+            for trial in 0..12 {
+                let mut xmm = [0u128; 16];
+                for lane in xmm.iter_mut() {
+                    *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+                }
+                compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn vex_abs_movx_ground_truth() {
     // VPABSB xmm0, xmm1: absolute value per signed byte (|-128| stays 0x80).
     let b = asm(|a| a.vpabsb(xmm0, xmm1).map(|_| ()));
