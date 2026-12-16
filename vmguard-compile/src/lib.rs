@@ -28,7 +28,7 @@
 use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
 use vmguard_lift::{
-    AluKind, AluSrc, BitCountKind, BitTestKind, BlsKind, Cc, ExtSrc, FpArithKind, Gpr, Lifted, MaskKind,
+    AluKind, AluSrc, BitCountKind, BitTestKind, BlsKind, CarryOp, Cc, ExtSrc, FpArithKind, Gpr, Lifted, MaskKind,
     MemRef, MulKind, Op, Operand, RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind,
     StringKind, UnKind, Width, XmmBitKind, XmmLaneKind, XmmMem, XmmShiftCount,
 };
@@ -2619,6 +2619,20 @@ impl Compiler {
                 let ext = self.extend(val, sw, true);
                 self.write_gpr(Gpr { idx: RAX, width: *dst_width }, *dst_width, ext);
             }
+            Op::CarryFlag { op } => match op {
+                CarryOp::Set => {
+                    let one = self.one;
+                    self.b.mov(CF, one);
+                }
+                CarryOp::Clear => {
+                    let zero = self.zero;
+                    self.b.mov(CF, zero);
+                }
+                CarryOp::Complement => {
+                    let one = self.one;
+                    self.b.xor(CF, CF, one);
+                }
+            },
             Op::Lahf => return Err(CompileError::Unsupported("LAHF".into())),
             Op::Unsupported(m) => return Err(CompileError::Unsupported(m.clone())),
         }

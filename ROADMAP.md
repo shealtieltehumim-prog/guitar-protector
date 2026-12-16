@@ -2882,6 +2882,20 @@ over d/q/w loads and stores against random GPRs, flags and seeded memory.
 **Counts.** vmguard-lift 30 · vmguard-compile 267 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 115 — STC / CLC / CMC (carry-flag ops)
+
+`Op::CarryFlag { op: CarryOp }` — the three direct carry-flag
+instructions: `Set` → CF=1, `Clear` → CF=0, `Complement` → CF=!CF, with
+no other flag affected. No operands, **no new VM opcode**: the compiler
+emits `mov CF, 1` / `mov CF, 0` / `xor CF, CF, 1` over the existing flag
+register. 1 new pipeline test (268 total): `carry_flag_ops` asserts the
+exact CF outcome for each (and that CMC leaves OF/SF untouched), then
+runs a 3-case `run_case` differential across random six-flag states so
+the complement path is checked for both input polarities.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 268 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

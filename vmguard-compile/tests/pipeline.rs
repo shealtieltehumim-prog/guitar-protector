@@ -892,6 +892,44 @@ fn movbe_pipeline() {
 }
 
 #[test]
+fn carry_flag_ops() {
+    // STC → CF=1, CLC → CF=0, CMC → CF=!CF; no other flag touched.
+    let stc = asm(|a| a.stc());
+    let l = lift(&stc, 0x1000);
+    assert!(l.fully_supported, "stc should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.cf = false;
+    assert!(m.run(&l.ops));
+    assert!(m.cf, "stc sets CF");
+
+    let clc = asm(|a| a.clc());
+    let l = lift(&clc, 0x1000);
+    let mut m = Machine::new();
+    m.cf = true;
+    assert!(m.run(&l.ops));
+    assert!(!m.cf, "clc clears CF");
+
+    let cmc = asm(|a| a.cmc());
+    let l = lift(&cmc, 0x1000);
+    let mut m = Machine::new();
+    m.cf = true;
+    m.of = true;
+    m.sf = true;
+    assert!(m.run(&l.ops));
+    assert!(!m.cf && m.of && m.sf, "cmc complements CF, leaves others");
+
+    // Differential across random flag states (run_case seeds all six flags).
+    let cases = vec![
+        reg("stc", asm(|a| a.stc())),
+        reg("clc", asm(|a| a.clc())),
+        reg("cmc", asm(|a| a.cmc())),
+    ];
+    for c in &cases {
+        run_case(c, 64, 0x0CF0_9A7 ^ c.name.len() as u64);
+    }
+}
+
+#[test]
 fn shifts_cl() {
     // CL-count shifts: run_case's random RCX exercises counts 0, 1 and >1.
     // Compared against Machine on all six flags (AF unchanged on both).

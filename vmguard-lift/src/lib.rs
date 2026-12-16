@@ -388,6 +388,14 @@ pub enum Rm {
     Mem(MemRef),
 }
 
+/// Direct carry-flag manipulation: STC / CLC / CMC. Affects only CF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarryOp {
+    Set,
+    Clear,
+    Complement,
+}
+
 /// An ALU source operand that may additionally be memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AluSrc {
@@ -512,6 +520,8 @@ pub enum Op {
     /// accumulator is loaded with `dst` (and `dst` is written back unchanged).
     /// `dst` is an r/m, `src` a register of the same width.
     Cmpxchg { dst: Rm, src: Gpr, width: Width },
+    /// STC/CLC/CMC — set, clear, or complement CF. No other flags affected.
+    CarryFlag { op: CarryOp },
     /// Load SF/ZF/AF/PF/CF into AH (bit 1 reads 1), matching `lahf`.
     Lahf,
     /// Unconditional near jump to another op (by index into the op list).
@@ -3490,6 +3500,9 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Cbw => Op::SignExtendAx { dst_width: Width::W16 },
         Mnemonic::Cwde => Op::SignExtendAx { dst_width: Width::W32 },
         Mnemonic::Cdqe => Op::SignExtendAx { dst_width: Width::W64 },
+        Mnemonic::Stc => Op::CarryFlag { op: CarryOp::Set },
+        Mnemonic::Clc => Op::CarryFlag { op: CarryOp::Clear },
+        Mnemonic::Cmc => Op::CarryFlag { op: CarryOp::Complement },
         Mnemonic::Lahf => Op::Lahf,
         Mnemonic::Pause => Op::Pause,
         Mnemonic::Cpuid => Op::Cpuid,
@@ -4977,6 +4990,11 @@ impl Machine {
                     } & dst_width.mask();
                     self.write(Gpr { idx: RAX, width: *dst_width }, extended);
                 }
+                Op::CarryFlag { op } => match op {
+                    CarryOp::Set => self.cf = true,
+                    CarryOp::Clear => self.cf = false,
+                    CarryOp::Complement => self.cf = !self.cf,
+                },
                 Op::Lahf => {
                     let byte = (self.sf as u64) << 7
                         | (self.zf as u64) << 6
