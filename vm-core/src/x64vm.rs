@@ -538,6 +538,10 @@ pub const XMM_FCMP_RM: u8 = 0xAB;
 /// signed `wbytes`-wide value; the addressed byte is `[addr] + floor(idx/8)`
 /// and the bit is `idx mod 8`. `kind`: 0=BT, 1=BTS, 2=BTR, 3=BTC. CF ← old bit.
 pub const BT_MEM_REG: u8 = 0xAC;
+/// `MASKMOVDQU data_xmm, mask_xmm, rdi_reg` — byte-granular masked store of
+/// `data` to `[rdi]`: byte `i` is written iff the MSB of `mask` byte `i` is
+/// set; unselected bytes are left unchanged.
+pub const MASKMOVDQU: u8 = 0xAD;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2499,6 +2503,12 @@ impl Builder {
         self.u8(kind);
         self.r(cf);
     }
+    pub fn maskmovdqu(&mut self, data: u8, mask: u8, rdi: Reg) {
+        self.u8(MASKMOVDQU);
+        self.u8(data);
+        self.u8(mask);
+        self.r(rdi);
+    }
     pub fn xmm_bit_rr(&mut self, dst: u8, src: u8, kind: u8) {
         self.u8(XMM_BIT_RR);
         self.u8(dst);
@@ -4284,6 +4294,18 @@ impl Vm {
                     };
                     if let Some(nv) = newval {
                         self.store_mem(byte_addr, MemWidth::B1, nv);
+                    }
+                }
+                MASKMOVDQU => {
+                    let (data_x, mask_x, rdi) = (c.xmm()?, c.xmm()?, c.reg()?);
+                    let base = self.get(rdi)?;
+                    let d = self.get_xmm(data_x);
+                    let mk = self.get_xmm(mask_x);
+                    for i in 0..16u64 {
+                        if (mk >> (8 * i + 7)) & 1 != 0 {
+                            let byte = ((d >> (8 * i)) & 0xFF) as u64;
+                            self.store_mem(base.wrapping_add(i), MemWidth::B1, byte);
+                        }
                     }
                 }
                 XMM_BIT_RR => {

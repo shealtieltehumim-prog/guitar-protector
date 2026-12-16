@@ -730,6 +730,10 @@ pub enum Op {
     /// UNORD/NEQ/NLT/NLE/ORD). `double` picks f64 lanes; `scalar` compares only
     /// the low lane and preserves `dst`'s upper bits (CMPSS/CMPSD).
     XmmFpCmp { dst: u8, src: XmmMem, imm: u8, double: bool, scalar: bool },
+    /// MASKMOVDQU — byte-granular masked store of `data` to `[RDI]`: byte `i` is
+    /// written iff the MSB of `mask` byte `i` is set; unselected bytes are left
+    /// unchanged. No flags.
+    MaskMovDqu { data: u8, mask: u8 },
     /// 128-bit packed bitwise logic: PXOR/PAND/POR/PANDN and the float-typed
     /// aliases XORPS/XORPD/ANDPS/ANDPD/ORPS/ORPD/ANDNPS/ANDNPD. Operates on
     /// the whole 128-bit register: `dst = dst OP src`. `src` is an XMM reg or
@@ -1889,6 +1893,8 @@ fn is_sse(instr: &Instruction) -> bool {
         // instruction; the SSE form is the 3-operand (xmm, xmm/m, imm8) one.
         Cmpps | Cmppd | Cmpss => true,
         Cmpsd => instr.op_count() == 3,
+        // op0 is the implicit [rDI] memory; the two XMM regs are op1/op2.
+        Maskmovdqu => instr.op_register(1).is_xmm() && instr.op_register(2).is_xmm(),
         Pxor | Pand | Por | Pandn => true,
         Xorps | Xorpd | Andps | Andpd | Orps | Orpd | Andnps | Andnpd => true,
         // VEX.128 three-operand bitwise (dst must be XMM; 256-bit YMM unsupported).
@@ -2231,6 +2237,18 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmFpCmp { dst, src, imm: instr.immediate8(), double, scalar };
+        }
+        Maskmovdqu => {
+            // op0 is the implicit [rDI] destination; op1 = data, op2 = mask.
+            let data = match xmm_idx(instr.op_register(1)) {
+                Some(d) => d,
+                None => return unsupported(instr),
+            };
+            let mask = match xmm_idx(instr.op_register(2)) {
+                Some(m) => m,
+                None => return unsupported(instr),
+            };
+            return Op::MaskMovDqu { data, mask };
         }
         Pxor | Pand | Por | Pandn | Xorps | Xorpd | Andps | Andpd | Orps | Orpd | Andnps
         | Andnpd => {
@@ -4964,6 +4982,17 @@ impl Machine {
                         XmmMem::Mem(m) => self.load_n(self.ea(m), nbytes),
                     };
                     self.xmm[*dst as usize] = fp_cmp_mask(a, b, *imm, *double, *scalar);
+                }
+                Op::MaskMovDqu { data, mask } => {
+                    let base = self.gpr[RDI as usize];
+                    let d = self.xmm[*data as usize];
+                    let mk = self.xmm[*mask as usize];
+                    for i in 0..16u64 {
+                        if (mk >> (8 * i + 7)) & 1 != 0 {
+                            let byte = (d >> (8 * i)) & 0xFF;
+                            self.store_n(base.wrapping_add(i), 1, byte);
+                        }
+                    }
                 }
                 Op::XmmBitwise { kind, dst, src } => {
                     let a = self.xmm[*dst as usize];

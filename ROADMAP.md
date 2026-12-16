@@ -3463,6 +3463,26 @@ the lift-scan: MASKMOVDQU.
 **Counts.** vmguard-lift 32 · vmguard-compile 297 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 141 — MASKMOVDQU (per-byte masked store)
+
+The SSE2 non-temporal masked store: `[RDI+i] ← data[i]` for each byte whose
+`mask[i]` has its MSB set, the rest left unchanged. (iced models the implicit
+`[rDI]` as op0, with the two XMM regs as op1/op2 — the lifter reads them
+accordingly.) `Op::MaskMovDqu { data, mask }` compiles to one new VM opcode
+`MASKMOVDQU` (0xAD) whose dispatch does the 16 conditional byte stores
+natively, mirrored by the reference `Machine`. Semantics were confirmed
+bit-for-bit against `_mm_maskmoveu_si128` over 20 000 random cases before
+porting. 1 new pipeline test (298 total): `maskmovdqu` pins a ground-truth
+KAT (bytes 0x10..0x1F, even lanes selected, over a 0xEE-filled destination)
+and a 200-trial random differential (random data/mask into a seeded region at
+RDI).
+
+With this the entire empirical lift-scan list is cleared. Remaining deferred:
+256-bit YMM (Windows-CI Ctx transfer).
+
+**Counts.** vmguard-lift 32 · vmguard-compile 298 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

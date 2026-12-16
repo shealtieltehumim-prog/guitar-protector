@@ -3041,6 +3041,11 @@ impl Compiler {
                     self.b.and(flag, t, one);
                 }
             }
+            Op::MaskMovDqu { data, mask } => {
+                // Byte-granular masked store to [RDI]; done natively in the VM op.
+                let rdi = self.gpr[RDI as usize];
+                self.b.maskmovdqu(*data, *mask, rdi);
+            }
             Op::Xlat => {
                 // AL = [RBX + (RAX & 0xFF)]; upper RAX bits preserved.
                 let rax = self.gpr[RAX as usize];

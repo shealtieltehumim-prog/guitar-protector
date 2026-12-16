@@ -679,6 +679,58 @@ fn pushfq_popfq() {
 }
 
 #[test]
+fn maskmovdqu() {
+    // Byte-granular masked store of xmm1 to [rdi], selected by the MSB of each
+    // byte of xmm2. Semantics confirmed bit-for-bit against _mm_maskmoveu_si128.
+    let l = lift(&asm(|a| a.maskmovdqu(xmm1, xmm2)), 0x1000);
+    assert!(l.fully_supported, "maskmovdqu should lift: {:?}", l.ops);
+
+    // Ground-truth: write bytes 0x10..0x1F, mask selects even byte indices
+    // (0x80 in those lanes); the destination starts all 0xEE.
+    let mut data = 0u128;
+    let mut mask = 0u128;
+    for i in 0..16u128 {
+        data |= (0x10 + i) << (8 * i);
+        if i.is_multiple_of(2) {
+            mask |= 0x80u128 << (8 * i);
+        }
+    }
+    let mut m = Machine::new();
+    m.gpr[7] = MEM_BASE; // rdi
+    m.xmm[1] = data;
+    m.xmm[2] = mask;
+    m.seed_mem(MEM_BASE, &[0xEE; 16]);
+    assert!(m.run(&l.ops));
+    for i in 0..16u64 {
+        let got = mem_read(&m, MEM_BASE + i, 1) as u8;
+        let want = if i.is_multiple_of(2) { (0x10 + i) as u8 } else { 0xEE };
+        assert_eq!(got, want, "maskmovdqu byte {i}");
+    }
+
+    // Differential: random data/mask xmm into a seeded region at rdi.
+    let prog = compile(&l).unwrap();
+    let mut rng = Rng(0x3A5C_0001);
+    for trial in 0..200 {
+        let mut xmm = [0u128; 16];
+        let mut d = 0u128;
+        let mut mk = 0u128;
+        for i in 0..16u128 {
+            d |= ((rng.next() & 0xFF) as u128) << (8 * i);
+            mk |= ((rng.next() & 0xFF) as u128) << (8 * i);
+        }
+        xmm[1] = d;
+        xmm[2] = mk;
+        let mut gpr = [0u64; 16];
+        gpr[7] = MEM_BASE + 64; // rdi into the seeded buffer
+        let mut seed = [0u8; MEM_LEN];
+        for b in seed.iter_mut() {
+            *b = rng.next() as u8;
+        }
+        compare_once_xmm("maskmovdqu", trial, &l, &prog, gpr, [false; 6], xmm, Some(&seed));
+    }
+}
+
+#[test]
 fn xlatb() {
     // AL = [RBX + AL]. run_case sets rbx into the seeded buffer and randomises
     // AL via rax; both layers read the same byte so the compare holds.
