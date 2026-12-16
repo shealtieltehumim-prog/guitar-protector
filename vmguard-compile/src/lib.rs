@@ -2097,6 +2097,26 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmShift3 { kind, dst, src1, count, lane_bytes } => {
+                // 3-operand: data from src1, count from the third operand. The count
+                // register (0..15) never collides with the scratch (16).
+                let k = match kind {
+                    ShiftKind::Shl => 0,
+                    ShiftKind::Shr => 1,
+                    ShiftKind::Sar => 2,
+                };
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match count {
+                    XmmShiftCount::Imm(i) => self.b.xmm_pshift_imm(VEX_SCRATCH, k, *lane_bytes, *i),
+                    XmmShiftCount::Xmm(s) => self.b.xmm_pshift_rr(VEX_SCRATCH, *s, k, *lane_bytes),
+                    XmmShiftCount::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pshift_rm(VEX_SCRATCH, addr, k, *lane_bytes);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::SignExtendAx { dst_width } => {
                 let sw = match dst_width {
                     Width::W16 => Width::W8,

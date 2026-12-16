@@ -642,6 +642,7 @@ pub enum Op {
     /// (arithmetic). `kind` reuses `ShiftKind` (Shl/Shr/Sar). PSRA has no
     /// 64-bit lane form in SSE2.
     XmmShift { kind: ShiftKind, dst: u8, count: XmmShiftCount, lane_bytes: u8 },
+    XmmShift3 { kind: ShiftKind, dst: u8, src1: u8, count: XmmShiftCount, lane_bytes: u8 },
     /// MOVD/MOVQ, GPR/mem → XMM: `dst` low `width` (4 or 8) bytes = `src`,
     /// with the rest of the 128-bit register zeroed. `src` is a GPR or memory.
     MovToXmm { dst: u8, src: Rm, width: u8 },
@@ -1350,6 +1351,9 @@ fn is_sse(instr: &Instruction) -> bool {
         Dpps | Dppd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
+        Vpsllw | Vpslld | Vpsllq | Vpsrlw | Vpsrld | Vpsrlq | Vpsraw | Vpsrad => {
+            instr.op_register(0).is_xmm()
+        }
         Movd | Movq => true,
         Movlhps | Movhlps => true,
         Pshufd | Shufps | Shufpd => true,
@@ -2146,6 +2150,43 @@ fn lift_sse(instr: &Instruction) -> Op {
                 _ => return unsupported(instr),
             };
             return Op::XmmShift { kind, dst, count, lane_bytes };
+        }
+        Vpsllw | Vpslld | Vpsllq | Vpsrlw | Vpsrld | Vpsrlq | Vpsraw | Vpsrad => {
+            // 3-operand: op0=dst, op1=src1 (data), op2=count (imm8 / xmm / m128).
+            let kind = match instr.mnemonic() {
+                Vpsllw | Vpslld | Vpsllq => ShiftKind::Shl,
+                Vpsrlw | Vpsrld | Vpsrlq => ShiftKind::Shr,
+                _ => ShiftKind::Sar, // Vpsraw | Vpsrad
+            };
+            let lane_bytes = match instr.mnemonic() {
+                Vpsllw | Vpsrlw | Vpsraw => 2,
+                Vpslld | Vpsrld | Vpsrad => 4,
+                _ => 8, // Vpsllq | Vpsrlq
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let count = match instr.op_kind(2) {
+                OpKind::Immediate8 => XmmShiftCount::Imm(instr.immediate8()),
+                OpKind::Register => match xmm_idx(instr.op_register(2)) {
+                    Some(x) => XmmShiftCount::Xmm(x),
+                    None => return unsupported(instr),
+                },
+                OpKind::Memory => match mem_ref(instr) {
+                    Some(m) => XmmShiftCount::Mem(m),
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            return Op::XmmShift3 { kind, dst, src1, count, lane_bytes };
         }
         Movd | Movq => {
             let width = if instr.mnemonic() == Movq { 8 } else { 4 };
@@ -3645,6 +3686,15 @@ impl Machine {
                         XmmShiftCount::Mem(m) => self.load_n(self.ea(m), 8) as u64,
                     };
                     let a = self.xmm[*dst as usize];
+                    self.xmm[*dst as usize] = packed_shift(a, *kind, cnt, *lane_bytes);
+                }
+                Op::XmmShift3 { kind, dst, src1, count, lane_bytes } => {
+                    let cnt: u64 = match count {
+                        XmmShiftCount::Imm(i) => *i as u64,
+                        XmmShiftCount::Xmm(s) => (self.xmm[*s as usize] & u64::MAX as u128) as u64,
+                        XmmShiftCount::Mem(m) => self.load_n(self.ea(m), 8) as u64,
+                    };
+                    let a = self.xmm[*src1 as usize];
                     self.xmm[*dst as usize] = packed_shift(a, *kind, cnt, *lane_bytes);
                 }
                 Op::MovToXmm { dst, src, width } => {

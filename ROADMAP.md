@@ -2540,6 +2540,26 @@ aliasing shapes × 8 immediates (0x00/1B/4E/D8/E4/FF/39/93).
 **Counts.** vmguard-lift 30 · vmguard-compile 204 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 83 — VEX.128 packed shifts (3-operand)
+
+`Op::XmmShift3 { kind, dst, src1, count, lane_bytes }` —
+VPSLLW/D/Q, VPSRLW/D/Q, VPSRAW/D, three-operand: the shift *data* comes
+from src1 (op1), the *count* from op2 (imm8, an XMM whose low 64 bits
+hold the amount, or m128). Lowered via the scratch XMM reusing the
+existing `xmm_pshift_imm`/`_rr`/`_rm` builders (no new VM opcode); the
+count register (0..15) never collides with the scratch (16), so a
+`dst == count` alias is exact because the count is read during the
+shift, before dst is written. 2 new pipeline tests (206 total):
+`vex_pshift_ground_truth` (VPSLLD imm=4 per-dword incl. carry-out,
+VPSRAW variable count with `dst == count`, arithmetic sign fill) and a
+two-part sweep — imm forms over all 8 mnemonics × 6 amounts (0, small,
+width-1, exactly width, 255) and variable-count forms with the count
+register seeded small so shifts land in range as well as past the lane
+width.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 206 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

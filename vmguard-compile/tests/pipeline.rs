@@ -4713,6 +4713,96 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn vex_pshift_ground_truth() {
+    // VPSLLD xmm0, xmm1, 4 (imm, distinct): logical shift-left dwords of src1 by 4.
+    let b = asm(|a| a.vpslld(xmm0, xmm1, 4u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpslld imm should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDEAD_BEEF_DEAD_BEEF_DEAD_BEEF_DEAD_BEEFu128; // overwritten
+    m.xmm[1] = 0x0000_000F_FFFF_FFFF_1000_0000_0000_0001u128; // dwords 1,0x10000000,0xFFFFFFFF,0xF
+    assert!(m.run(&l.ops));
+    // <<4: 1→0x10 ; 0x10000000→0 (carry out) ; 0xFFFFFFFF→0xFFFFFFF0 ; 0xF→0xF0
+    assert_eq!(
+        m.xmm[0], 0x0000_00F0_FFFF_FFF0_0000_0000_0000_0010u128,
+        "vpslld imm=4 per-dword"
+    );
+
+    // VPSRAW xmm0, xmm1, xmm0 (variable count, dst==count): arithmetic >> words by 2.
+    let b = asm(|a| a.vpsraw(xmm0, xmm1, xmm0).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_0002u128; // count = 2 (low 64)
+    m.xmm[1] = 0x0000_0000_0000_0000_FFFE_0004_7FFF_8000u128; // words -2,4,32767,-32768
+    assert!(m.run(&l.ops));
+    // >>2 arith: 0x8000(-32768)→0xE000 ; 0x7FFF→0x1FFF ; 4→1 ; 0xFFFE(-2)→0xFFFF
+    assert_eq!(
+        m.xmm[0], 0x0000_0000_0000_0000_FFFF_0001_1FFF_E000u128,
+        "vpsraw var count=2 dst==count"
+    );
+}
+
+#[test]
+fn vex_pshift_pipeline_agreement() {
+    // imm forms: random data, deterministic shift amounts incl. 0, small, >= lane width.
+    type ImmBuild = fn(&mut CodeAssembler, u32) -> Result<(), IcedError>;
+    let imm_variants: &[(&str, ImmBuild, u8)] = &[
+        ("vpsllw_i", |a, i| a.vpsllw(xmm0, xmm1, i).map(|_| ()), 2),
+        ("vpsrlw_i", |a, i| a.vpsrlw(xmm2, xmm3, i).map(|_| ()), 2),
+        ("vpsraw_i", |a, i| a.vpsraw(xmm4, xmm5, i).map(|_| ()), 2),
+        ("vpslld_i", |a, i| a.vpslld(xmm0, xmm0, i).map(|_| ()), 4),
+        ("vpsrld_i", |a, i| a.vpsrld(xmm6, xmm7, i).map(|_| ()), 4),
+        ("vpsrad_i", |a, i| a.vpsrad(xmm8, xmm9, i).map(|_| ()), 4),
+        ("vpsllq_i", |a, i| a.vpsllq(xmm10, xmm11, i).map(|_| ()), 8),
+        ("vpsrlq_i", |a, i| a.vpsrlq(xmm12, xmm13, i).map(|_| ()), 8),
+    ];
+    for (name, build, lb) in imm_variants {
+        for imm in [0u32, 1, 3, (*lb as u32) * 8 - 1, (*lb as u32) * 8, 255] {
+            let bytes = asm(|a| build(a, imm));
+            let lifted = lift(&bytes, 0x1000);
+            assert!(lifted.fully_supported, "{name} imm={imm} should lift: {:?}", lifted.ops);
+            let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+            let mut rng = Rng(0x3000_5417u64.wrapping_add(name.len() as u64 * 71 + imm as u64));
+            for trial in 0..12 {
+                let mut xmm = [0u128; 16];
+                for lane in xmm.iter_mut() {
+                    *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+                }
+                compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+            }
+        }
+    }
+
+    // Variable (register) count forms: random data, count register seeded small.
+    type RegBuild = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    // (name, build, count_register_index)
+    let reg_variants: &[(&str, RegBuild, usize)] = &[
+        ("vpsllw_r", |a| a.vpsllw(xmm0, xmm1, xmm2).map(|_| ()), 2),
+        ("vpsrld_r", |a| a.vpsrld(xmm3, xmm4, xmm5).map(|_| ()), 5),
+        ("vpsraw_r_d_cnt", |a| a.vpsraw(xmm0, xmm1, xmm0).map(|_| ()), 0),
+        ("vpsrlq_r", |a| a.vpsrlq(xmm6, xmm7, xmm8).map(|_| ()), 8),
+    ];
+    for (name, build, cnt_idx) in reg_variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_5499u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..24 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            // Seed the count register's low 64 bits to a small value (0..=17), with the
+            // rest random, so the shift is often in-range; large counts still occur.
+            let small = (rng.next() % 18) as u128;
+            xmm[*cnt_idx] = (xmm[*cnt_idx] & !(u64::MAX as u128)) | small;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_shufp_ground_truth() {
     // VSHUFPS xmm0, xmm1, xmm2, 0xD8: dwords 0,1 from src1; dwords 2,3 from src2.
     // imm=0b11_01_10_00 → [src1.d0, src1.d2, src2.d1, src2.d3].
