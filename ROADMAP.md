@@ -2486,6 +2486,24 @@ high-from-src2 ordering, and VPACKUSWB with `dst == src2`) and a
 **Counts.** vmguard-lift 30 · vmguard-compile 198 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 80 — VEX.128 unpack / interleave (3-operand)
+
+`Op::XmmUnpack3 { high, dst, src1, src2, lane_bytes }` — the full VEX
+unpack family: VPUNPCKL/H{BW,WD,DQ,QDQ} (integer) and
+VUNPCKL/HPS/PD (FP), three-operand lane interleave of two sources at
+1/2/4/8-byte granularity, low or high half. Lowered via the scratch XMM
+reusing the existing `xmm_unpck` builder (no new VM opcode); register
+src2 only, matching the SSE form. Like PACK, unpack is
+**non-commutative** (even lanes from src1, odd from src2), and the
+scratch pattern preserves that and the `dst == src2` alias. 2 new
+pipeline tests (200 total): `vex_unpack_ground_truth` (full-result
+VPUNPCKLDQ dword interleave, and VPUNPCKHQDQ with `dst == src2`) and a
+7-variant sweep across all four lane widths, both halves, FP forms, and
+every aliasing shape.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 200 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

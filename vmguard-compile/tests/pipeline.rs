@@ -4713,6 +4713,66 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn vex_unpack_ground_truth() {
+    // VPUNPCKLDQ xmm0, xmm1, xmm2 (distinct): interleave low dwords —
+    // result dwords = [src1.d0, src2.d0, src1.d1, src2.d1].
+    let b = asm(|a| a.vpunpckldq(xmm0, xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpunpckldq should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128; // overwritten
+    m.xmm[1] = 0x0000_0003_0000_0002_0000_0001_0000_0000u128; // dwords 0,1,2,3
+    m.xmm[2] = 0x0000_0013_0000_0012_0000_0011_0000_0010u128; // dwords 10,11,12,13
+    assert!(m.run(&l.ops));
+    // [d0=0, s0=0x10, d1=1, s1=0x11]
+    assert_eq!(
+        m.xmm[0], 0x0000_0011_0000_0001_0000_0010_0000_0000u128,
+        "vpunpckldq interleave low dwords of src1,src2"
+    );
+
+    // VPUNPCKHQDQ xmm0, xmm1, xmm0 (dst==src2): high qwords —
+    // result = [src1.qw1, src2.qw1]; src2 is the OLD dst.
+    let b = asm(|a| a.vpunpckhqdq(xmm0, xmm1, xmm0).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0xAAAA_AAAA_AAAA_AAAA_0000_0000_0000_0000u128; // src1 qw1 = 0xAAAA..
+    m.xmm[0] = 0xBBBB_BBBB_BBBB_BBBB_1111_1111_1111_1111u128; // src2 qw1 = 0xBBBB..
+    assert!(m.run(&l.ops));
+    assert_eq!(
+        m.xmm[0], 0xBBBB_BBBB_BBBB_BBBB_AAAA_AAAA_AAAA_AAAAu128,
+        "vpunpckhqdq dst==src2: qw0 from src1.qw1, qw1 from old-dst.qw1"
+    );
+}
+
+#[test]
+fn vex_unpack_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vpunpcklbw", |a| a.vpunpcklbw(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vpunpckhwd_d_s1", |a| a.vpunpckhwd(xmm0, xmm0, xmm1).map(|_| ())),
+        ("vpunpckldq", |a| a.vpunpckldq(xmm3, xmm4, xmm5).map(|_| ())),
+        ("vpunpckhqdq_d_s2", |a| a.vpunpckhqdq(xmm6, xmm7, xmm6).map(|_| ())),
+        ("vunpcklps", |a| a.vunpcklps(xmm8, xmm9, xmm10).map(|_| ())),
+        ("vunpckhpd", |a| a.vunpckhpd(xmm11, xmm12, xmm13).map(|_| ())),
+        ("vpunpcklbw_same", |a| a.vpunpcklbw(xmm0, xmm0, xmm0).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0A14u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..40 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_pack_ground_truth() {
     // VPACKSSWB xmm0, xmm1, xmm2 (distinct): non-commutative — result low 8 bytes
     // come from src1's 8 words, high 8 bytes from src2's 8 words (signed sat to i8).

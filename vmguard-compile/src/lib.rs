@@ -2034,6 +2034,13 @@ impl Compiler {
             Op::XmmUnpack { high, dst, src, lane_bytes } => {
                 self.b.xmm_unpck(*dst, *src, *high, *lane_bytes)
             }
+            Op::XmmUnpack3 { high, dst, src1, src2, lane_bytes } => {
+                // Non-commutative interleave: low lanes from src1, high from src2.
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                self.b.xmm_unpck(VEX_SCRATCH, *src2, *high, *lane_bytes);
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmLaneMove { kind, dst, src } => {
                 let k = match kind {
                     XmmLaneKind::MovqZx => 0,

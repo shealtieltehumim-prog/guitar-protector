@@ -663,6 +663,7 @@ pub enum Op {
     /// `lane_bytes` ∈ {1,2,4,8}. Result lane `2i` ← dst lane, `2i+1` ← src
     /// lane. `src` is an XMM register.
     XmmUnpack { high: bool, dst: u8, src: u8, lane_bytes: u8 },
+    XmmUnpack3 { high: bool, dst: u8, src1: u8, src2: u8, lane_bytes: u8 },
     /// 64-bit lane move: MOVQ (zero-extend), MOVLHPS, MOVHLPS. `src` is an XMM
     /// register (and, for `MovqZx`, possibly m64).
     XmmLaneMove { kind: XmmLaneKind, dst: u8, src: XmmMem },
@@ -1350,6 +1351,9 @@ fn is_sse(instr: &Instruction) -> bool {
         Vpshufd => instr.op_register(0).is_xmm(),
         Punpcklbw | Punpcklwd | Punpckldq | Punpcklqdq => true,
         Punpckhbw | Punpckhwd | Punpckhdq | Punpckhqdq => true,
+        Vpunpcklbw | Vpunpcklwd | Vpunpckldq | Vpunpcklqdq => instr.op_register(0).is_xmm(),
+        Vpunpckhbw | Vpunpckhwd | Vpunpckhdq | Vpunpckhqdq => instr.op_register(0).is_xmm(),
+        Vunpcklps | Vunpckhps | Vunpcklpd | Vunpckhpd => instr.op_register(0).is_xmm(),
         Unpcklps | Unpckhps | Unpcklpd | Unpckhpd => true,
         Movsd => instr.op_register(0).is_xmm() || instr.op_register(1).is_xmm(),
         _ => false,
@@ -2259,6 +2263,38 @@ fn lift_sse(instr: &Instruction) -> Op {
                 _ => return unsupported(instr),
             };
             return Op::XmmUnpack { high, dst, src, lane_bytes };
+        }
+        Vpunpcklbw | Vpunpcklwd | Vpunpckldq | Vpunpcklqdq | Vpunpckhbw | Vpunpckhwd
+        | Vpunpckhdq | Vpunpckhqdq | Vunpcklps | Vunpckhps | Vunpcklpd | Vunpckhpd => {
+            let high = matches!(
+                instr.mnemonic(),
+                Vpunpckhbw | Vpunpckhwd | Vpunpckhdq | Vpunpckhqdq | Vunpckhps | Vunpckhpd
+            );
+            let lane_bytes = match instr.mnemonic() {
+                Vpunpcklbw | Vpunpckhbw => 1,
+                Vpunpcklwd | Vpunpckhwd => 2,
+                Vpunpckldq | Vpunpckhdq | Vunpcklps | Vunpckhps => 4,
+                _ => 8, // Vpunpcklqdq | Vpunpckhqdq | Vunpcklpd | Vunpckhpd
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match instr.op_kind(2) {
+                OpKind::Register => match xmm_idx(instr.op_register(2)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            return Op::XmmUnpack3 { high, dst, src1, src2, lane_bytes };
         }
         _ => {}
     }
@@ -3559,6 +3595,11 @@ impl Machine {
                 Op::XmmUnpack { high, dst, src, lane_bytes } => {
                     let d = self.xmm[*dst as usize];
                     let s = self.xmm[*src as usize];
+                    self.xmm[*dst as usize] = unpack_lanes(d, s, *high, *lane_bytes);
+                }
+                Op::XmmUnpack3 { high, dst, src1, src2, lane_bytes } => {
+                    let d = self.xmm[*src1 as usize];
+                    let s = self.xmm[*src2 as usize];
                     self.xmm[*dst as usize] = unpack_lanes(d, s, *high, *lane_bytes);
                 }
                 Op::XmmLaneMove { kind, dst, src } => {
