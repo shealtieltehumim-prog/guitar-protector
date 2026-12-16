@@ -4713,6 +4713,46 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn nontemporal_move_aliases() {
+    // LDDQU / MOVNTDQA are 128-bit loads; MOVNTDQ/PS/PD are 128-bit stores — all
+    // architecturally identical to the ordinary aligned/unaligned moves. VLDDQU
+    // and the VMOVNT* VEX forms share the semantics. Each verified through the
+    // same memory differential harness as movaps_load_store.
+    type B = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let loads: &[(&str, B)] = &[
+        ("lddqu", |a| a.lddqu(xmm0, xmmword_ptr(rax)).map(|_| ())),
+        ("movntdqa", |a| a.movntdqa(xmm0, xmmword_ptr(rax)).map(|_| ())),
+        ("vlddqu", |a| a.vlddqu(xmm0, xmmword_ptr(rax)).map(|_| ())),
+        ("vmovntdqa", |a| a.vmovntdqa(xmm0, xmmword_ptr(rax)).map(|_| ())),
+    ];
+    let stores: &[(&str, B)] = &[
+        ("movntdq", |a| a.movntdq(xmmword_ptr(rax), xmm0).map(|_| ())),
+        ("movntps", |a| a.movntps(xmmword_ptr(rax), xmm0).map(|_| ())),
+        ("movntpd", |a| a.movntpd(xmmword_ptr(rax), xmm0).map(|_| ())),
+        ("vmovntdq", |a| a.vmovntdq(xmmword_ptr(rax), xmm0).map(|_| ())),
+        ("vmovntps", |a| a.vmovntps(xmmword_ptr(rax), xmm0).map(|_| ())),
+        ("vmovntpd", |a| a.vmovntpd(xmmword_ptr(rax), xmm0).map(|_| ())),
+    ];
+    for (name, build) in loads.iter().chain(stores.iter()) {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x55E0_0A17u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..40 {
+            let mut gpr = [0u64; 16];
+            gpr[RAX as usize] = MEM_BASE + 0x100;
+            let xmm = rand_xmm(&mut rng);
+            let mut seed = vec![0u8; 0x120];
+            for i in 0..16 {
+                seed[0x100 + i] = (rng.next() & 0xFF) as u8;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], xmm, Some(&seed));
+        }
+    }
+}
+
+#[test]
 fn crc32_ground_truth() {
     // Anchor the exact reflected Castagnoli polynomial: crc32 eax, bl with
     // eax=0 and bl=0x80 produces exactly the poly 0x82F63B78 (a single XOR at

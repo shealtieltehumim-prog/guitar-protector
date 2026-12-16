@@ -2722,6 +2722,38 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 102 — non-temporal / unaligned move aliases (pure-frontend)
+
+LDDQU and MOVNTDQA (128-bit loads), MOVNTDQ/MOVNTPS/MOVNTPD (128-bit
+stores), and their VEX forms (VLDDQU, VMOVNTDQA, VMOVNTDQ, VMOVNTPS,
+VMOVNTPD) are architecturally identical to the ordinary aligned/unaligned
+XMM moves — the non-temporal cache hint has no effect on the register/
+memory result this model captures. So all ten route 1:1 onto the
+existing `Op::XmmMov` W128 path — pure-frontend, **no new Op, VM opcode
+or compiler lowering** (128-bit only; YMM operands rejected). 1 new
+pipeline test (243 total): `nontemporal_move_aliases` runs every form
+(loads and stores, SSE and VEX) through the same memory differential
+harness as `movaps_load_store`, 40 random trials each.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 243 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+**P26 128-bit instruction coverage — effectively complete.** The lifter
+now virtualizes essentially the whole integer+SSE/SSE2/SSE3/SSSE3/
+SSE4.1/SSE4.2 surface plus AVX.128 (VEX) forms, every op differential-
+tested bit-exactly against the reference interpreter. The honestly
+remaining items each need something this autonomous, Linux-only,
+self-consistency-checked cadence cannot supply, and are deferred for
+that reason, not forgotten: **AES-NI** (correctness rests on FIPS-197
+tables + ShiftRows/MixColumns composition that the reference==VM harness
+cannot validate without a published input→output vector); **SSE4.2
+string ops** PCMPESTRI/ISTRI/ESTRM/ISTRM (feasible and hand-verifiable
+but a large, intricate, multi-mode implementation deserving its own
+focused pass with per-mode ground-truth vectors); and **256-bit YMM**
+(needs a 256-bit `Ctx` in the native enter/exit stub, whose real
+behavior only Windows CI can confirm — the same empirical-verification
+gap flagged for Phase 15).
+
 ### Increment 101 — CRC32 (SSE4.2 scalar)
 
 `Op::Crc32 { dst, src, src_width }` — the SSE4.2 CRC32 instruction, which
