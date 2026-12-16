@@ -2934,6 +2934,27 @@ patterns — differential against the Machine.
 protect 11.  clippy clean; Windows check passes. — BMI1/BMI2 are now
 genuinely complete (PDEP/PEXT included).
 
+### Increment 118 — ADX ADCX / ADOX (independent carry chains)
+
+`Op::AddCarryX { use_of, dst, src, width }` — `dst = dst + src + flag`,
+where the flag used as carry-in and updated with the carry-out is **CF**
+for ADCX and **OF** for ADOX, and no other flag is touched. This is what
+lets a multiprecision multiply run two independent carry chains at once.
+`src` is an r/m, r32/r64. **No new VM opcode**: the compiler snapshots
+the flag, computes `a + b + cin` with two adds, and writes the carry-out
+back with the existing `fcarry_addc` to that one flag — deliberately
+emitting none of the other flag ops so they survive. The reference
+`Machine` computes the carry in 128 bits for exactness at width 64. 2 new
+pipeline tests (273 total): `addcarryx_ground_truth` (the wrap-to-zero
+that sets the carry flag while leaving ZF/SF/OF/AF/PF — and, for ADOX,
+CF — untouched, the carry-in consumption, ADOX ignoring CF, and a 64-bit
+carry) and `addcarryx_pipeline`, a 6-case `run_case` sweep (r32/r64
+register and r/m forms) whose random six-flag states confirm ADCX
+perturbs only CF and ADOX only OF.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 273 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

@@ -532,6 +532,10 @@ pub enum Op {
     /// accumulator is loaded with `dst` (and `dst` is written back unchanged).
     /// `dst` is an r/m, `src` a register of the same width.
     Cmpxchg { dst: Rm, src: Gpr, width: Width },
+    /// ADX ADCX/ADOX: `dst = dst + src + flag`, where `flag` (and the carry-out
+    /// it receives) is OF when `use_of`, else CF — the *only* flag affected.
+    /// `src` is an r/m; r32/r64.
+    AddCarryX { use_of: bool, dst: Gpr, src: AluSrc, width: Width },
     /// STC/CLC/CMC — set, clear, or complement CF. No other flags affected.
     CarryFlag { op: CarryOp },
     /// Load SF/ZF/AF/PF/CF into AH (bit 1 reads 1), matching `lahf`.
@@ -1524,6 +1528,26 @@ fn lift_xadd(instr: &Instruction) -> Op {
         },
         _ => unsupported(instr),
     }
+}
+
+fn lift_addcarryx(instr: &Instruction, use_of: bool) -> Op {
+    // ADCX/ADOX dst, src(r/m) — op0=dst reg, op1=src r/m, same width; r32/r64.
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let src = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) if g.width == dst.width => AluSrc::Reg(g),
+            _ => return unsupported(instr),
+        },
+        OpKind::Memory => match mem_ref(instr) {
+            Some(m) => AluSrc::Mem(m),
+            None => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    Op::AddCarryX { use_of, dst, src, width: dst.width }
 }
 
 fn lift_cmpxchg(instr: &Instruction) -> Op {
@@ -3494,6 +3518,8 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Movbe => lift_movbe(instr),
         Mnemonic::Xadd => lift_xadd(instr),
         Mnemonic::Cmpxchg => lift_cmpxchg(instr),
+        Mnemonic::Adcx => lift_addcarryx(instr, false),
+        Mnemonic::Adox => lift_addcarryx(instr, true),
         Mnemonic::Lea => match (dst_reg(instr), mem_ref(instr)) {
             (Some(dst), Some(mem)) if instr.op_kind(1) == OpKind::Memory => Op::Lea { dst, mem },
             _ => unsupported(instr),
@@ -4153,6 +4179,22 @@ impl Machine {
                         self.write_rm(*dst, *width, temp);
                         self.write(acc, temp);
                     }
+                }
+                Op::AddCarryX { use_of, dst, src, width } => {
+                    // dst = dst + src + flag; only the chosen flag (OF or CF) is
+                    // updated with the carry-out, all others preserved.
+                    let mask = width.mask();
+                    let a = self.read(*dst) & mask;
+                    let b = self.read_alusrc(*src, *width) & mask;
+                    let cin = (if *use_of { self.of } else { self.cf }) as u64;
+                    let r = a.wrapping_add(b).wrapping_add(cin) & mask;
+                    let carry = (a as u128 + b as u128 + cin as u128) > mask as u128;
+                    if *use_of {
+                        self.of = carry;
+                    } else {
+                        self.cf = carry;
+                    }
+                    self.write(*dst, r);
                 }
                 Op::ShiftDouble { right, dst, src, count, width } => {
                     let w = *width;

@@ -1030,6 +1030,88 @@ fn bitdeposit_pipeline() {
 }
 
 #[test]
+fn addcarryx_ground_truth() {
+    // ADCX eax, ecx: unsigned add + CF carry; updates ONLY CF, preserving the
+    // rest even when the result is zero (ZF must stay as it was).
+    let b = asm(|a| a.adcx(eax, ecx));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "adcx should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[0] = 0xFFFF_FFFF;
+    m.gpr[1] = 1;
+    m.cf = false;
+    m.of = true;
+    m.sf = true;
+    m.zf = false;
+    m.af = true;
+    m.pf = true;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0, "adcx 0xFFFFFFFF+1 → 0");
+    assert!(m.cf, "adcx carry-out → CF");
+    assert!(m.of && m.sf && !m.zf && m.af && m.pf, "adcx preserves OF/SF/ZF/AF/PF");
+
+    // Carry-in from CF is consumed.
+    let mut m = Machine::new();
+    m.gpr[0] = 0xFFFF_FFFE;
+    m.gpr[1] = 1;
+    m.cf = true;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0, "adcx uses CF carry-in");
+    assert!(m.cf, "adcx carry-out set");
+
+    // ADOX eax, ecx: OF is the carry; CF is left untouched.
+    let b = asm(|a| a.adox(eax, ecx));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[0] = 0xFFFF_FFFF;
+    m.gpr[1] = 1;
+    m.of = false;
+    m.cf = true;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0, "adox wrap → 0");
+    assert!(m.of, "adox carry-out → OF");
+    assert!(m.cf, "adox leaves CF untouched");
+
+    // ADOX ignores CF as carry-in (OF=0 here → no carry-in).
+    let mut m = Machine::new();
+    m.gpr[0] = 5;
+    m.gpr[1] = 5;
+    m.of = false;
+    m.cf = true;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 10, "adox ignores CF carry-in");
+    assert!(!m.of && m.cf, "adox: no carry-out, CF preserved");
+
+    // 64-bit carry-out.
+    let b = asm(|a| a.adcx(rax, rcx));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[0] = 0xFFFF_FFFF_FFFF_FFFF;
+    m.gpr[1] = 1;
+    m.cf = false;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0, "adcx r64 wrap");
+    assert!(m.cf, "adcx r64 carry-out");
+}
+
+#[test]
+fn addcarryx_pipeline() {
+    // run_case randomizes all six flags (so CF/OF carry-in both vary) and
+    // compares all six after, verifying ADCX touches only CF, ADOX only OF.
+    let cases = vec![
+        reg("adcx r32", asm(|a| a.adcx(eax, ecx))),
+        reg("adox r32", asm(|a| a.adox(edx, esi))),
+        reg("adcx r64", asm(|a| a.adcx(rax, rcx))),
+        reg("adox r64", asm(|a| a.adox(rdx, rsi))),
+        mem("adcx r64,[rbx]", asm(|a| a.adcx(rax, qword_ptr(rbx)))),
+        mem("adox r32,[rbx]", asm(|a| a.adox(eax, dword_ptr(rbx)))),
+    ];
+    for c in &cases {
+        run_case(c, 200, 0x0ADC_9A7 ^ c.name.len() as u64);
+    }
+}
+
+#[test]
 fn shifts_cl() {
     // CL-count shifts: run_case's random RCX exercises counts 0, 1 and >1.
     // Compared against Machine on all six flags (AF unchanged on both).

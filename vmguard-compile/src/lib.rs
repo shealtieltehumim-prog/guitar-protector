@@ -1619,6 +1619,22 @@ impl Compiler {
                     }
                 }
             }
+            Op::AddCarryX { use_of, dst, src, width } => {
+                // dst = dst + src + flag; carry-out goes back to that one flag
+                // (OF for ADOX, CF for ADCX); no other flag is emitted.
+                let w = mem_width(*width);
+                let flag = if *use_of { OF } else { CF };
+                let a = self.read_gpr(*dst, *width);
+                let b = self.read_alusrc(*src, *width);
+                let cin = self.b.reg();
+                self.b.mov(cin, flag); // snapshot carry-in before overwriting
+                let t = self.b.reg();
+                self.b.add(t, a, b);
+                let res = self.b.reg();
+                self.b.add(res, t, cin); // res = a + b + cin
+                self.b.fcarry_addc(flag, a, b, cin, w);
+                self.write_gpr(*dst, *width, res);
+            }
             // Control flow is handled in `compile`, where the per-op label
             // table is in scope.
             Op::Ret | Op::Jmp { .. } | Op::Jcc { .. } | Op::Loop { .. } | Op::CallExt { .. }
