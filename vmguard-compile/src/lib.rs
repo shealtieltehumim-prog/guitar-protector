@@ -1931,6 +1931,19 @@ impl Compiler {
                     self.b.xmm_palignr_rm(*dst, addr, *shift);
                 }
             },
+            Op::XmmAlignr3 { dst, src1, src2, shift } => {
+                // concat(src1:src2) >> shift bytes; src1 is the high half (= PALIGNR dst).
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_palignr_rr(VEX_SCRATCH, *s, *shift),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_palignr_rm(VEX_SCRATCH, addr, *shift);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmPackedWiden { dst, src, src_bytes, dst_bytes, signed } => {
                 self.b.xmm_pmovx_rr(*dst, *src, *src_bytes, *dst_bytes, *signed);
             }

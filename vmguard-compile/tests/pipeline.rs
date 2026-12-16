@@ -4713,6 +4713,63 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn vex_palignr_ground_truth() {
+    // VPALIGNR xmm0, xmm1, xmm2, 4: concat(src1:src2), src1 high / src2 low, >> 4 bytes.
+    let b = asm(|a| a.vpalignr(xmm0, xmm1, xmm2, 4u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpalignr should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDEAD_BEEF_DEAD_BEEF_DEAD_BEEF_DEAD_BEEFu128; // overwritten
+    m.xmm[1] = 0x1F1E_1D1C_1B1A_1918_1716_1514_1312_1110u128; // src1 (high): bytes 0x10..0x1F
+    m.xmm[2] = 0x0F0E_0D0C_0B0A_0908_0706_0504_0302_0100u128; // src2 (low):  bytes 0x00..0x0F
+    assert!(m.run(&l.ops));
+    // result bytes = src2[4..15] then src1[0..3] = 04..0F,10,11,12,13
+    assert_eq!(
+        m.xmm[0], 0x1312_1110_0F0E_0D0C_0B0A_0908_0706_0504u128,
+        "vpalignr shift=4"
+    );
+
+    // VPALIGNR xmm0, xmm1, xmm0, 8 (dst==src2): low64 = src2 high64, high64 = src1 low64.
+    let b = asm(|a| a.vpalignr(xmm0, xmm1, xmm0, 8u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0xAAAA_AAAA_AAAA_AAAA_1111_1111_1111_1111u128; // src1: low64=0x11.., high64=0xAA..
+    m.xmm[0] = 0xBBBB_BBBB_BBBB_BBBB_2222_2222_2222_2222u128; // src2(=dst): high64=0xBB..
+    assert!(m.run(&l.ops));
+    assert_eq!(
+        m.xmm[0], 0x1111_1111_1111_1111_BBBB_BBBB_BBBB_BBBBu128,
+        "vpalignr shift=8 dst==src2: low from src2.hi, high from src1.lo"
+    );
+}
+
+#[test]
+fn vex_palignr_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler, u32) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vpalignr", |a, i| a.vpalignr(xmm0, xmm1, xmm2, i).map(|_| ())),
+        ("vpalignr_d_s1", |a, i| a.vpalignr(xmm0, xmm0, xmm1, i).map(|_| ())),
+        ("vpalignr_d_s2", |a, i| a.vpalignr(xmm3, xmm4, xmm3, i).map(|_| ())),
+        ("vpalignr_same", |a, i| a.vpalignr(xmm5, xmm5, xmm5, i).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        for imm in [0u32, 1, 7, 8, 15, 16, 17, 31, 32, 255] {
+            let bytes = asm(|a| build(a, imm));
+            let lifted = lift(&bytes, 0x1000);
+            assert!(lifted.fully_supported, "{name} imm={imm} should lift: {:?}", lifted.ops);
+            let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+            let mut rng = Rng(0x3000_A116u64.wrapping_add(name.len() as u64 * 71 + imm as u64));
+            for trial in 0..10 {
+                let mut xmm = [0u128; 16];
+                for lane in xmm.iter_mut() {
+                    *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+                }
+                compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn vex_pshift_ground_truth() {
     // VPSLLD xmm0, xmm1, 4 (imm, distinct): logical shift-left dwords of src1 by 4.
     let b = asm(|a| a.vpslld(xmm0, xmm1, 4u32).map(|_| ()));

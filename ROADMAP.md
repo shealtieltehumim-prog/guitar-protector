@@ -2560,6 +2560,22 @@ width.
 **Counts.** vmguard-lift 30 · vmguard-compile 206 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 84 — VEX.128 VPALIGNR (3-operand + imm8)
+
+`Op::XmmAlignr3 { dst, src1, src2, shift }` — three-operand byte-align:
+concatenate src1:src2 (src1 the high 16 bytes, src2 the low 16) and
+shift the 32-byte window right by `shift` bytes, taking the low 128
+bits. Lowered via the scratch XMM reusing the existing
+`xmm_palignr_rr`/`_rm` builders (no new VM opcode); register and memory
+src2. 2 new pipeline tests (208 total): `vex_palignr_ground_truth`
+(shift=4 pinning the src2-then-src1 byte order, and shift=8 with
+`dst == src2` confirming low=src2.hi / high=src1.lo) and a sweep of 4
+aliasing shapes × 10 shift amounts spanning 0, within-16, exactly 16,
+16–31 and ≥32 (all-zero) regions.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 208 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

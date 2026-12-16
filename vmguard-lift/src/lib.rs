@@ -728,6 +728,7 @@ pub enum Op {
     /// `dst`. Bytes shifted in past the top are zero. `src` is an XMM reg or
     /// m128.
     XmmAlignr { dst: u8, src: XmmMem, shift: u8 },
+    XmmAlignr3 { dst: u8, src1: u8, src2: XmmMem, shift: u8 },
     /// PMOVSX*/PMOVZX* — packed widen: take the low `16/dst_bytes` elements
     /// of `src` (each `src_bytes` wide) and sign- or zero-extend each to
     /// `dst_bytes`. Register source only. Covers all 12 SSE4.1 variants.
@@ -1328,6 +1329,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Vpshufb => instr.op_register(0).is_xmm(),
         Pabsb | Pabsw | Pabsd => true,
         Palignr => true,
+        Vpalignr => instr.op_register(0).is_xmm(),
         Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq => {
             instr.op_register(1).is_xmm()
         }
@@ -1860,6 +1862,26 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             let shift = instr.immediate8();
             return Op::XmmAlignr { dst, src, shift };
+        }
+        Vpalignr => {
+            // 3-operand: concat(src1:src2) (src1 high, src2 low) >> shift bytes.
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            let shift = instr.immediate8();
+            return Op::XmmAlignr3 { dst, src1, src2, shift };
         }
         Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq | Pmovzxbw | Pmovzxbd
         | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq => {
@@ -3570,6 +3592,14 @@ impl Machine {
                     let d = self.xmm[*dst as usize];
                     let s = match src {
                         XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = palignr(d, s, *shift);
+                }
+                Op::XmmAlignr3 { dst, src1, src2, shift } => {
+                    let d = self.xmm[*src1 as usize]; // high half of the concat
+                    let s = match src2 {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize], // low half
                         XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
                     };
                     self.xmm[*dst as usize] = palignr(d, s, *shift);
