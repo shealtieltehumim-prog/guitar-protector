@@ -2358,6 +2358,26 @@ and VM agree on the same per-lane IEEE results, NaNs included).
 **Counts.** vmguard-lift 30 · vmguard-compile 180 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 71 — VEX.128 packed moves (pure-frontend)
+
+VMOVAPS/VMOVUPS/VMOVAPD/VMOVUPD/VMOVDQA/VMOVDQU in their 128-bit form.
+These are 2-operand (dst, src) — no VVVV source, so no scratch needed —
+and their semantics are identical to the SSE moves (the upper-YMM zeroing
+is implicit in the 128-bit model). So this is a **pure-frontend** add:
+the VEX mnemonics are routed into the existing `XmmMov` data-move path
+(`width` = W128), with `is_sse` gating out YMM operands so 256-bit forms
+stay unsupported. No new Op, VM opcode, compiler arm or helper. These are
+the data moves nearly every AVX function performs, so lifting them lifts
+a lot of otherwise-stuck functions.
+
+**Tests:** 2 new pipeline tests (182 total). `vex_move_ground_truth`
+checks reg→reg full-128 copies for VMOVDQA/VMOVUPS and asserts the YMM
+form stays unsupported; `vex_move_pipeline_agreement` sweeps all six
+mnemonics.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 182 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

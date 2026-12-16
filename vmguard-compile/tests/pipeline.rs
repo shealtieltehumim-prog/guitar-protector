@@ -4482,6 +4482,59 @@ fn pmulhrsw_pipeline_agreement() {
 }
 
 #[test]
+fn vex_move_ground_truth() {
+    // VMOVDQA xmm0, xmm1 (reg->reg): full 128-bit copy.
+    let b = asm(|a| a.vmovdqa(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vmovdqa should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0;
+    m.xmm[1] = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], m.xmm[1], "vmovdqa reg->reg full copy");
+
+    // VMOVUPS xmm2, xmm3.
+    let b = asm(|a| a.vmovups(xmm2, xmm3).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[3] = 0xAAAA_BBBB_CCCC_DDDD_1111_2222_3333_4444u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[2], m.xmm[3], "vmovups reg->reg");
+
+    // 256-bit (YMM) form must remain unsupported (no YMM bank).
+    let b = asm(|a| a.vmovdqa(ymm0, ymm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(!l.fully_supported, "vmovdqa ymm must be unsupported");
+}
+
+#[test]
+fn vex_move_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vmovaps", |a| a.vmovaps(xmm0, xmm1).map(|_| ())),
+        ("vmovups", |a| a.vmovups(xmm2, xmm3).map(|_| ())),
+        ("vmovapd", |a| a.vmovapd(xmm4, xmm5).map(|_| ())),
+        ("vmovupd", |a| a.vmovupd(xmm6, xmm7).map(|_| ())),
+        ("vmovdqa", |a| a.vmovdqa(xmm8, xmm9).map(|_| ())),
+        ("vmovdqu", |a| a.vmovdqu(xmm10, xmm11).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 59));
+        for trial in 0..30 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn packed_fp_arith_ground_truth() {
     let packf = |a: f32, b: f32, c: f32, d: f32| -> u128 {
         (f32::to_bits(a) as u128)

@@ -1250,6 +1250,11 @@ fn is_sse(instr: &Instruction) -> bool {
     use Mnemonic::*;
     match instr.mnemonic() {
         Movss | Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu => true,
+        // VEX.128 packed moves map 1:1 to the SSE moves (upper-YMM zeroing is
+        // implicit in the 128-bit model). 128-bit only: reject YMM operands.
+        Vmovaps | Vmovups | Vmovapd | Vmovupd | Vmovdqa | Vmovdqu => {
+            !(instr.op_register(0).is_ymm() || instr.op_register(1).is_ymm())
+        }
         Addsd | Subsd | Mulsd | Divsd | Addss | Subss | Mulss | Divss => true,
         Addps | Subps | Mulps | Divps | Addpd | Subpd | Mulpd | Divpd => true,
         Vaddps | Vsubps | Vmulps | Vdivps | Vaddpd | Vsubpd | Vmulpd | Vdivpd => {
@@ -2123,6 +2128,8 @@ fn lift_sse(instr: &Instruction) -> Op {
         Movss => XmmWidth::W32,
         Movsd => XmmWidth::W64,
         Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu => XmmWidth::W128,
+        // VEX.128 packed moves (2-operand, 128-bit) — same semantics.
+        Vmovaps | Vmovups | Vmovapd | Vmovupd | Vmovdqa | Vmovdqu => XmmWidth::W128,
         _ => return unsupported(instr),
     };
     let dst = match xmm_operand(instr, 0) {
