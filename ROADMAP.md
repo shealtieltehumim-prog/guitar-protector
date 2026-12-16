@@ -2722,6 +2722,20 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 107 — BMI2 RORX (flag-free rotate)
+
+`Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate
+(masked to bits-1) with **no flag effects**, built in the compiler from
+`shr | shl` over the existing VM ops (no new opcode); r/m source,
+`n == 0` short-circuits to a plain copy. 2 new pipeline tests (253
+total): `rorx_ground_truth` (`ror32(0x12345678,4)=0x81234567`,
+`ror64(0x1122…7788,8)=0x8811…6677`, imm 36 masked to 4, and a pre-set
+ZF surviving) and a 4-variant × 8-immediate sweep (0,1,7,31,32,33,63,255)
+run with mixed pre-set flags to confirm preservation.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 253 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 106 — BMI2 flag-free shifts SHLX / SHRX / SARX
 
 `Op::ShiftX { kind, dst, src, count, width }` — the BMI2 variable shifts

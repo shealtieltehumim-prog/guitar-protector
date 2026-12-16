@@ -421,6 +421,9 @@ pub enum Op {
     /// BMI2 flag-free shift SHLX/SHRX/SARX: `dst = src <shift> (count & (bits-1))`,
     /// count from a register; affects **no** flags. `src` is an r/m.
     ShiftX { kind: ShiftKind, dst: Gpr, src: AluSrc, count: Gpr, width: Width },
+    /// BMI2 RORX: `dst = rotate_right(src, imm & (bits-1))`, affects **no** flags.
+    /// `src` is an r/m.
+    Rorx { dst: Gpr, src: AluSrc, imm: u8, width: Width },
     /// ALU where one operand is memory: `dst = dst <kind> src` at `width`,
     /// setting flags like [`Op::Alu`]. `writeback == false` is CMP/TEST.
     /// Exactly one of `dst`/`src` is memory (as x86 requires).
@@ -1035,6 +1038,27 @@ fn lift_alu(instr: &Instruction, kind: AluKind, writeback: bool) -> Op {
         },
         _ => unsupported(instr),
     }
+}
+
+fn lift_rorx(instr: &Instruction) -> Op {
+    // RORX dst, src(r/m), imm8 — 3-operand, r32/r64, no flags.
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let src = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) if g.width == dst.width => AluSrc::Reg(g),
+            _ => return unsupported(instr),
+        },
+        OpKind::Memory => match mem_ref(instr) {
+            Some(m) => AluSrc::Mem(m),
+            None => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    let imm = instr.immediate8();
+    Op::Rorx { dst, src, imm, width: dst.width }
 }
 
 fn lift_shiftx(instr: &Instruction, kind: ShiftKind) -> Op {
@@ -3195,6 +3219,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Shlx => lift_shiftx(instr, ShiftKind::Shl),
         Mnemonic::Shrx => lift_shiftx(instr, ShiftKind::Shr),
         Mnemonic::Sarx => lift_shiftx(instr, ShiftKind::Sar),
+        Mnemonic::Rorx => lift_rorx(instr),
         Mnemonic::Bswap => match dst_reg(instr) {
             // BSWAP is defined only for 32- and 64-bit registers.
             Some(dst) if matches!(dst.width, Width::W32 | Width::W64) => {
@@ -3643,6 +3668,14 @@ impl Machine {
                         ShiftKind::Shr => a >> n,
                         ShiftKind::Sar => (((sign_extend(a, *width) as i64) >> n) as u64) & mask,
                     };
+                    self.write(*dst, r);
+                }
+                Op::Rorx { dst, src, imm, width } => {
+                    let mask = width.mask();
+                    let bits = width.bits();
+                    let a = self.read_alusrc(*src, *width) & mask;
+                    let n = (*imm as u32) & (bits - 1);
+                    let r = if n == 0 { a } else { ((a >> n) | (a << (bits - n))) & mask };
                     self.write(*dst, r);
                 }
                 Op::Shift { kind, dst, count } => {

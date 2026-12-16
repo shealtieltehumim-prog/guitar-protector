@@ -1365,6 +1365,26 @@ impl Compiler {
                 }
                 self.write_gpr(*dst, *width, res);
             }
+            Op::Rorx { dst, src, imm, width } => {
+                // Flag-free rotate-right by imm, built from shr | shl.
+                let bits = width.bits() as u64;
+                let n = (*imm as u64) & (bits - 1);
+                let a = self.read_alusrc(*src, *width);
+                if n == 0 {
+                    self.write_gpr(*dst, *width, a);
+                } else {
+                    let w = mem_width(*width);
+                    let hi = self.b.reg();
+                    let sh_n = self.imm(n);
+                    self.b.shr(hi, a, sh_n, w); // a >> n
+                    let lo = self.b.reg();
+                    let sh_bn = self.imm(bits - n);
+                    self.b.shl(lo, a, sh_bn, w); // a << (bits-n)
+                    let res = self.b.reg();
+                    self.b.or(res, hi, lo);
+                    self.write_gpr(*dst, *width, res);
+                }
+            }
             Op::Shift { kind, dst, count } => self.lower_shift(*kind, *dst, *count)?,
             Op::Rotate { kind, dst, count } => self.lower_rotate(*kind, *dst, *count)?,
             Op::RotateCarry { kind, dst, count } => self.lower_rotate_carry(*kind, *dst, *count)?,

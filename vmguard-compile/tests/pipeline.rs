@@ -4753,6 +4753,63 @@ fn nontemporal_move_aliases() {
 }
 
 #[test]
+fn rorx_ground_truth() {
+    // RORX eax, ebx, 4: ror32(0x12345678, 4) = 0x81234567. No flags.
+    let b = asm(|a| a.rorx(eax, ebx, 4u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "rorx should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[3] = 0x1234_5678;
+    m.zf = true; // must be preserved
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x8123_4567, "rorx r32 by 4");
+    assert!(m.zf, "rorx leaves flags untouched");
+
+    // RORX rax, rbx, 8: ror64(0x1122334455667788, 8) = 0x8811223344556677.
+    let b = asm(|a| a.rorx(rax, rbx, 8u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[3] = 0x1122_3344_5566_7788;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x8811_2233_4455_6677, "rorx r64 by 8");
+
+    // imm masked: RORX eax, ebx, 36 → 36 & 31 = 4 (same as above).
+    let b = asm(|a| a.rorx(eax, ebx, 36u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[3] = 0x1234_5678;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x8123_4567, "rorx imm masked to 4");
+}
+
+#[test]
+fn rorx_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler, u32) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("rorx_r32", |a, i| a.rorx(eax, ebx, i).map(|_| ())),
+        ("rorx_r32_ext", |a, i| a.rorx(r8d, r9d, i).map(|_| ())),
+        ("rorx_r64", |a, i| a.rorx(rax, rbx, i).map(|_| ())),
+        ("rorx_r64_ext", |a, i| a.rorx(r10, r11, i).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        for imm in [0u32, 1, 7, 31, 32, 33, 63, 255] {
+            let bytes = asm(|a| build(a, imm));
+            let lifted = lift(&bytes, 0x1000);
+            assert!(lifted.fully_supported, "{name} imm={imm} should lift: {:?}", lifted.ops);
+            let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+            let mut rng = Rng(0x3000_50A7u64.wrapping_add(name.len() as u64 * 71 + imm as u64));
+            for trial in 0..10 {
+                let mut gpr = [0u64; 16];
+                for g in gpr.iter_mut() {
+                    *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+                }
+                compare_once_xmm(name, trial, &lifted, &prog, gpr, [true, false, true, false, true, false], [0u128; 16], None);
+            }
+        }
+    }
+}
+
+#[test]
 fn shiftx_ground_truth() {
     // SHLX/SHRX/SARX: flag-free shifts; count masked to width-1; flags untouched.
     // SHLX eax, ebx, ecx: 0x12345678 << 4 = 0x23456780.
