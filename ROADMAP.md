@@ -2722,6 +2722,24 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 100 — MPSADBW sliding sum-of-absolute-differences (SSE + VEX)
+
+`Op::XmmMpsadbw { imm, dst, src }` (SSE 2-operand) and `Op::XmmMpsadbw3`
+(VEX VMPSADBW, 3-operand via the scratch XMM): eight overlapping 4-byte
+sums-of-absolute-differences. imm[1:0] selects the reference 4-byte
+block from the second operand (×4), imm[2] selects the first operand's
+starting byte offset (0 or 4); result word `i` is `Σ_{k<4}
+|a[a_off+i+k] − b[b_off+k]|`. A **new VM opcode** XMM_MPSADBW_RR/RM
+(0x84/0x85) with builder, dispatch, and the `mpsadbw` helper mirrored
+between vm-core and the lifter. Register and memory src. 2 new pipeline
+tests (240 total): `mpsadbw_ground_truth` (hand-computed
+`[0,40,80,120,160,200,240,280]` from a 10,20,…,110 ramp against a
+10,20,30,40 reference, and a VMPSADBW `dst == src2` case giving the same
+result) and a 5-variant sweep over all eight imm block/offset selections.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 240 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 99 — PHMINPOSUW horizontal word-minimum (SSE + VEX)
 
 `Op::XmmPhMinPos { dst, src }` — PHMINPOSUW and VPHMINPOSUW: scan the

@@ -4713,6 +4713,64 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn mpsadbw_ground_truth() {
+    // MPSADBW xmm0, xmm1, 0: a_off=0, b_off=0. dst bytes 10,20,..,110; src block 10,20,30,40.
+    // result word i = sum_{k<4} |dst[i+k] - src[k]| = [0,40,80,120,160,200,240,280].
+    let b = asm(|a| a.mpsadbw(xmm0, xmm1, 0u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "mpsadbw should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0x0000_0000_006E_645A_5046_3C32_281E_140Au128; // bytes 0x0A,0x14,..,0x6E
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_281E_140Au128; // ref block 10,20,30,40
+    assert!(m.run(&l.ops));
+    assert_eq!(
+        m.xmm[0], 0x0118_00F0_00C8_00A0_0078_0050_0028_0000u128,
+        "mpsadbw imm=0: [0,40,80,120,160,200,240,280]"
+    );
+
+    // VMPSADBW xmm0, xmm1, xmm0, 0 (dst==src2): ref block from src2(=old dst), slid over src1.
+    let b = asm(|a| a.vmpsadbw(xmm0, xmm1, xmm0, 0u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vmpsadbw should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_006E_645A_5046_3C32_281E_140Au128; // src1 = the slid vector
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_281E_140Au128; // src2(=dst) ref block
+    assert!(m.run(&l.ops));
+    assert_eq!(
+        m.xmm[0], 0x0118_00F0_00C8_00A0_0078_0050_0028_0000u128,
+        "vmpsadbw dst==src2: same result as the SSE form"
+    );
+}
+
+#[test]
+fn mpsadbw_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler, u32) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("mpsadbw", |a, i| a.mpsadbw(xmm0, xmm1, i).map(|_| ())),
+        ("mpsadbw_d_eq_s", |a, i| a.mpsadbw(xmm0, xmm0, i).map(|_| ())),
+        ("vmpsadbw", |a, i| a.vmpsadbw(xmm2, xmm3, xmm4, i).map(|_| ())),
+        ("vmpsadbw_d_s1", |a, i| a.vmpsadbw(xmm0, xmm0, xmm1, i).map(|_| ())),
+        ("vmpsadbw_d_s2", |a, i| a.vmpsadbw(xmm5, xmm6, xmm5, i).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        for imm in [0u32, 1, 2, 3, 4, 5, 6, 7] {
+            let bytes = asm(|a| build(a, imm));
+            let lifted = lift(&bytes, 0x1000);
+            assert!(lifted.fully_supported, "{name} imm={imm} should lift: {:?}", lifted.ops);
+            let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+            let mut rng = Rng(0x3000_5AD7u64.wrapping_add(name.len() as u64 * 71 + imm as u64));
+            for trial in 0..10 {
+                let mut xmm = [0u128; 16];
+                for lane in xmm.iter_mut() {
+                    *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+                }
+                compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn phminposuw_ground_truth() {
     // PHMINPOSUW xmm0, xmm1: min unsigned word in word0, its (lowest) index in word1.
     let b = asm(|a| a.phminposuw(xmm0, xmm1).map(|_| ()));

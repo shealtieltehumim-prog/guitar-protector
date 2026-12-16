@@ -2242,6 +2242,25 @@ impl Compiler {
                     self.b.xmm_phminpos_rm(*dst, addr);
                 }
             },
+            Op::XmmMpsadbw { imm, dst, src } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_mpsadbw_rr(*dst, *s, *imm),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_mpsadbw_rm(*dst, addr, *imm);
+                }
+            },
+            Op::XmmMpsadbw3 { imm, dst, src1, src2 } => {
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_mpsadbw_rr(VEX_SCRATCH, *s, *imm),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_mpsadbw_rm(VEX_SCRATCH, addr, *imm);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmPtest { dst, src } => {
                 self.b.xmm_ptest(*dst, *src, ZF, CF);
                 // PTEST clears OF/AF/PF/SF.

@@ -815,6 +815,11 @@ pub enum Op {
     /// ties) in result word 0, its index in word 1, rest zeroed. Single source
     /// (the VEX form shares this). `src` is an XMM reg or m128.
     XmmPhMinPos { dst: u8, src: XmmMem },
+    /// MPSADBW — eight sliding 4-byte sums-of-absolute-differences. imm[1:0]
+    /// selects src's reference 4-byte block (×4), imm[2] selects dst's byte
+    /// offset (0/4). `src` is an XMM reg or m128.
+    XmmMpsadbw { imm: u8, dst: u8, src: XmmMem },
+    XmmMpsadbw3 { imm: u8, dst: u8, src1: u8, src2: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1422,6 +1427,8 @@ fn is_sse(instr: &Instruction) -> bool {
         Vpclmulqdq => instr.op_register(0).is_xmm(),
         Phminposuw => true,
         Vphminposuw => instr.op_register(0).is_xmm(),
+        Mpsadbw => true,
+        Vmpsadbw => instr.op_register(0).is_xmm(),
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Vpsllw | Vpslld | Vpsllq | Vpsrlw | Vpsrld | Vpsrlq | Vpsraw | Vpsrad => {
@@ -2549,6 +2556,38 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPhMinPos { dst, src };
+        }
+        Mpsadbw => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            let imm = instr.immediate8();
+            return Op::XmmMpsadbw { imm, dst, src };
+        }
+        Vmpsadbw => {
+            // 3-operand: SAD reference block from src2, slid across src1.
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            let imm = instr.immediate8();
+            return Op::XmmMpsadbw3 { imm, dst, src1, src2 };
         }
         Pmovmskb | Movmskps | Movmskpd => {
             let kind = match instr.mnemonic() {
@@ -4319,6 +4358,22 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = phminposuw(s);
                 }
+                Op::XmmMpsadbw { imm, dst, src } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = mpsadbw(a, b, *imm);
+                }
+                Op::XmmMpsadbw3 { imm, dst, src1, src2 } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = mpsadbw(a, b, *imm);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -4966,6 +5021,25 @@ fn phminposuw(s: u128) -> u128 {
         }
     }
     (min as u128) | ((idx as u128) << 16)
+}
+
+/// MPSADBW: eight sliding sums-of-absolute-differences. `a` is dst/src1, `b` is
+/// src/src2; imm[1:0] selects b's 4-byte reference block (×4), imm[2] selects
+/// a's starting byte offset (0/4). Mirrored bit-for-bit in vm-core.
+fn mpsadbw(a: u128, b: u128, imm: u8) -> u128 {
+    let abyte = |i: u32| ((a >> (i * 8)) & 0xFF) as i32;
+    let bbyte = |i: u32| ((b >> (i * 8)) & 0xFF) as i32;
+    let a_off = if imm & 0b100 != 0 { 4u32 } else { 0 };
+    let b_off = (imm & 0b11) as u32 * 4;
+    let mut out = 0u128;
+    for i in 0..8u32 {
+        let mut sad = 0i32;
+        for k in 0..4u32 {
+            sad += (abyte(a_off + i + k) - bbyte(b_off + k)).abs();
+        }
+        out |= ((sad as u16) as u128) << (i * 16);
+    }
+    out
 }
 
 /// Packed integer add/sub over `16 / lane_bytes` lanes, each modulo

@@ -409,6 +409,12 @@ pub const XMM_CLMUL_RM: u8 = 0x81;
 pub const XMM_PHMINPOS_RR: u8 = 0x82;
 /// `XMM_PHMINPOS_RM dst_xmm, addr_reg` — same, src from memory.
 pub const XMM_PHMINPOS_RM: u8 = 0x83;
+/// `XMM_MPSADBW_RR dst_xmm, src_xmm, imm` — MPSADBW: eight sliding 4-byte
+/// sums-of-absolute-differences. imm[1:0] picks the src 4-byte block (×4),
+/// imm[2] picks the dst byte offset (0/4); eight u16 results.
+pub const XMM_MPSADBW_RR: u8 = 0x84;
+/// `XMM_MPSADBW_RM dst_xmm, addr_reg, imm` — same, src from memory.
+pub const XMM_MPSADBW_RM: u8 = 0x85;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -623,6 +629,26 @@ fn phminposuw(s: u128) -> u128 {
         }
     }
     (min as u128) | ((idx as u128) << 16)
+}
+
+/// MPSADBW: eight sliding sums-of-absolute-differences. `a` is the dst/src1
+/// vector, `b` the src/src2 vector. imm[1:0] selects b's 4-byte reference block
+/// (×4), imm[2] selects a's starting byte offset (0 or 4). Result word i is
+/// `sum_{k=0..4} |a[a_off+i+k] - b[b_off+k]|`. Mirrored in vmguard-lift.
+fn mpsadbw(a: u128, b: u128, imm: u8) -> u128 {
+    let abyte = |i: u32| ((a >> (i * 8)) & 0xFF) as i32;
+    let bbyte = |i: u32| ((b >> (i * 8)) & 0xFF) as i32;
+    let a_off = if imm & 0b100 != 0 { 4u32 } else { 0 };
+    let b_off = (imm & 0b11) as u32 * 4;
+    let mut out = 0u128;
+    for i in 0..8u32 {
+        let mut sad = 0i32;
+        for k in 0..4u32 {
+            sad += (abyte(a_off + i + k) - bbyte(b_off + k)).abs();
+        }
+        out |= ((sad as u16) as u128) << (i * 16);
+    }
+    out
 }
 
 /// Scalar FP → signed-integer conversion matching x86 CVT(T)SS/SD2SI,
@@ -1629,6 +1655,18 @@ impl Builder {
         self.u8(XMM_PHMINPOS_RM);
         self.u8(dst);
         self.r(addr);
+    }
+    pub fn xmm_mpsadbw_rr(&mut self, dst: u8, src: u8, imm: u8) {
+        self.u8(XMM_MPSADBW_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(imm);
+    }
+    pub fn xmm_mpsadbw_rm(&mut self, dst: u8, addr: Reg, imm: u8) {
+        self.u8(XMM_MPSADBW_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(imm);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn xmm_cmp_rr(&mut self, cf: Reg, pf: Reg, zf: Reg, src1: u8, src2: u8, dbl: bool) {
@@ -3040,6 +3078,19 @@ impl Vm {
                     let addr = self.get(addr_reg)?;
                     let sv = self.load_mem128(addr, 16);
                     self.set_xmm(d, phminposuw(sv));
+                }
+                XMM_MPSADBW_RR => {
+                    let (d, s, imm) = (c.xmm()?, c.xmm()?, c.u8()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, mpsadbw(a, b, imm));
+                }
+                XMM_MPSADBW_RM => {
+                    let (d, addr_reg, imm) = (c.xmm()?, c.reg()?, c.u8()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, mpsadbw(a, b, imm));
                 }
                 XMM_CMP_RR => {
                     let (cf, pf, zf) = (c.reg()?, c.reg()?, c.reg()?);
