@@ -700,15 +700,18 @@ pub enum Op {
     /// adjacent products into four signed 32-bit results. `src` is an XMM
     /// reg or m128. The add wraps mod 2^32 (x86 does not saturate here).
     XmmPackedMaddWd { dst: u8, src: XmmMem },
+    XmmPackedMaddWd3 { dst: u8, src1: u8, src2: XmmMem },
     /// PMULUDQ — multiply the low unsigned 32 bits of each 64-bit lane
     /// (dwords 0 and 2) into two full 64-bit products. `src` is an XMM reg
     /// or m128.
     XmmPackedMulUdq { dst: u8, src: XmmMem },
+    XmmPackedMulUdq3 { dst: u8, src1: u8, src2: XmmMem },
     /// PSADBW — sum of absolute differences of unsigned bytes. For each
     /// 64-bit half, `sum(|a[i]-b[i]|)` over its eight bytes is placed in the
     /// low word of that qword; the rest of each qword is zeroed. `src` is an
     /// XMM reg or m128.
     XmmPackedSadbw { dst: u8, src: XmmMem },
+    XmmPackedSadbw3 { dst: u8, src1: u8, src2: XmmMem },
     /// PSHUFB — byte shuffle. For each of the 16 output bytes, the control
     /// byte in `src` selects a source byte from `dst` by its low 4 bits, or
     /// writes 0 when the control byte's high bit is set. `src` is an XMM reg
@@ -1325,6 +1328,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pmaddwd => true,
         Pmuludq => true,
         Psadbw => true,
+        Vpmaddwd | Vpmuludq | Vpsadbw => instr.op_register(0).is_xmm(),
         Pshufb => true,
         Vpshufb => instr.op_register(0).is_xmm(),
         Pabsb | Pabsw | Pabsd => true,
@@ -1805,6 +1809,28 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedSadbw { dst, src };
+        }
+        Vpmaddwd | Vpmuludq | Vpsadbw => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return match instr.mnemonic() {
+                Vpmaddwd => Op::XmmPackedMaddWd3 { dst, src1, src2 },
+                Vpmuludq => Op::XmmPackedMulUdq3 { dst, src1, src2 },
+                _ => Op::XmmPackedSadbw3 { dst, src1, src2 }, // Vpsadbw
+            };
         }
         Pshufb => {
             let dst = match xmm_operand(instr, 0) {
@@ -3560,6 +3586,30 @@ impl Machine {
                 Op::XmmPackedSadbw { dst, src } => {
                     let a = self.xmm[*dst as usize];
                     let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_sadbw(a, b);
+                }
+                Op::XmmPackedMaddWd3 { dst, src1, src2 } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_madd_wd(a, b);
+                }
+                Op::XmmPackedMulUdq3 { dst, src1, src2 } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_muludq(a, b);
+                }
+                Op::XmmPackedSadbw3 { dst, src1, src2 } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
                         XmmMem::Xmm(s) => self.xmm[*s as usize],
                         XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
                     };

@@ -2576,6 +2576,24 @@ aliasing shapes × 10 shift amounts spanning 0, within-16, exactly 16,
 **Counts.** vmguard-lift 30 · vmguard-compile 208 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 85 — VEX.128 integer multiply/sum family (3-operand)
+
+Three VEX ops in one increment, each a three-operand version of its SSE
+form lowered through the scratch XMM reusing the existing VM opcode (no
+new opcodes): `Op::XmmPackedMaddWd3` (VPMADDWD — signed word
+multiply-add to dwords), `Op::XmmPackedMulUdq3` (VPMULUDQ — unsigned
+even-dword multiply to qwords), `Op::XmmPackedSadbw3` (VPSADBW — sum of
+absolute byte differences per 64-bit half). Register and memory src2.
+2 new pipeline tests (210 total): `vex_madd_mul_sad_ground_truth`
+(VPMADDWD `2*5+3*7=31`, VPMULUDQ `dst==src2` with the d0/d2 lane
+selection pinned, VPSADBW `|10-3|*8=56`) and a 6-variant sweep across
+all three ops and aliasing shapes. (A hand-computed VPMULUDQ constant
+was corrected mid-increment: the second multiplicand belongs in dword2,
+bits 64–95, not dword3 — the random sweep had already agreed.)
+
+**Counts.** vmguard-lift 30 · vmguard-compile 210 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

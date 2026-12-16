@@ -4713,6 +4713,71 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn vex_madd_mul_sad_ground_truth() {
+    // VPMADDWD xmm0, xmm1, xmm2: dword0 = a.w0*b.w0 + a.w1*b.w1 (signed).
+    let b = asm(|a| a.vpmaddwd(xmm0, xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpmaddwd should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128; // overwritten
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0003_0002u128; // words w0=2,w1=3
+    m.xmm[2] = 0x0000_0000_0000_0000_0000_0000_0007_0005u128; // words w0=5,w1=7
+    assert!(m.run(&l.ops));
+    // 2*5 + 3*7 = 31 = 0x1F
+    assert_eq!(m.xmm[0], 0x0000_0000_0000_0000_0000_0000_0000_001Fu128, "vpmaddwd dword0");
+
+    // VPMULUDQ xmm0, xmm1, xmm0 (dst==src2): qword0 = d0*d0, qword1 = d2*d2 (unsigned).
+    let b = asm(|a| a.vpmuludq(xmm0, xmm1, xmm0).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_0000_0002_0000_0000_FFFF_FFFFu128; // src1 d0=0xFFFFFFFF, d2=2
+    m.xmm[0] = 0x0000_0000_0000_0002_0000_0000_FFFF_FFFFu128; // src2(=dst) same
+    assert!(m.run(&l.ops));
+    // 0xFFFFFFFF^2 = 0xFFFFFFFE00000001 ; 2*2 = 4
+    assert_eq!(
+        m.xmm[0], 0x0000_0000_0000_0004_FFFF_FFFE_0000_0001u128,
+        "vpmuludq dst==src2"
+    );
+
+    // VPSADBW xmm0, xmm1, xmm2: low qword = sum|a-b| over bytes 0..7.
+    let b = asm(|a| a.vpsadbw(xmm0, xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_0000_0000_0A0A_0A0A_0A0A_0A0Au128; // low 8 bytes = 10
+    m.xmm[2] = 0x0000_0000_0000_0000_0303_0303_0303_0303u128; // low 8 bytes = 3
+    assert!(m.run(&l.ops));
+    // |10-3|=7, x8 = 56 = 0x38 in low qword; high qword 0.
+    assert_eq!(m.xmm[0], 0x0000_0000_0000_0000_0000_0000_0000_0038u128, "vpsadbw low qword");
+}
+
+#[test]
+fn vex_madd_mul_sad_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vpmaddwd", |a| a.vpmaddwd(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vpmaddwd_d_s1", |a| a.vpmaddwd(xmm0, xmm0, xmm1).map(|_| ())),
+        ("vpmuludq", |a| a.vpmuludq(xmm3, xmm4, xmm5).map(|_| ())),
+        ("vpmuludq_d_s2", |a| a.vpmuludq(xmm6, xmm7, xmm6).map(|_| ())),
+        ("vpsadbw", |a| a.vpsadbw(xmm8, xmm9, xmm10).map(|_| ())),
+        ("vpsadbw_same", |a| a.vpsadbw(xmm0, xmm0, xmm0).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_3D54u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..40 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_palignr_ground_truth() {
     // VPALIGNR xmm0, xmm1, xmm2, 4: concat(src1:src2), src1 high / src2 low, >> 4 bytes.
     let b = asm(|a| a.vpalignr(xmm0, xmm1, xmm2, 4u32).map(|_| ()));

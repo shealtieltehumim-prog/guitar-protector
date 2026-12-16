@@ -1897,6 +1897,42 @@ impl Compiler {
                     self.b.xmm_psadbw_rm(*dst, addr);
                 }
             },
+            Op::XmmPackedMaddWd3 { dst, src1, src2 } => {
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_pmaddwd_rr(VEX_SCRATCH, *s),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pmaddwd_rm(VEX_SCRATCH, addr);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
+            Op::XmmPackedMulUdq3 { dst, src1, src2 } => {
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_pmuludq_rr(VEX_SCRATCH, *s),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pmuludq_rm(VEX_SCRATCH, addr);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
+            Op::XmmPackedSadbw3 { dst, src1, src2 } => {
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_psadbw_rr(VEX_SCRATCH, *s),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_psadbw_rm(VEX_SCRATCH, addr);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmShuffleBytes { dst, src } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_pshufb_rr(*dst, *s),
                 XmmMem::Mem(m) => {
