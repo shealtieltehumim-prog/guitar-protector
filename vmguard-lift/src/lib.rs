@@ -500,6 +500,8 @@ pub enum Op {
     },
     /// `dst = cc ? 1 : 0` — SETcc into an 8-bit register (no flags).
     Setcc { cc: Cc, dst: Gpr },
+    /// `[mem] = cc ? 1 : 0` — SETcc storing a byte to memory (no flags).
+    SetccMem { cc: Cc, mem: MemRef },
     /// `dst = cc ? src : dst` — CMOVcc (no flags). The destination is always
     /// written (so a 32-bit CMOV zero-extends even when not taken, matching
     /// the CPU — the differential test confirms this).
@@ -3379,7 +3381,10 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
             if instr.op_count() == 1 {
                 return match dst_reg(instr) {
                     Some(dst) => Op::Setcc { cc, dst },
-                    None => unsupported(instr),
+                    None => match (instr.op_kind(0), mem_ref(instr)) {
+                        (OpKind::Memory, Some(mem)) => Op::SetccMem { cc, mem },
+                        _ => unsupported(instr),
+                    },
                 };
             }
             if instr.op_count() == 2 {
@@ -4023,6 +4028,11 @@ impl Machine {
                 Op::Setcc { cc, dst } => {
                     let v = cc.eval(self) as u64;
                     self.write(*dst, v);
+                }
+                Op::SetccMem { cc, mem } => {
+                    let v = cc.eval(self) as u64;
+                    let addr = self.ea(mem);
+                    self.store(addr, Width::W8, v);
                 }
                 Op::Cmov { cc, dst, src } => {
                     // Always write: a 32-bit CMOV zero-extends even when the

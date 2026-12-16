@@ -930,6 +930,42 @@ fn carry_flag_ops() {
 }
 
 #[test]
+fn setcc_mem() {
+    // SETE [rbx]: writes byte 1 when ZF=1, byte 0 when ZF=0 (no flags touched).
+    let b = asm(|a| a.sete(byte_ptr(rbx)));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "setcc mem should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE + 64;
+    m.zf = true;
+    m.seed_mem(MEM_BASE, &[0u8; MEM_LEN]);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.load(MEM_BASE + 64, Width::W8), 1, "sete mem ZF=1 → 1");
+
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE + 64;
+    m.zf = false;
+    let mut seed = [0u8; MEM_LEN];
+    seed[64] = 0xFF; // proves SETcc writes a 0, not leaves the old byte
+    m.seed_mem(MEM_BASE, &seed);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.load(MEM_BASE + 64, Width::W8), 0, "sete mem ZF=0 → 0");
+
+    // Differential across random flag states for several conditions.
+    let cases = vec![
+        mem("sete [rbx]", asm(|a| a.sete(byte_ptr(rbx)))),
+        mem("setne [rbx]", asm(|a| a.setne(byte_ptr(rbx)))),
+        mem("setb [rbx]", asm(|a| a.setb(byte_ptr(rbx)))),
+        mem("setl [rbx]", asm(|a| a.setl(byte_ptr(rbx)))),
+        mem("setg [rbx+3]", asm(|a| a.setg(byte_ptr(rbx + 3)))),
+        mem("setle [rbx]", asm(|a| a.setle(byte_ptr(rbx)))),
+    ];
+    for c in &cases {
+        run_case(c, 64, 0x05E7_9A7 ^ c.name.len() as u64);
+    }
+}
+
+#[test]
 fn shifts_cl() {
     // CL-count shifts: run_case's random RCX exercises counts 0, 1 and >1.
     // Compared against Machine on all six flags (AF unchanged on both).

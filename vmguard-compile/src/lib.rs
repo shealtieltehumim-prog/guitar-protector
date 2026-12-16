@@ -1476,6 +1476,11 @@ impl Compiler {
                 let cond = self.eval_cc(*cc);
                 self.write_gpr(*dst, Width::W8, cond);
             }
+            Op::SetccMem { cc, mem } => {
+                let cond = self.eval_cc(*cc);
+                let addr = self.effective_addr(mem);
+                self.b.store(addr, cond, MemWidth::B1);
+            }
             Op::Cmov { cc, dst, src } => {
                 let cond = self.eval_cc(*cc);
                 let srcval = self.operand(*src, dst.width);

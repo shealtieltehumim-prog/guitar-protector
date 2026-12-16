@@ -2896,6 +2896,22 @@ the complement path is checked for both input polarities.
 **Counts.** vmguard-lift 30 · vmguard-compile 268 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 116 — SETcc with memory destination
+
+`Op::SetccMem { cc, mem }` — `[mem] = cc ? 1 : 0`, a one-byte store, no
+flags (the register form was already `Op::Setcc`; memory dst previously
+fell through to unsupported). The lifter now routes a single-operand
+SETcc whose destination is memory here, reusing the shared condition
+decode. The compiler emits the same `eval_cc` 0/1 value and stores one
+byte (`MemWidth::B1`); the reference `Machine` mirrors it. 1 new pipeline
+test (269 total): `setcc_mem` pins `SETE [rbx]` writing 1 on ZF and
+overwriting a pre-set `0xFF` with 0 when ZF is clear, then a 6-condition
+`run_case` differential (sete/setne/setb/setl/setg/setle) over random
+flags and seeded memory.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 269 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate
