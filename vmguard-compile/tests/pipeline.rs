@@ -4753,6 +4753,68 @@ fn nontemporal_move_aliases() {
 }
 
 #[test]
+fn mulx_ground_truth() {
+    // MULX eax, ecx, ebx: hi=eax, lo=ecx, src=ebx, implicit multiplicand edx.
+    // edx=0xFFFFFFFF * ebx=0xFFFFFFFF = 0xFFFFFFFE00000001 → lo=1, hi=0xFFFFFFFE.
+    let b = asm(|a| a.mulx(eax, ecx, ebx).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "mulx should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[2] = 0xFFFF_FFFF; // edx (implicit)
+    m.gpr[3] = 0xFFFF_FFFF; // ebx (src)
+    m.cf = true; // must be preserved (MULX sets no flags)
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[1], 0x0000_0001, "mulx lo (ecx)");
+    assert_eq!(m.gpr[0], 0xFFFF_FFFE, "mulx hi (eax)");
+    assert!(m.cf, "mulx leaves flags untouched");
+
+    // 64-bit: MULX rax, rcx, rbx. rdx=0xFFFF.. * rbx=2 = 0x1_FFFFFFFFFFFFFFFE.
+    let b = asm(|a| a.mulx(rax, rcx, rbx).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[2] = 0xFFFF_FFFF_FFFF_FFFF; // rdx
+    m.gpr[3] = 2; // rbx
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[1], 0xFFFF_FFFF_FFFF_FFFE, "mulx64 lo (rcx)");
+    assert_eq!(m.gpr[0], 0x1, "mulx64 hi (rax)");
+
+    // dst_hi == dst_lo: the high half wins.
+    let b = asm(|a| a.mulx(eax, eax, ebx).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[2] = 0xFFFF_FFFF;
+    m.gpr[3] = 0xFFFF_FFFF;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0xFFFF_FFFE, "mulx same dst → high half");
+}
+
+#[test]
+fn mulx_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("mulx_r32", |a| a.mulx(eax, ecx, ebx).map(|_| ())),
+        ("mulx_r32_ext", |a| a.mulx(r8d, r9d, r10d).map(|_| ())),
+        ("mulx_r64", |a| a.mulx(rax, rcx, rbx).map(|_| ())),
+        ("mulx_r64_ext", |a| a.mulx(r8, r9, r11).map(|_| ())),
+        ("mulx_same_dst", |a| a.mulx(eax, eax, ebx).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_3017u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..32 {
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [true, true, true, true, true, true], [0u128; 16], None);
+        }
+    }
+}
+
+#[test]
 fn rorx_ground_truth() {
     // RORX eax, ebx, 4: ror32(0x12345678, 4) = 0x81234567. No flags.
     let b = asm(|a| a.rorx(eax, ebx, 4u32).map(|_| ()));

@@ -2722,6 +2722,25 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 108 — BMI2 MULX (unsigned wide multiply, flag-free)
+
+`Op::Mulx { dst_hi, dst_lo, src, width }` — unsigned `rDX * src` (rDX
+the implicit multiplicand) producing the full double-width product with
+its low half in dst_lo and high half in dst_hi, affecting **no** flags.
+Lowered via the existing `mul_lo`/`mul_hi` VM ops with the flag emission
+omitted (no new opcode); r/m source. The lo-then-hi write order means a
+shared destination (`dst_hi == dst_lo`) keeps the high half, per the
+SDM. 2 new pipeline tests (255 total): `mulx_ground_truth`
+(`0xFFFFFFFF²` → lo 1 / hi 0xFFFFFFFE with a pre-set CF surviving, a
+64-bit `0xFFFF…FFFF×2`, and the shared-destination high-half case) and a
+5-variant sweep over r32/r64, extended registers and the shared-dest
+form, run with all flags pre-set to confirm none are touched.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 255 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes. — **BMI1/BMI2 now
+complete except BEXTR and BZHI** (both carry a defined ZF/CF this pass
+will add next).
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

@@ -424,6 +424,10 @@ pub enum Op {
     /// BMI2 RORX: `dst = rotate_right(src, imm & (bits-1))`, affects **no** flags.
     /// `src` is an r/m.
     Rorx { dst: Gpr, src: AluSrc, imm: u8, width: Width },
+    /// BMI2 MULX: unsigned `rDX * src` → `(dst_hi:dst_lo)` full double-width
+    /// product, affecting **no** flags. The multiplicand rDX is implicit; `src`
+    /// is an r/m. If `dst_hi == dst_lo`, the high half is written.
+    Mulx { dst_hi: Gpr, dst_lo: Gpr, src: AluSrc, width: Width },
     /// ALU where one operand is memory: `dst = dst <kind> src` at `width`,
     /// setting flags like [`Op::Alu`]. `writeback == false` is CMP/TEST.
     /// Exactly one of `dst`/`src` is memory (as x86 requires).
@@ -1038,6 +1042,33 @@ fn lift_alu(instr: &Instruction, kind: AluKind, writeback: bool) -> Op {
         },
         _ => unsupported(instr),
     }
+}
+
+fn lift_mulx(instr: &Instruction) -> Op {
+    // MULX dst_hi, dst_lo, src(r/m) — implicit multiplicand rDX; r32/r64, no flags.
+    let dst_hi = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let dst_lo = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) if g.width == dst_hi.width => g,
+            _ => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    let src = match instr.op_kind(2) {
+        OpKind::Register => match map_reg(instr.op_register(2)) {
+            Some(g) if g.width == dst_hi.width => AluSrc::Reg(g),
+            _ => return unsupported(instr),
+        },
+        OpKind::Memory => match mem_ref(instr) {
+            Some(m) => AluSrc::Mem(m),
+            None => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    Op::Mulx { dst_hi, dst_lo, src, width: dst_hi.width }
 }
 
 fn lift_rorx(instr: &Instruction) -> Op {
@@ -3220,6 +3251,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Shrx => lift_shiftx(instr, ShiftKind::Shr),
         Mnemonic::Sarx => lift_shiftx(instr, ShiftKind::Sar),
         Mnemonic::Rorx => lift_rorx(instr),
+        Mnemonic::Mulx => lift_mulx(instr),
         Mnemonic::Bswap => match dst_reg(instr) {
             // BSWAP is defined only for 32- and 64-bit registers.
             Some(dst) if matches!(dst.width, Width::W32 | Width::W64) => {
@@ -3677,6 +3709,19 @@ impl Machine {
                     let n = (*imm as u32) & (bits - 1);
                     let r = if n == 0 { a } else { ((a >> n) | (a << (bits - n))) & mask };
                     self.write(*dst, r);
+                }
+                Op::Mulx { dst_hi, dst_lo, src, width } => {
+                    let w = *width;
+                    let m = w.mask();
+                    let bits = w.bits();
+                    let a = self.read(Gpr { idx: RDX, width: w }) & m; // implicit rDX
+                    let b = self.read_alusrc(*src, w) & m;
+                    let full = (a as u128) * (b as u128);
+                    let lo = (full as u64) & m;
+                    let hi = ((full >> bits) as u64) & m;
+                    // Write lo then hi: if dst_hi == dst_lo, the high half wins (per SDM).
+                    self.write(*dst_lo, lo);
+                    self.write(*dst_hi, hi);
                 }
                 Op::Shift { kind, dst, count } => {
                     let w = dst.width;

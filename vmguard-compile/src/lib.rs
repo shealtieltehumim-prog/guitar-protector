@@ -1385,6 +1385,20 @@ impl Compiler {
                     self.write_gpr(*dst, *width, res);
                 }
             }
+            Op::Mulx { dst_hi, dst_lo, src, width } => {
+                // Unsigned wide multiply rDX * src; no flags. Write lo then hi so a
+                // shared destination keeps the high half (per SDM).
+                let w = mem_width(*width);
+                let rdx = Gpr { idx: RDX, width: *width };
+                let a = self.read_gpr(rdx, *width);
+                let b = self.read_alusrc(*src, *width);
+                let low = self.b.reg();
+                self.b.mul_lo(low, a, b, w);
+                let high = self.b.reg();
+                self.b.mul_hi(high, a, b, w);
+                self.write_gpr(*dst_lo, *width, low);
+                self.write_gpr(*dst_hi, *width, high);
+            }
             Op::Shift { kind, dst, count } => self.lower_shift(*kind, *dst, *count)?,
             Op::Rotate { kind, dst, count } => self.lower_rotate(*kind, *dst, *count)?,
             Op::RotateCarry { kind, dst, count } => self.lower_rotate_carry(*kind, *dst, *count)?,
