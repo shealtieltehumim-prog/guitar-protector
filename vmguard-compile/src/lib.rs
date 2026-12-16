@@ -1175,6 +1175,11 @@ impl Compiler {
             UnKind::Not => {
                 self.b.not(res, a); // NOT affects no flags
             }
+            UnKind::Bswap => {
+                // Byte reversal; no flags. nbytes = 4 or 8 (lift restricts width).
+                let nbytes = (width.bits() / 8) as u8;
+                self.b.bswap(res, a, nbytes);
+            }
         }
         self.write_gpr(dst, width, res);
     }

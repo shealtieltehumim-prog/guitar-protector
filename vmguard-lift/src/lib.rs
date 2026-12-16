@@ -164,6 +164,8 @@ pub enum UnKind {
     Dec,
     Neg,
     Not,
+    /// BSWAP — reverse byte order of a 32/64-bit register. Sets no flags.
+    Bswap,
 }
 
 /// Shift kind.
@@ -3091,6 +3093,13 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Dec => lift_unary(instr, UnKind::Dec),
         Mnemonic::Neg => lift_unary(instr, UnKind::Neg),
         Mnemonic::Not => lift_unary(instr, UnKind::Not),
+        Mnemonic::Bswap => match dst_reg(instr) {
+            // BSWAP is defined only for 32- and 64-bit registers.
+            Some(dst) if matches!(dst.width, Width::W32 | Width::W64) => {
+                Op::Unary { kind: UnKind::Bswap, dst }
+            }
+            _ => unsupported(instr),
+        },
         Mnemonic::Movzx => lift_ext(instr, false),
         Mnemonic::Movsx | Mnemonic::Movsxd => lift_ext(instr, true),
         Mnemonic::Shl => lift_shift(instr, ShiftKind::Shl),
@@ -4629,6 +4638,11 @@ impl Machine {
             }
             // NOT affects no flags.
             UnKind::Not => (!a) & mask,
+            // BSWAP reverses byte order; sets no flags. (Lift restricts to 32/64.)
+            UnKind::Bswap => match w {
+                Width::W64 => a.swap_bytes(),
+                _ => ((a as u32).swap_bytes() as u64) & mask,
+            },
         }
     }
 

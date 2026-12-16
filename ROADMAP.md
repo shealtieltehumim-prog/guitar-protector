@@ -2722,6 +2722,25 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 103 — BSWAP (byte-order reversal)
+
+A pivot from the (now effectively complete) 128-bit SIMD surface back to
+plain scalar-integer coverage, where several common instructions were
+still unlifted. BSWAP reverses the byte order of a 32- or 64-bit
+register and sets no flags, so it threads through the existing
+`UnKind`/`Op::Unary` path (like NOT) with a **new VM opcode** BSWAP
+(0x87) whose dispatch is Rust's unambiguous `swap_bytes()`. Register
+only (16-bit BSWAP is architecturally undefined and left unsupported);
+a 32-bit BSWAP clears the upper 32 bits per the usual rule. 2 new
+pipeline tests (245 total): `bswap_ground_truth` (`0x…11223344 →
+0x44332211` with upper cleared for r32, `0x0011…6677 → 0x7766…1100` for
+r64) and a 4-variant random sweep over r32/r64 including an extended
+register. (CMOVcc was found already implemented via the shared
+condition-code path, so it needed nothing.)
+
+**Counts.** vmguard-lift 30 · vmguard-compile 245 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 102 — non-temporal / unaligned move aliases (pure-frontend)
 
 LDDQU and MOVNTDQA (128-bit loads), MOVNTDQ/MOVNTPS/MOVNTPD (128-bit

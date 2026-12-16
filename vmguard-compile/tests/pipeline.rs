@@ -4753,6 +4753,51 @@ fn nontemporal_move_aliases() {
 }
 
 #[test]
+fn bswap_ground_truth() {
+    // BSWAP r32: reverse the 4 low bytes.
+    let b = asm(|a| a.bswap(eax).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "bswap r32 should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[0] = 0xDEAD_BEEF_1122_3344; // only low 32 matter; upper must be cleared
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x0000_0000_4433_2211, "bswap eax reverses 4 bytes, clears upper");
+
+    // BSWAP r64: reverse all 8 bytes.
+    let b = asm(|a| a.bswap(rax).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[0] = 0x0011_2233_4455_6677;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x7766_5544_3322_1100, "bswap rax reverses 8 bytes");
+}
+
+#[test]
+fn bswap_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("bswap_eax", |a| a.bswap(eax).map(|_| ())),
+        ("bswap_r11d", |a| a.bswap(r11d).map(|_| ())),
+        ("bswap_rax", |a| a.bswap(rax).map(|_| ())),
+        ("bswap_rbx", |a| a.bswap(rbx).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_B5A7u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..32 {
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], [0u128; 16], None);
+        }
+    }
+}
+
+#[test]
 fn crc32_ground_truth() {
     // Anchor the exact reflected Castagnoli polynomial: crc32 eax, bl with
     // eax=0 and bl=0x80 produces exactly the poly 0x82F63B78 (a single XOR at

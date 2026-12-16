@@ -419,6 +419,9 @@ pub const XMM_MPSADBW_RM: u8 = 0x85;
 /// into `dst`'s CRC (reflected Castagnoli poly 0x82F63B78, no pre/post XOR —
 /// the bare x86 CRC32 instruction). Result is the 32-bit CRC, high bits zeroed.
 pub const CRC32: u8 = 0x86;
+/// `BSWAP dst_reg, src_reg, nbytes` — reverse the byte order of `src`'s low
+/// `nbytes` (4 or 8) bytes into `dst`. Sets no flags.
+pub const BSWAP: u8 = 0x87;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1689,6 +1692,12 @@ impl Builder {
     }
     pub fn crc32(&mut self, dst: Reg, src: Reg, nbytes: u8) {
         self.u8(CRC32);
+        self.r(dst);
+        self.r(src);
+        self.u8(nbytes);
+    }
+    pub fn bswap(&mut self, dst: Reg, src: Reg, nbytes: u8) {
+        self.u8(BSWAP);
         self.r(dst);
         self.r(src);
         self.u8(nbytes);
@@ -3123,6 +3132,13 @@ impl Vm {
                     let nbytes = c.u8()?;
                     let crc_in = (self.get(dst)? & 0xFFFF_FFFF) as u32;
                     self.set(dst, crc32_accumulate(crc_in, data, nbytes as u32) as u64)?;
+                }
+                BSWAP => {
+                    let dst = c.reg()?;
+                    let src = self.get(c.reg()?)?;
+                    let nbytes = c.u8()?;
+                    let r = if nbytes == 8 { src.swap_bytes() } else { (src as u32).swap_bytes() as u64 };
+                    self.set(dst, r)?;
                 }
                 XMM_CMP_RR => {
                     let (cf, pf, zf) = (c.reg()?, c.reg()?, c.reg()?);
