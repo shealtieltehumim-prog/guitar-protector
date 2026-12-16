@@ -4713,6 +4713,67 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn vex_blendvar_ground_truth() {
+    // VPBLENDVB xmm0, xmm1, xmm2, xmm3: per byte, mask high bit → src2 else src1.
+    let b = asm(|a| a.vpblendvb(xmm0, xmm1, xmm2, xmm3).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpblendvb should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDEAD_BEEF_DEAD_BEEF_DEAD_BEEF_DEAD_BEEFu128; // overwritten
+    m.xmm[1] = 0x1111_1111_1111_1111_1111_1111_1111_1111u128; // src1 bytes 0x11
+    m.xmm[2] = 0x2222_2222_2222_2222_2222_2222_2222_2222u128; // src2 bytes 0x22
+    m.xmm[3] = 0x0000_0000_0000_0000_0000_0000_7FFF_0080u128; // mask bytes 0x80,0,0xFF,0x7F
+    assert!(m.run(&l.ops));
+    // byte0(0x80→src2=22), byte1(0→src1=11), byte2(0xFF→22), byte3(0x7F→11), rest src1=11
+    assert_eq!(
+        m.xmm[0], 0x1111_1111_1111_1111_1111_1111_1122_1122u128,
+        "vpblendvb per-byte mask"
+    );
+
+    // VBLENDVPD xmm0, xmm1, xmm2, xmm3: per qword, mask bit63 → src2 else src1.
+    let b = asm(|a| a.vblendvpd(xmm0, xmm1, xmm2, xmm3).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x1111_1111_1111_1111_AAAA_AAAA_AAAA_AAAAu128; // src1 qw0=AA.., qw1=11..
+    m.xmm[2] = 0x2222_2222_2222_2222_BBBB_BBBB_BBBB_BBBBu128; // src2 qw0=BB.., qw1=22..
+    m.xmm[3] = 0x0000_0000_0000_0000_8000_0000_0000_0000u128; // mask qw0 set, qw1 clear
+    assert!(m.run(&l.ops));
+    // qw0 → src2 (BB..), qw1 → src1 (11..)
+    assert_eq!(
+        m.xmm[0], 0x1111_1111_1111_1111_BBBB_BBBB_BBBB_BBBBu128,
+        "vblendvpd per-qword mask"
+    );
+}
+
+#[test]
+fn vex_blendvar_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vpblendvb", |a| a.vpblendvb(xmm0, xmm1, xmm2, xmm3).map(|_| ())),
+        ("vblendvps", |a| a.vblendvps(xmm4, xmm5, xmm6, xmm7).map(|_| ())),
+        ("vblendvpd", |a| a.vblendvpd(xmm8, xmm9, xmm10, xmm11).map(|_| ())),
+        ("vpblendvb_d_s1", |a| a.vpblendvb(xmm0, xmm0, xmm1, xmm2).map(|_| ())),
+        ("vpblendvb_d_s2", |a| a.vpblendvb(xmm0, xmm1, xmm0, xmm2).map(|_| ())),
+        ("vblendvps_d_mask", |a| a.vblendvps(xmm3, xmm4, xmm5, xmm3).map(|_| ())),
+        ("vpblendvb_same", |a| a.vpblendvb(xmm6, xmm6, xmm6, xmm6).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_B1A4u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..40 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_dp_ground_truth() {
     let mk4 = |a: f32, b: f32, c: f32, d: f32| {
         (f32::to_bits(a) as u128)

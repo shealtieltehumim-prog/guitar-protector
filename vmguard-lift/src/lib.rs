@@ -778,6 +778,7 @@ pub enum Op {
     /// register XMM0 selects `src` (1) or `dst` (0). `src` is an XMM reg or
     /// m128.
     XmmBlendVar { lane_bytes: u8, dst: u8, src: XmmMem },
+    XmmBlendVar3 { lane_bytes: u8, dst: u8, src1: u8, src2: XmmMem, mask: u8 },
     /// ROUNDPS/ROUNDPD/ROUNDSS/ROUNDSD — round FP lanes to integer values by
     /// `mode` (0 nearest-even, 1 floor, 2 ceil, 3 truncate). `packed` rounds
     /// every lane; otherwise only the low lane is rounded and the rest of
@@ -1371,6 +1372,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pblendw | Blendps | Blendpd => true,
         Vpblendw | Vblendps | Vblendpd => instr.op_register(0).is_xmm(),
         Pblendvb | Blendvps | Blendvpd => true,
+        Vpblendvb | Vblendvps | Vblendvpd => instr.op_register(0).is_xmm(),
         Roundps | Roundpd | Roundss | Roundsd => true,
         Vroundps | Vroundpd | Vroundss | Vroundsd => instr.op_register(0).is_xmm(),
         Dpps | Dppd => true,
@@ -2221,6 +2223,38 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmBlendVar { lane_bytes, dst, src };
+        }
+        Vpblendvb | Vblendvps | Vblendvpd => {
+            // 4-operand: op0=dst, op1=src1, op2=src2, op3=mask (explicit XMM, is4-encoded).
+            // Per lane, the mask's high bit selects src2 (1) or src1 (0).
+            let lane_bytes = match instr.mnemonic() {
+                Vpblendvb => 1u8,
+                Vblendvps => 4,
+                _ => 8, // Vblendvpd
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            let mask = match instr.op_kind(3) {
+                OpKind::Register => match xmm_idx(instr.op_register(3)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            return Op::XmmBlendVar3 { lane_bytes, dst, src1, src2, mask };
         }
         Roundps | Roundpd | Roundss | Roundsd | Vroundps | Vroundpd => {
             // VROUNDPS/PD are single-source packed rounds — pure-frontend onto the
@@ -3913,6 +3947,15 @@ impl Machine {
                     };
                     let mask = self.xmm[0]; // implicit XMM0
                     self.xmm[*dst as usize] = blend_var(d, s, mask, *lane_bytes);
+                }
+                Op::XmmBlendVar3 { lane_bytes, dst, src1, src2, mask } => {
+                    let d = self.xmm[*src1 as usize]; // mask bit 0 → src1
+                    let s = match src2 {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize], // mask bit 1 → src2
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    let mv = self.xmm[*mask as usize]; // explicit mask register
+                    self.xmm[*dst as usize] = blend_var(d, s, mv, *lane_bytes);
                 }
                 Op::XmmRound { double, packed, mode, dst, src } => {
                     let s = match src {

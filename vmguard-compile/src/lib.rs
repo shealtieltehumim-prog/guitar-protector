@@ -2100,6 +2100,20 @@ impl Compiler {
                     self.b.xmm_blendvar_rm(*dst, addr, 0, *lane_bytes);
                 }
             },
+            Op::XmmBlendVar3 { lane_bytes, dst, src1, src2, mask } => {
+                // 4-operand: mask is an explicit XMM register (0..15, never the scratch).
+                // scratch <- src1 leaves the mask register intact for the blend.
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_blendvar_rr(VEX_SCRATCH, *s, *mask, *lane_bytes),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_blendvar_rm(VEX_SCRATCH, addr, *mask, *lane_bytes);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmRound { double, packed, mode, dst, src } => {
                 let flags = (*double as u8) | ((*packed as u8) << 1);
                 match src {

@@ -2701,6 +2701,27 @@ pd-appropriate immediates on finite seeded values.
 **Counts.** vmguard-lift 30 · vmguard-compile 222 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 92 — VEX.128 variable-mask blends (4-operand)
+
+`Op::XmmBlendVar3 { lane_bytes, dst, src1, src2, mask }` — VPBLENDVB
+(byte lanes), VBLENDVPS (dword), VBLENDVPD (qword): per lane, the mask
+register's high bit selects src2 (1) or src1 (0). Unlike their SSE
+forms (which use the implicit XMM0 as mask), the VEX forms take an
+**explicit fourth XMM register** (is4-encoded in imm8[7:4]). The VM's
+`XMM_BLENDVAR` opcode already carried a mask-register field (the SSE
+lowering just hard-wired it to 0), so this reuses it directly: lowered
+via the scratch XMM (`scratch ← src1; blendvar scratch, src2, mask;
+dst ← scratch`) — the mask register (0..15) never collides with the
+scratch (16) and is read before dst is written, so `dst == mask`,
+`dst == src1`, `dst == src2` all stay exact. No new VM opcode; register
+and memory src2. 2 new pipeline tests (224 total):
+`vex_blendvar_ground_truth` (VPBLENDVB per-byte mask with 0x80/0x00/0xFF/0x7F
+high-bit cases, VBLENDVPD per-qword mask) and a 7-variant sweep covering
+every aliasing shape including `dst == mask`.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 **AVX-128 3-operand build-out — status after inc91.** The VEX.128
 surface now covers, each verified bit-exactly against the reference
 interpreter: bitwise, packed add/sub (incl. saturating), packed
