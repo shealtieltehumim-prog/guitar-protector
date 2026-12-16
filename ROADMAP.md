@@ -2330,6 +2330,34 @@ families (packed FP arith, mul, compare, shuffle, pack, min/max, shifts,
 and the 2-operand VEX moves/converts) follow the same pattern. 256-bit
 YMM remains a separate future step (needs a YMM bank across all layers).
 
+### Increment 70 — packed FP arithmetic: SSE **and** VEX.128 (gap fill)
+
+While starting the VEX FP families this uncovered a real gap: the
+*packed* FP arithmetic ops (ADDPS/ADDPD/SUBPS/SUBPD/MULPS/MULPD/DIVPS/
+DIVPD) were **never implemented even for SSE** — only the scalar
+ADDSS/ADDSD forms existed. Packed FP arith is one of the most common
+things an auto-vectorizer emits, so this closes a bigger hole than most
+of the SSE4 tail. Added in one coherent increment:
+
+* `Op::XmmArithPacked { kind, dst, src, double }` — SSE, 2-operand, every
+  lane `dst[i] = dst[i] OP src[i]` (2×f64 or 4×f32).
+* `Op::XmmArithPacked3 { kind, dst, src1, src2, double }` — VEX.128,
+  3-operand non-destructive, lowered via the scratch XMM.
+
+Both share a new `fp_arith_packed` helper that applies the existing
+bit-exact `fp_scalar` per lane. VM: `XMM_FARITH_P_RR` (0x7A) /
+`XMM_FARITH_P_RM` (0x7B), kind 0 add/1 sub/2 mul/3 div. 128-bit only for
+the VEX forms (`op0.is_xmm()`).
+
+**Tests:** 2 new pipeline tests (180 total). `packed_fp_arith_ground_truth`
+pins ADDPS (4 lanes), MULPD (2 lanes) and a VSUBPS with the `dst == src2`
+alias; `packed_fp_arith_pipeline_agreement` sweeps SSE and VEX add/sub/
+mul/div across the aliasing shapes with the XMM file randomized (Machine
+and VM agree on the same per-lane IEEE results, NaNs included).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 180 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

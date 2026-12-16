@@ -544,6 +544,14 @@ pub enum Op {
     /// on the low 64 (double) or 32 (single) bits, interpreted as IEEE-754,
     /// preserving `dst`'s upper bits. `src` is an XMM register or m64/m32.
     XmmArith { kind: FpArithKind, dst: u8, src: XmmMem, double: bool },
+    /// Packed FP arithmetic: ADDPS/ADDPD/SUBPS/SUBPD/MULPS/MULPD/DIVPS/DIVPD.
+    /// Applies `kind` to every lane (4×f32 or 2×f64 per `double`):
+    /// `dst[i] = dst[i] OP src[i]`. `src` is an XMM reg or m128.
+    XmmArithPacked { kind: FpArithKind, dst: u8, src: XmmMem, double: bool },
+    /// VEX.128 packed FP arithmetic (VADDPS/…/VDIVPD): three-operand
+    /// non-destructive `dst[i] = src1[i] OP src2[i]` over every lane.
+    /// 128-bit only; `src2` an XMM reg or m128.
+    XmmArithPacked3 { kind: FpArithKind, dst: u8, src1: u8, src2: XmmMem, double: bool },
     /// Scalar FP ordered/unordered compare: UCOMISD/UCOMISS/COMISD/COMISS.
     /// Compares the low `double`?64:32 bits of `src1` (XMM reg) against `src2`
     /// (XMM reg or m64/m32) and sets ZF/PF/CF (unordered→all set; a<b→CF;
@@ -1243,6 +1251,10 @@ fn is_sse(instr: &Instruction) -> bool {
     match instr.mnemonic() {
         Movss | Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu => true,
         Addsd | Subsd | Mulsd | Divsd | Addss | Subss | Mulss | Divss => true,
+        Addps | Subps | Mulps | Divps | Addpd | Subpd | Mulpd | Divpd => true,
+        Vaddps | Vsubps | Vmulps | Vdivps | Vaddpd | Vsubpd | Vmulpd | Vdivpd => {
+            instr.op_register(0).is_xmm()
+        }
         Ucomisd | Ucomiss | Comisd | Comiss => true,
         Cvtsi2sd | Cvtsi2ss | Cvtsd2ss | Cvtss2sd => true,
         Cvttsd2si | Cvttss2si | Cvtsd2si | Cvtss2si => true,
@@ -2064,6 +2076,48 @@ fn lift_sse(instr: &Instruction) -> Op {
         return Op::XmmArith { kind, dst, src, double };
     }
 
+    // Packed FP arithmetic (SSE ADDPS/… and VEX VADDPS/…).
+    let packed_arith = match instr.mnemonic() {
+        Addpd | Vaddpd => Some((FpArithKind::Add, true)),
+        Subpd | Vsubpd => Some((FpArithKind::Sub, true)),
+        Mulpd | Vmulpd => Some((FpArithKind::Mul, true)),
+        Divpd | Vdivpd => Some((FpArithKind::Div, true)),
+        Addps | Vaddps => Some((FpArithKind::Add, false)),
+        Subps | Vsubps => Some((FpArithKind::Sub, false)),
+        Mulps | Vmulps => Some((FpArithKind::Mul, false)),
+        Divps | Vdivps => Some((FpArithKind::Div, false)),
+        _ => None,
+    };
+    if let Some((kind, double)) = packed_arith {
+        let vex = matches!(
+            instr.mnemonic(),
+            Vaddps | Vsubps | Vmulps | Vdivps | Vaddpd | Vsubpd | Vmulpd | Vdivpd
+        );
+        let dst = match xmm_operand(instr, 0) {
+            Some(XmmMem::Xmm(d)) => d,
+            _ => return unsupported(instr),
+        };
+        if vex {
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmArithPacked3 { kind, dst, src1, src2, double };
+        }
+        let src = match xmm_operand(instr, 1) {
+            Some(x) => x,
+            None => return unsupported(instr),
+        };
+        return Op::XmmArithPacked { kind, dst, src, double };
+    }
+
     // Data moves.
     let width = match instr.mnemonic() {
         Movss => XmmWidth::W32,
@@ -2857,6 +2911,22 @@ impl Machine {
                     let r = fp_scalar(a, b, *kind, *double);
                     let di = *dst as usize;
                     self.xmm[di] = (self.xmm[di] & !mask) | ((r as u128) & mask);
+                }
+                Op::XmmArithPacked { kind, dst, src, double } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = fp_arith_packed(a, b, *kind, *double);
+                }
+                Op::XmmArithPacked3 { kind, dst, src1, src2, double } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = fp_arith_packed(a, b, *kind, *double);
                 }
                 Op::XmmCompare { src1, src2, double } => {
                     let nbytes = if *double { 8 } else { 4 };
@@ -3657,6 +3727,24 @@ fn fp_scalar(a: u64, b: u64, kind: FpArithKind, double: bool) -> u64 {
         };
         r.to_bits() as u64
     }
+}
+
+/// Packed IEEE-754 arithmetic (ADDPS/…/DIVPD): applies `fp_scalar` to every
+/// lane — 2×f64 or 4×f32 per `double`. Mirrored in vm-core.
+fn fp_arith_packed(a: u128, b: u128, kind: FpArithKind, double: bool) -> u128 {
+    let nbytes = if double { 8u32 } else { 4 };
+    let bits = nbytes * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / nbytes;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = ((a >> shift) & lane_mask) as u64;
+        let bv = ((b >> shift) & lane_mask) as u64;
+        let r = fp_scalar(av, bv, kind, double);
+        out |= ((r as u128) & lane_mask) << shift;
+    }
+    out
 }
 
 /// Scalar FP → signed-integer conversion matching x86 CVT(T)SS/SD2SI. `val`

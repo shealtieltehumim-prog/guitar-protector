@@ -1562,6 +1562,40 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmArithPacked { kind, dst, src, double } => {
+                let k = match kind {
+                    FpArithKind::Add => 0,
+                    FpArithKind::Sub => 1,
+                    FpArithKind::Mul => 2,
+                    FpArithKind::Div => 3,
+                };
+                match src {
+                    XmmMem::Xmm(s) => self.b.xmm_farith_p_rr(*dst, *s, k, *double),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_farith_p_rm(*dst, addr, k, *double);
+                    }
+                }
+            }
+            Op::XmmArithPacked3 { kind, dst, src1, src2, double } => {
+                let k = match kind {
+                    FpArithKind::Add => 0,
+                    FpArithKind::Sub => 1,
+                    FpArithKind::Mul => 2,
+                    FpArithKind::Div => 3,
+                };
+                // VEX 3-operand via the scratch XMM (see XmmBitwise3).
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_farith_p_rr(VEX_SCRATCH, *s, k, *double),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_farith_p_rm(VEX_SCRATCH, addr, k, *double);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmCompare { src1, src2, double } => {
                 match src2 {
                     XmmMem::Xmm(s2) => self.b.xmm_cmp_rr(CF, PF, ZF, *src1, *s2, *double),

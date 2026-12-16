@@ -4482,6 +4482,74 @@ fn pmulhrsw_pipeline_agreement() {
 }
 
 #[test]
+fn packed_fp_arith_ground_truth() {
+    let packf = |a: f32, b: f32, c: f32, d: f32| -> u128 {
+        (f32::to_bits(a) as u128)
+            | ((f32::to_bits(b) as u128) << 32)
+            | ((f32::to_bits(c) as u128) << 64)
+            | ((f32::to_bits(d) as u128) << 96)
+    };
+    // ADDPS (SSE, 2-operand): dst = dst + src per lane.
+    let b = asm(|a| a.addps(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "addps should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = packf(1.0, 2.0, 3.0, 4.0);
+    m.xmm[1] = packf(10.0, 20.0, 30.0, 40.0);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], packf(11.0, 22.0, 33.0, 44.0), "addps all lanes");
+
+    // MULPD (SSE): 2 doubles.
+    let b = asm(|a| a.mulpd(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = ((f64::to_bits(3.0) as u128) << 64) | f64::to_bits(2.0) as u128;
+    m.xmm[1] = ((f64::to_bits(5.0) as u128) << 64) | f64::to_bits(4.0) as u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] as u64, f64::to_bits(8.0), "mulpd lane0 2*4");
+    assert_eq!((m.xmm[0] >> 64) as u64, f64::to_bits(15.0), "mulpd lane1 3*5");
+
+    // VSUBPS (VEX, 3-operand, dst==src2): dst = src1 - original dst, per lane.
+    let b = asm(|a| a.vsubps(xmm0, xmm1, xmm0).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = packf(1.0, 2.0, 3.0, 4.0);
+    m.xmm[1] = packf(10.0, 20.0, 30.0, 40.0);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], packf(9.0, 18.0, 27.0, 36.0), "vsubps dst==src2");
+}
+
+#[test]
+fn packed_fp_arith_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("addps", |a| a.addps(xmm0, xmm1).map(|_| ())),
+        ("subpd", |a| a.subpd(xmm0, xmm1).map(|_| ())),
+        ("mulps", |a| a.mulps(xmm0, xmm1).map(|_| ())),
+        ("divpd", |a| a.divpd(xmm0, xmm1).map(|_| ())),
+        ("vaddps", |a| a.vaddps(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vsubps_d_eq_s2", |a| a.vsubps(xmm0, xmm1, xmm0).map(|_| ())),
+        ("vmulpd_d_eq_s1", |a| a.vmulpd(xmm0, xmm0, xmm1).map(|_| ())),
+        ("vdivps", |a| a.vdivps(xmm3, xmm4, xmm5).map(|_| ())),
+        ("vdivpd", |a| a.vdivpd(xmm6, xmm7, xmm6).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 53));
+        for trial in 0..50 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_paddsub_ground_truth() {
     // VPADDD xmm0, xmm1, xmm2 (distinct): per-dword add, non-destructive.
     let b = asm(|a| a.vpaddd(xmm0, xmm1, xmm2).map(|_| ()));

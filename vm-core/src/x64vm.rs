@@ -380,6 +380,11 @@ pub const XMM_ROUND_RM: u8 = 0x77;
 pub const XMM_DP_RR: u8 = 0x78;
 /// `XMM_DP_RM dst_xmm, addr_reg, imm, double` — same, src from memory.
 pub const XMM_DP_RM: u8 = 0x79;
+/// `XMM_FARITH_P_RR dst_xmm, src_xmm, kind, dbl` — packed FP arithmetic
+/// (ADDPS/…/DIVPD); applies `kind` (0 add/1 sub/2 mul/3 div) to every lane.
+pub const XMM_FARITH_P_RR: u8 = 0x7A;
+/// `XMM_FARITH_P_RM dst_xmm, addr_reg, kind, dbl` — same, src from memory.
+pub const XMM_FARITH_P_RM: u8 = 0x7B;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -465,6 +470,25 @@ fn fp_scalar(a: u64, b: u64, kind: u8, dbl: bool) -> Option<u64> {
         };
         r.to_bits() as u64
     })
+}
+
+/// Packed IEEE-754 arithmetic (ADDPS/…/DIVPD): applies `fp_scalar` to every
+/// lane (2×f64 or 4×f32 per `dbl`). `None` for a bad `kind`. Mirrors the
+/// lifter's `fp_arith_packed`.
+fn fp_arith_packed(a: u128, b: u128, kind: u8, dbl: bool) -> Option<u128> {
+    let nbytes = if dbl { 8u32 } else { 4 };
+    let bits = nbytes * 8;
+    let lane_mask: u128 = (1u128 << bits) - 1;
+    let lanes = 16 / nbytes;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let av = ((a >> shift) & lane_mask) as u64;
+        let bv = ((b >> shift) & lane_mask) as u64;
+        let r = fp_scalar(av, bv, kind, dbl)?;
+        out |= ((r as u128) & lane_mask) << shift;
+    }
+    Some(out)
 }
 
 /// Scalar FP → signed-integer conversion matching x86 CVT(T)SS/SD2SI,
@@ -1405,6 +1429,20 @@ impl Builder {
     }
     pub fn xmm_arith_rm(&mut self, dst: u8, addr: Reg, kind: u8, dbl: bool) {
         self.u8(XMM_ARITH_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(kind);
+        self.u8(dbl as u8);
+    }
+    pub fn xmm_farith_p_rr(&mut self, dst: u8, src: u8, kind: u8, dbl: bool) {
+        self.u8(XMM_FARITH_P_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(kind);
+        self.u8(dbl as u8);
+    }
+    pub fn xmm_farith_p_rm(&mut self, dst: u8, addr: Reg, kind: u8, dbl: bool) {
+        self.u8(XMM_FARITH_P_RM);
         self.u8(dst);
         self.r(addr);
         self.u8(kind);
@@ -2759,6 +2797,19 @@ impl Vm {
                     let r = fp_scalar(a, b, kind, dbl).ok_or(VmError::BadOpcode(kind))?;
                     let cur = self.get_xmm(d);
                     self.set_xmm(d, (cur & !mask) | ((r as u128) & mask));
+                }
+                XMM_FARITH_P_RR => {
+                    let (d, s, kind, dbl) = (c.xmm()?, c.xmm()?, c.u8()?, c.u8()? != 0);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, fp_arith_packed(a, b, kind, dbl).ok_or(VmError::BadOpcode(kind))?);
+                }
+                XMM_FARITH_P_RM => {
+                    let (d, addr_reg, kind, dbl) = (c.xmm()?, c.reg()?, c.u8()?, c.u8()? != 0);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, fp_arith_packed(a, b, kind, dbl).ok_or(VmError::BadOpcode(kind))?);
                 }
                 XMM_CMP_RR => {
                     let (cf, pf, zf) = (c.reg()?, c.reg()?, c.reg()?);
