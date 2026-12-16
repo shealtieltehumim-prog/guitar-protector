@@ -701,6 +701,11 @@ pub enum Op {
     /// uses the same `(dst OP src) ? dst : src` rule as the scalar form (so a
     /// NaN lane or an equal pair yields the `src` lane).
     XmmFpMinMaxPacked { dst: u8, src: XmmMem, is_max: bool, double: bool },
+    /// FP compare with predicate (CMPPS/CMPPD/CMPSS/CMPSD): each compared lane
+    /// becomes all-ones (true) or all-zero (false) per `imm[2:0]` (EQ/LT/LE/
+    /// UNORD/NEQ/NLT/NLE/ORD). `double` picks f64 lanes; `scalar` compares only
+    /// the low lane and preserves `dst`'s upper bits (CMPSS/CMPSD).
+    XmmFpCmp { dst: u8, src: XmmMem, imm: u8, double: bool, scalar: bool },
     /// 128-bit packed bitwise logic: PXOR/PAND/POR/PANDN and the float-typed
     /// aliases XORPS/XORPD/ANDPS/ANDPD/ORPS/ORPD/ANDNPS/ANDNPD. Operates on
     /// the whole 128-bit register: `dst = dst OP src`. `src` is an XMM reg or
@@ -1820,6 +1825,10 @@ fn is_sse(instr: &Instruction) -> bool {
         Minsd | Maxsd | Minss | Maxss => true,
         Sqrtps | Sqrtpd => true,
         Minps | Maxps | Minpd | Maxpd => true,
+        // FP compare-with-predicate. CMPSD shares its mnemonic with the string
+        // instruction; the SSE form is the 3-operand (xmm, xmm/m, imm8) one.
+        Cmpps | Cmppd | Cmpss => true,
+        Cmpsd => instr.op_count() == 3,
         Pxor | Pand | Por | Pandn => true,
         Xorps | Xorpd | Andps | Andpd | Orps | Orpd | Andnps | Andnpd => true,
         // VEX.128 three-operand bitwise (dst must be XMM; 256-bit YMM unsupported).
@@ -2149,6 +2158,19 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmFpMinMaxPacked { dst, src, is_max, double };
+        }
+        Cmpps | Cmppd | Cmpss | Cmpsd => {
+            let double = matches!(instr.mnemonic(), Cmppd | Cmpsd);
+            let scalar = matches!(instr.mnemonic(), Cmpss | Cmpsd);
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmFpCmp { dst, src, imm: instr.immediate8(), double, scalar };
         }
         Pxor | Pand | Por | Pandn | Xorps | Xorpd | Andps | Andpd | Orps | Orpd | Andnps
         | Andnpd => {
@@ -4826,6 +4848,19 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = fp_packed_minmax(a, b, *is_max, *double);
                 }
+                Op::XmmFpCmp { dst, src, imm, double, scalar } => {
+                    let a = self.xmm[*dst as usize];
+                    let nbytes: u8 = if *scalar {
+                        if *double { 8 } else { 4 }
+                    } else {
+                        16
+                    };
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), nbytes),
+                    };
+                    self.xmm[*dst as usize] = fp_cmp_mask(a, b, *imm, *double, *scalar);
+                }
                 Op::XmmBitwise { kind, dst, src } => {
                     let a = self.xmm[*dst as usize];
                     let b = match src {
@@ -7191,6 +7226,63 @@ fn fp_packed_minmax(a: u128, b: u128, is_max: bool, double: bool) -> u128 {
         let av = ((a >> shift) & lane_mask) as u64;
         let bv = ((b >> shift) & lane_mask) as u64;
         out |= ((fp_minmax(av, bv, is_max, double) as u128) & lane_mask) << shift;
+    }
+    out
+}
+
+/// One lane of a CMPPS/CMPPD-style predicate compare. `imm[2:0]` selects
+/// EQ/LT/LE/UNORD/NEQ/NLT/NLE/ORD; the unordered (NaN) results follow x86
+/// exactly (Rust's `<`, `<=`, `==` are false for NaN; `!=` is true). Mirrored
+/// in vm-core.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NLT/NLE are deliberately !(x<y)/!(x<=y): true for NaN, matching x86.
+fn fp_cmp_lane(a: u64, b: u64, imm: u8, double: bool) -> bool {
+    if double {
+        let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+        match imm & 7 {
+            0 => x == y,
+            1 => x < y,
+            2 => x <= y,
+            3 => x.is_nan() || y.is_nan(),
+            4 => x != y,
+            5 => !(x < y),
+            6 => !(x <= y),
+            _ => !(x.is_nan() || y.is_nan()),
+        }
+    } else {
+        let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+        match imm & 7 {
+            0 => x == y,
+            1 => x < y,
+            2 => x <= y,
+            3 => x.is_nan() || y.is_nan(),
+            4 => x != y,
+            5 => !(x < y),
+            6 => !(x <= y),
+            _ => !(x.is_nan() || y.is_nan()),
+        }
+    }
+}
+
+/// CMPPS/CMPPD/CMPSS/CMPSD: each compared lane → all-ones/all-zero per the
+/// predicate. `scalar` compares only the low lane and preserves `dst`'s upper
+/// bits. Mirrored in vm-core.
+fn fp_cmp_mask(dst: u128, src: u128, imm: u8, double: bool, scalar: bool) -> u128 {
+    let bits = if double { 64u32 } else { 32 };
+    let lane_mask: u128 = if double { u64::MAX as u128 } else { 0xFFFF_FFFF };
+    if scalar {
+        let t = fp_cmp_lane((dst & lane_mask) as u64, (src & lane_mask) as u64, imm, double);
+        let low = if t { lane_mask } else { 0 };
+        return (dst & !lane_mask) | low;
+    }
+    let lanes = 128 / bits;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let x = ((dst >> shift) & lane_mask) as u64;
+        let y = ((src >> shift) & lane_mask) as u64;
+        if fp_cmp_lane(x, y, imm, double) {
+            out |= lane_mask << shift;
+        }
     }
     out
 }

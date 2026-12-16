@@ -3327,6 +3327,33 @@ IMUL with a memory operand, XLATB, PUSHFQ/POPFQ, MASKMOVDQU.
 **Counts.** vmguard-lift 32 · vmguard-compile 292 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 135 — CMPPS/CMPPD/CMPSS/CMPSD (predicated FP compare)
+
+The float compare-with-predicate family — ubiquitous in branchy/vectorised
+float code — each compared lane becoming all-ones or all-zero.
+`Op::XmmFpCmp { dst, src, imm, double, scalar }` covers all four: `double`
+selects f64 lanes, `scalar` compares only the low lane and preserves `dst`'s
+upper bits (CMPSS/CMPSD). The predicate is `imm[2:0]` (EQ / LT / LE / UNORD /
+NEQ / NLT / NLE / ORD); the NaN handling of all eight — including the
+unordered-true ones (NEQ/NLT/NLE/UNORD) — was matched bit-for-bit against the
+real `_mm_cmp{eq,lt,le,unord,neq,nlt,nle,ord}_ps/pd` over 30 000 random
+NaN/±0/±Inf cases. New helpers `fp_cmp_lane`/`fp_cmp_mask` mirrored in the
+`Machine` and vm-core, behind new VM opcodes `XMM_FCMP_RR/RM` (0xAA/0xAB).
+CMPSD shares its mnemonic with the string instruction, so `is_sse` gates the
+SSE form on the 3-operand encoding (the string form still routes to
+`Op::String`). 1 new pipeline test (293 total): `fp_cmp_predicate` pins the
+CMPPS EQ and UNORD lane-mask KATs, runs an 8-predicate × {ps,pd,ss,sd}
+differential over an interesting-lane pool (CMPSD emitted as raw `F2 0F C2`
+bytes, since iced's typed `cmpsd()` is the string op), and checks the
+memory-source form.
+
+Remaining deferred: 256-bit YMM (Windows-CI Ctx transfer). Still parked from
+the lift-scan: BT-family + 2-operand IMUL with a memory operand, XLATB,
+PUSHFQ/POPFQ, MASKMOVDQU.
+
+**Counts.** vmguard-lift 32 · vmguard-compile 293 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

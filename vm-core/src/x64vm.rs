@@ -527,6 +527,12 @@ pub const XMM_FSQRT_P_RM: u8 = 0xA7;
 pub const XMM_FMINMAX_P_RR: u8 = 0xA8;
 /// `XMM_FMINMAX_P_RM dst_xmm, addr_reg, is_max, dbl` — same, src from memory.
 pub const XMM_FMINMAX_P_RM: u8 = 0xA9;
+/// `XMM_FCMP_RR dst_xmm, src_xmm, imm, dbl, scalar` — FP compare with predicate
+/// (CMPPS/CMPPD/CMPSS/CMPSD): each compared lane → all-ones/all-zero per
+/// `imm[2:0]`; `scalar` compares only the low lane, preserving `dst`'s upper.
+pub const XMM_FCMP_RR: u8 = 0xAA;
+/// `XMM_FCMP_RM dst_xmm, addr_reg, imm, dbl, scalar` — same, src from memory.
+pub const XMM_FCMP_RM: u8 = 0xAB;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1925,6 +1931,60 @@ fn fp_packed_minmax(a: u128, b: u128, is_max: bool, dbl: bool) -> u128 {
     out
 }
 
+/// One lane of a CMPPS/CMPPD-style predicate compare (`imm[2:0]`:
+/// EQ/LT/LE/UNORD/NEQ/NLT/NLE/ORD). Mirrors the lifter.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NLT/NLE are deliberately !(x<y)/!(x<=y): true for NaN, matching x86.
+fn fp_cmp_lane(a: u64, b: u64, imm: u8, dbl: bool) -> bool {
+    if dbl {
+        let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+        match imm & 7 {
+            0 => x == y,
+            1 => x < y,
+            2 => x <= y,
+            3 => x.is_nan() || y.is_nan(),
+            4 => x != y,
+            5 => !(x < y),
+            6 => !(x <= y),
+            _ => !(x.is_nan() || y.is_nan()),
+        }
+    } else {
+        let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+        match imm & 7 {
+            0 => x == y,
+            1 => x < y,
+            2 => x <= y,
+            3 => x.is_nan() || y.is_nan(),
+            4 => x != y,
+            5 => !(x < y),
+            6 => !(x <= y),
+            _ => !(x.is_nan() || y.is_nan()),
+        }
+    }
+}
+
+/// CMPPS/CMPPD/CMPSS/CMPSD mask. `scalar` compares only the low lane and
+/// preserves `dst`'s upper bits. Mirrors the lifter.
+fn fp_cmp_mask(dst: u128, src: u128, imm: u8, dbl: bool, scalar: bool) -> u128 {
+    let bits = if dbl { 64u32 } else { 32 };
+    let lane_mask: u128 = if dbl { u64::MAX as u128 } else { 0xFFFF_FFFF };
+    if scalar {
+        let t = fp_cmp_lane((dst & lane_mask) as u64, (src & lane_mask) as u64, imm, dbl);
+        let low = if t { lane_mask } else { 0 };
+        return (dst & !lane_mask) | low;
+    }
+    let lanes = 128 / bits;
+    let mut out = 0u128;
+    for i in 0..lanes {
+        let shift = i * bits;
+        let x = ((dst >> shift) & lane_mask) as u64;
+        let y = ((src >> shift) & lane_mask) as u64;
+        if fp_cmp_lane(x, y, imm, dbl) {
+            out |= lane_mask << shift;
+        }
+    }
+    out
+}
+
 /// Scalar FP→FP conversion on raw bits → `(result_bits, dst_bytes)`.
 /// `to_double`=true widens single→double (exact); false narrows double→single
 /// (round-to-nearest). Matches the lifter's `Machine`.
@@ -2409,6 +2469,22 @@ impl Builder {
         self.r(addr);
         self.u8(is_max as u8);
         self.u8(dbl as u8);
+    }
+    pub fn xmm_fcmp_rr(&mut self, dst: u8, src: u8, imm: u8, dbl: bool, scalar: bool) {
+        self.u8(XMM_FCMP_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(imm);
+        self.u8(dbl as u8);
+        self.u8(scalar as u8);
+    }
+    pub fn xmm_fcmp_rm(&mut self, dst: u8, addr: Reg, imm: u8, dbl: bool, scalar: bool) {
+        self.u8(XMM_FCMP_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(imm);
+        self.u8(dbl as u8);
+        self.u8(scalar as u8);
     }
     pub fn xmm_bit_rr(&mut self, dst: u8, src: u8, kind: u8) {
         self.u8(XMM_BIT_RR);
@@ -4155,6 +4231,26 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, fp_packed_minmax(a, b, is_max, dbl));
+                }
+                XMM_FCMP_RR => {
+                    let (d, s, imm, dbl, scalar) =
+                        (c.xmm()?, c.xmm()?, c.u8()?, c.u8()? != 0, c.u8()? != 0);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, fp_cmp_mask(a, b, imm, dbl, scalar));
+                }
+                XMM_FCMP_RM => {
+                    let (d, addr_reg, imm, dbl, scalar) =
+                        (c.xmm()?, c.reg()?, c.u8()?, c.u8()? != 0, c.u8()? != 0);
+                    let addr = self.get(addr_reg)?;
+                    let nbytes = if scalar {
+                        if dbl { 8 } else { 4 }
+                    } else {
+                        16
+                    };
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, nbytes);
+                    self.set_xmm(d, fp_cmp_mask(a, b, imm, dbl, scalar));
                 }
                 XMM_BIT_RR => {
                     let (d, s, kind) = (c.xmm()?, c.xmm()?, c.u8()?);

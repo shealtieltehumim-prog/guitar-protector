@@ -815,6 +815,103 @@ fn mem_read(m: &Machine, addr: u64, n: u64) -> u128 {
 }
 
 #[test]
+fn fp_cmp_predicate() {
+    // CMPPS/CMPPD/CMPSS/CMPSD predicate compares → lane masks. The 8-predicate
+    // per-lane model (incl. NaN handling) was matched bit-for-bit to the real
+    // _mm_cmp{eq,lt,le,unord,neq,nlt,nle,ord}_ps/pd over 30k cases.
+    let pf32 = |v: [f32; 4]| -> u128 {
+        let mut x = 0u128;
+        for (i, f) in v.iter().enumerate() {
+            x |= (f.to_bits() as u128) << (32 * i);
+        }
+        x
+    };
+    // KAT: CMPPS EQ (imm 0) of [1,2,NaN,3] vs [1,9,NaN,3] → lanes 0,3 all-ones.
+    let l = lift(&asm(|a| a.cmpps(xmm0, xmm1, 0u32)), 0x1000);
+    assert!(l.fully_supported, "cmpps should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = pf32([1.0, 2.0, f32::NAN, 3.0]);
+    m.xmm[1] = pf32([1.0, 9.0, f32::NAN, 3.0]);
+    assert!(m.run(&l.ops));
+    assert_eq!(
+        m.xmm[0],
+        0xFFFF_FFFF_0000_0000_0000_0000_FFFF_FFFFu128,
+        "cmpps EQ: lanes 0 and 3 match"
+    );
+    // KAT: CMPPS UNORD (imm 3) → only the NaN lane (2) is all-ones.
+    let l3 = lift(&asm(|a| a.cmpps(xmm0, xmm1, 3u32)), 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = pf32([1.0, 2.0, f32::NAN, 3.0]);
+    m.xmm[1] = pf32([1.0, 9.0, 4.0, 3.0]);
+    assert!(m.run(&l3.ops));
+    assert_eq!(m.xmm[0], 0x0000_0000_FFFF_FFFF_0000_0000_0000_0000u128, "cmpps UNORD: lane 2");
+
+    let pool32: [u32; 6] = [
+        0.0f32.to_bits(),
+        (-0.0f32).to_bits(),
+        1.5f32.to_bits(),
+        f32::NAN.to_bits(),
+        f32::INFINITY.to_bits(),
+        2.0f32.to_bits(),
+    ];
+    let pool64: [u64; 6] = [
+        0.0f64.to_bits(),
+        (-0.0f64).to_bits(),
+        1.5f64.to_bits(),
+        f64::NAN.to_bits(),
+        f64::INFINITY.to_bits(),
+        2.0f64.to_bits(),
+    ];
+    // Differential across all 8 predicates for ps/pd/ss/sd.
+    for pred in 0u32..8 {
+        let forms: &[(&str, Vec<u8>, bool)] = &[
+            ("cmpps", asm(|a| a.cmpps(xmm0, xmm1, pred)), false),
+            ("cmppd", asm(|a| a.cmppd(xmm0, xmm1, pred)), true),
+            ("cmpss", asm(|a| a.cmpss(xmm0, xmm1, pred)), false),
+            // iced's typed `cmpsd()` is the string op; emit SSE CMPSD xmm0,xmm1,imm
+            // directly: F2 0F C2 /r ib (ModRM C1 = xmm0,xmm1) + ret.
+            ("cmpsd", vec![0xF2, 0x0F, 0xC2, 0xC1, pred as u8, 0xC3], true),
+        ];
+        for (name, bytes, dbl) in forms {
+            let lifted = lift(bytes, 0x1000);
+            assert!(lifted.fully_supported, "{name}/{pred} should lift: {:?}", lifted.ops);
+            let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}/{pred}: {e:?}"));
+            let mut rng = Rng(0xCADC_0000u64 ^ (name.len() as u64 * 131) ^ (pred as u64 * 7));
+            for trial in 0..24 {
+                let mut xmm = [0u128; 16];
+                for lane in [0usize, 1] {
+                    let mut v = 0u128;
+                    if *dbl {
+                        for k in 0..2 {
+                            v |= (pool64[(rng.next() % 6) as usize] as u128) << (64 * k);
+                        }
+                    } else {
+                        for k in 0..4 {
+                            v |= (pool32[(rng.next() % 6) as usize] as u128) << (32 * k);
+                        }
+                    }
+                    xmm[lane] = v;
+                }
+                compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+            }
+        }
+    }
+
+    // Memory-source form: CMPPS xmm0,[rbx],imm=1 (LT).
+    let memb = asm(|a| a.cmpps(xmm0, xmmword_ptr(rbx), 1u32));
+    let meml = lift(&memb, 0x1000);
+    assert!(meml.fully_supported);
+    let memp = compile(&meml).unwrap();
+    let mut xmm = [0u128; 16];
+    xmm[0] = pf32([1.0, 9.0, f32::NAN, 2.0]);
+    let mut gpr = [0u64; 16];
+    gpr[3] = MEM_BASE + 64;
+    let mut seed = [0u8; MEM_LEN];
+    seed[64..80].copy_from_slice(&pf32([5.0, 2.0, 1.0, 2.0]).to_le_bytes());
+    compare_once_xmm("cmpps [rbx] lt", 0, &meml, &memp, gpr, [false; 6], xmm, Some(&seed));
+}
+
+#[test]
 fn packed_fp_minmax_sqrt() {
     // Interesting f32/f64 lane patterns (incl. NaN / ±0 / ±Inf / negatives): the
     // per-lane model was matched bit-for-bit to real MIN/MAX/SQRT PS/PD on this

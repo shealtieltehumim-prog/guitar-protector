@@ -2029,6 +2029,13 @@ impl Compiler {
                     self.b.xmm_fminmax_p_rm(*dst, addr, *is_max, *double);
                 }
             },
+            Op::XmmFpCmp { dst, src, imm, double, scalar } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_fcmp_rr(*dst, *s, *imm, *double, *scalar),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_fcmp_rm(*dst, addr, *imm, *double, *scalar);
+                }
+            },
             Op::XmmBitwise { kind, dst, src } => {
                 let k = match kind {
                     XmmBitKind::And => 0,
