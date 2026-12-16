@@ -1798,6 +1798,21 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmPack3 { signed_out, src_bits, dst, src1, src2 } => {
+                // PACK is non-commutative: result low half from src1, high from src2.
+                // scratch <- src1 puts src1 in the "dst" (a) position of XMM_PACK.
+                let flags = (*signed_out as u8) | (((*src_bits == 32) as u8) << 1);
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_pack_rr(VEX_SCRATCH, *s, flags),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pack_rm(VEX_SCRATCH, addr, flags);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmPackedMinMax { max, signed, dst, src, lane_bytes } => {
                 let flags = (*max as u8) | ((*signed as u8) << 1);
                 match src {

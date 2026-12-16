@@ -679,6 +679,7 @@ pub enum Op {
     /// `dst` then `src` into half-width lanes, saturating to the signed
     /// (`signed_out`) or unsigned output range. `src` is an XMM reg or m128.
     XmmPack { signed_out: bool, src_bits: u8, dst: u8, src: XmmMem },
+    XmmPack3 { signed_out: bool, src_bits: u8, dst: u8, src1: u8, src2: XmmMem },
     /// Packed integer min/max: PMIN*/PMAX* over `lane_bytes`-wide lanes
     /// (1/2/4), with `signed` selecting the per-lane comparison. `src` is an
     /// XMM reg or m128. Covers the SSE2 set (PMINUB/PMAXUB/PMINSW/PMAXSW)
@@ -1312,6 +1313,7 @@ fn is_sse(instr: &Instruction) -> bool {
         | Vpminsd | Vpmaxsd | Vpminud | Vpmaxud => instr.op_register(0).is_xmm(),
         Pavgb | Pavgw => true,
         Vpavgb | Vpavgw => instr.op_register(0).is_xmm(),
+        Vpacksswb | Vpackssdw | Vpackuswb | Vpackusdw => instr.op_register(0).is_xmm(),
         Pmaddwd => true,
         Pmuludq => true,
         Psadbw => true,
@@ -1731,6 +1733,29 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedAvg3 { dst, src1, src2, lane_bytes };
+        }
+        Vpacksswb | Vpackssdw | Vpackuswb | Vpackusdw => {
+            let signed_out = matches!(instr.mnemonic(), Vpacksswb | Vpackssdw);
+            let src_bits: u8 = match instr.mnemonic() {
+                Vpackssdw | Vpackusdw => 32,
+                _ => 16, // Vpacksswb | Vpackuswb
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPack3 { signed_out, src_bits, dst, src1, src2 };
         }
         Pmaddwd => {
             let dst = match xmm_operand(instr, 0) {
@@ -3299,6 +3324,14 @@ impl Machine {
                 Op::XmmPack { signed_out, src_bits, dst, src } => {
                     let a = self.xmm[*dst as usize];
                     let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_pack(a, b, *src_bits, *signed_out);
+                }
+                Op::XmmPack3 { signed_out, src_bits, dst, src1, src2 } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
                         XmmMem::Xmm(s) => self.xmm[*s as usize],
                         XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
                     };

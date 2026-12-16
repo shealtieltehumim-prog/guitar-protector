@@ -2467,6 +2467,25 @@ aliasing sweep (distinct / dst==src1 / dst==src2 / all-same).
 **Counts.** vmguard-lift 30 · vmguard-compile 196 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 79 — VEX.128 pack with saturation (3-operand)
+
+`Op::XmmPack3 { signed_out, src_bits, dst, src1, src2 }` —
+VPACKSSWB/VPACKSSDW/VPACKUSWB/VPACKUSDW, three-operand pack of two
+source vectors down to half-width lanes with signed or unsigned
+saturation, via the scratch XMM, reusing `packed_pack` and the
+`XMM_PACK` VM opcode (no new VM opcode). **PACK is non-commutative**:
+result low half comes from src1, high half from src2 — the scratch
+pattern (`scratch ← src1; pack scratch, src2; dst ← scratch`) places
+src1 in the `a` position correctly, and because the scratch copies src1
+*before* touching src2, the `dst == src2` alias is also exact. Register
+and memory `src2`. 2 new pipeline tests (198 total): `vex_pack_ground_truth`
+(full-result VPACKSSWB distinct, pinning the low-from-src1 /
+high-from-src2 ordering, and VPACKUSWB with `dst == src2`) and a
+5-variant aliasing sweep.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 198 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly
