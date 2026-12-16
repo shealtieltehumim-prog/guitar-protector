@@ -487,6 +487,13 @@ pub const XMM_PCMPISTRI_RR: u8 = 0x9C;
 /// `XMM_PCMPISTRI_RM dst_gpr, s1_xmm, addr_reg, cf, zf, sf, of, imm8` — same,
 /// second string from memory.
 pub const XMM_PCMPISTRI_RM: u8 = 0x9D;
+/// `XMM_PCMPISTRM_RR s1_xmm, s2_xmm, cf, zf, sf, of, imm8` — SSE4.2 PCMPISTRM
+/// (implicit-length string compare, mask result → XMM0). Writes the mask to
+/// XMM0 and CF/ZF/SF/OF to the flag regs (AF cleared by caller).
+pub const XMM_PCMPISTRM_RR: u8 = 0x9E;
+/// `XMM_PCMPISTRM_RM s1_xmm, addr_reg, cf, zf, sf, of, imm8` — same, second
+/// string from memory.
+pub const XMM_PCMPISTRM_RM: u8 = 0x9F;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1284,6 +1291,28 @@ fn pcmpistr_flags(op1: u128, op2: u128, imm: u8) -> (bool, bool, bool, bool) {
     let (ir2, len1, len2) = pcmpistr_core(op1, op2, imm);
     let n: u32 = if imm & 1 != 0 { 8 } else { 16 };
     (ir2 != 0, len2 < n, len1 < n, ir2 & 1 != 0)
+}
+
+/// PCMPISTRM mask (→ XMM0): imm[6]=0 gives the IntRes2 bit mask zero-extended in
+/// the low bits; imm[6]=1 expands each set bit to an all-ones element (byte or
+/// word) in place. Mirrored in the lifter.
+fn pcmpistrm_mask(op1: u128, op2: u128, imm: u8) -> u128 {
+    let (ir2, _, _) = pcmpistr_core(op1, op2, imm);
+    let word = imm & 1 != 0;
+    let n = if word { 8 } else { 16 };
+    if imm & 0x40 != 0 {
+        let mut m = 0u128;
+        let lanebits: u128 = if word { 0xFFFF } else { 0xFF };
+        let shift = if word { 16 } else { 8 };
+        for i in 0..n {
+            if (ir2 >> i) & 1 != 0 {
+                m |= lanebits << (shift * i);
+            }
+        }
+        m
+    } else {
+        ir2 as u128
+    }
 }
 
 /// INSERTPS: place the already-selected `sel` dword into `dst` dword `imm[5:4]`,
@@ -2560,6 +2589,28 @@ impl Builder {
     pub fn xmm_pcmpistri_rm(&mut self, dst: Reg, s1: u8, addr: Reg, cf: Reg, zf: Reg, sf: Reg, of: Reg, imm: u8) {
         self.u8(XMM_PCMPISTRI_RM);
         self.r(dst);
+        self.u8(s1);
+        self.r(addr);
+        self.r(cf);
+        self.r(zf);
+        self.r(sf);
+        self.r(of);
+        self.u8(imm);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn xmm_pcmpistrm_rr(&mut self, s1: u8, s2: u8, cf: Reg, zf: Reg, sf: Reg, of: Reg, imm: u8) {
+        self.u8(XMM_PCMPISTRM_RR);
+        self.u8(s1);
+        self.u8(s2);
+        self.r(cf);
+        self.r(zf);
+        self.r(sf);
+        self.r(of);
+        self.u8(imm);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn xmm_pcmpistrm_rm(&mut self, s1: u8, addr: Reg, cf: Reg, zf: Reg, sf: Reg, of: Reg, imm: u8) {
+        self.u8(XMM_PCMPISTRM_RM);
         self.u8(s1);
         self.r(addr);
         self.r(cf);
@@ -4218,6 +4269,34 @@ impl Vm {
                     let b = self.load_mem128(addr, 16);
                     let (fc, fz, fs, fo) = pcmpistr_flags(a, b, imm);
                     self.set(dst, pcmpistri_index(a, b, imm) as u64)?;
+                    self.set(cf, fc as u64)?;
+                    self.set(zf, fz as u64)?;
+                    self.set(sf, fs as u64)?;
+                    self.set(of, fo as u64)?;
+                }
+                XMM_PCMPISTRM_RR => {
+                    let (s1, s2) = (c.xmm()?, c.xmm()?);
+                    let (cf, zf, sf, of) = (c.reg()?, c.reg()?, c.reg()?, c.reg()?);
+                    let imm = c.u8()?;
+                    let a = self.get_xmm(s1);
+                    let b = self.get_xmm(s2);
+                    let (fc, fz, fs, fo) = pcmpistr_flags(a, b, imm);
+                    self.set_xmm(0, pcmpistrm_mask(a, b, imm));
+                    self.set(cf, fc as u64)?;
+                    self.set(zf, fz as u64)?;
+                    self.set(sf, fs as u64)?;
+                    self.set(of, fo as u64)?;
+                }
+                XMM_PCMPISTRM_RM => {
+                    let s1 = c.xmm()?;
+                    let addr_reg = c.reg()?;
+                    let (cf, zf, sf, of) = (c.reg()?, c.reg()?, c.reg()?, c.reg()?);
+                    let imm = c.u8()?;
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(s1);
+                    let b = self.load_mem128(addr, 16);
+                    let (fc, fz, fs, fo) = pcmpistr_flags(a, b, imm);
+                    self.set_xmm(0, pcmpistrm_mask(a, b, imm));
                     self.set(cf, fc as u64)?;
                     self.set(zf, fz as u64)?;
                     self.set(sf, fs as u64)?;

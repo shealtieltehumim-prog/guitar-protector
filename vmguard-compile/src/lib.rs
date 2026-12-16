@@ -2270,6 +2270,17 @@ impl Compiler {
                 }
                 self.clear_flag(AF);
             }
+            Op::XmmPcmpistrm { src1, src2, imm } => {
+                // Implicit XMM0 destination; CF/ZF/SF/OF set by the op, AF cleared.
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_pcmpistrm_rr(*src1, *s, CF, ZF, SF, OF, *imm),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pcmpistrm_rm(*src1, addr, CF, ZF, SF, OF, *imm);
+                    }
+                }
+                self.clear_flag(AF);
+            }
             Op::XmmPackedSadbw { dst, src } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_psadbw_rr(*dst, *s),
                 XmmMem::Mem(m) => {

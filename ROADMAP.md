@@ -3206,6 +3206,25 @@ transfer).
 **Counts.** vmguard-lift 30 · vmguard-compile 285 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 130 — SSE4.2 PCMPISTRM (mask result)
+
+`Op::XmmPcmpistrm { src1, src2, imm }` (implicit-length, mask → XMM0)
+reuses the hardware-verified `pcmpistr_core`; the only new piece is
+`pcmpistrm_mask` (also matched against the real `_mm_cmpistrm` in the
+scratch harness): imm[6]=0 gives the IntRes2 bit mask zero-extended into
+the low bits, imm[6]=1 expands each set bit to an all-ones element (byte
+or word). Compiled to new VM opcodes `XMM_PCMPISTRM_RR/RM` (0x9E/0x9F),
+writing XMM0 plus the same CF/ZF/SF/OF (AF cleared). 1 new pipeline test
+(286 total): `pcmpistrm_kat` pins the EqualEach `"abc"` vs `"abd"` bit
+mask `0xFFFB` and the unit mask `…ff00ffff` (both exact CPU values, with
+the CPU's flags), then an 8-imm-mode random differential and a memory form.
+
+Remaining deferred: the explicit-length PCMPESTRI/M (same core, plus
+EAX/EDX-driven lengths) and 256-bit YMM (Windows-CI Ctx transfer).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 286 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

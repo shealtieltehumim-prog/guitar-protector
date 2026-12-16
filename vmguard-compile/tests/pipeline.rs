@@ -8829,6 +8829,64 @@ fn pcmpistri_kat() {
 }
 
 #[test]
+fn pcmpistrm_kat() {
+    // PCMPISTRM EqualEach, bit mask (imm=0x08): "abc" vs "abd" → XMM0 = 0xFFFB
+    // (match everywhere but position 2). Ground truth read off the real CPU.
+    let b = asm(|a| a.pcmpistrm(xmm1, xmm2, 0x08u32));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pcmpistrm should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDEAD_BEEF; // overwritten
+    m.xmm[1] = 0x0063_6261; // "abc\0…"
+    m.xmm[2] = 0x0064_6261; // "abd\0…"
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0xFFFB, "pcmpistrm bit mask");
+    assert!(m.cf && m.zf && m.sf && m.of, "pcmpistrm flags");
+
+    // Unit mask (imm=0x48): each element all-ones or all-zero.
+    let b = asm(|a| a.pcmpistrm(xmm1, xmm2, 0x48u32));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0063_6261;
+    m.xmm[2] = 0x0064_6261;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0xffff_ffff_ffff_ffff_ffff_ffff_ff00_ffffu128, "pcmpistrm unit mask");
+
+    // Differential (XMM0 + CF/ZF/SF/OF) across imm modes and random strings.
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pcmpistrm_00", |a| a.pcmpistrm(xmm1, xmm2, 0x00).map(|_| ())),
+        ("pcmpistrm_04", |a| a.pcmpistrm(xmm1, xmm2, 0x04).map(|_| ())),
+        ("pcmpistrm_08", |a| a.pcmpistrm(xmm1, xmm2, 0x08).map(|_| ())),
+        ("pcmpistrm_0c", |a| a.pcmpistrm(xmm1, xmm2, 0x0C).map(|_| ())),
+        ("pcmpistrm_40", |a| a.pcmpistrm(xmm1, xmm2, 0x40).map(|_| ())), // unit mask
+        ("pcmpistrm_48", |a| a.pcmpistrm(xmm1, xmm2, 0x48).map(|_| ())),
+        ("pcmpistrm_18", |a| a.pcmpistrm(xmm1, xmm2, 0x18).map(|_| ())), // negate
+        ("pcmpistrm_01", |a| a.pcmpistrm(xmm1, xmm2, 0x01).map(|_| ())), // words
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_157Du64.wrapping_add(name.len() as u64 * 53));
+        for trial in 0..64 {
+            let mut xmm = [0u128; 16];
+            for lane in [1usize, 2] {
+                let mut v = 0u128;
+                for k in 0..16 {
+                    v |= ((rng.next() % 5) as u128) << (8 * k);
+                }
+                xmm[lane] = v;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+    let memcase = mem("pcmpistrm xmm1,[rbx],0x0c", asm(|a| a.pcmpistrm(xmm1, xmmword_ptr(rbx), 0x0Cu32)));
+    run_case(&memcase, 48, 0x0157_D19Au64);
+}
+
+#[test]
 fn pmaddwd_ground_truth() {
     // PMADDWD dword0 = a[0]*b[0] + a[1]*b[1] (signed 16-bit lanes).
     // a = [0x0002, 0x0003, ...], b = [0x0005, 0x0007, ...]:
