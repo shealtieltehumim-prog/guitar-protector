@@ -1781,6 +1781,20 @@ impl Compiler {
                     }
                 }
             }
+            Op::BitTestMemReg { kind, mem, width, idx } => {
+                // Register-index bit-string: all of the signed byte/bit math and
+                // the byte RMW run natively in the VM opcode.
+                let addr = self.effective_addr(mem);
+                let idx_reg = self.gpr[idx.idx as usize];
+                let wbytes = (width.bits() / 8) as u8;
+                let k = match kind {
+                    BitTestKind::None => 0,
+                    BitTestKind::Set => 1,
+                    BitTestKind::Reset => 2,
+                    BitTestKind::Complement => 3,
+                };
+                self.b.bt_mem_reg(addr, idx_reg, wbytes, k, CF);
+            }
             Op::ShiftDouble { right, dst, src, count, width } => {
                 let w = *width;
                 let mw = mem_width(w);

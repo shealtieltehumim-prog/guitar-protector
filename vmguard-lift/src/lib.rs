@@ -600,6 +600,12 @@ pub enum Op {
     /// `width` operand at `mem` (unlike a register index, which addresses a bit
     /// string and is not handled here). CF ← old bit; S/R/C writes back.
     BitTestMem { kind: BitTestKind, mem: MemRef, width: Width, idx: u64 },
+    /// BT/BTS/BTR/BTC on a memory bit-base with a **register** index — bit-string
+    /// addressing: the index register, read as a signed value of the operand
+    /// `width`, selects the byte `mem + floor(idx/8)` and bit `idx mod 8`
+    /// (0..7). CF ← old bit; S/R/C writes that byte back. Only the containing
+    /// byte is affected (the net memory effect of the wider access).
+    BitTestMemReg { kind: BitTestKind, mem: MemRef, width: Width, idx: Gpr },
     /// POPCNT/LZCNT/TZCNT: count bits in `src`.
     /// POPCNT: ZF = (result == 0), CF=0, OF=0, SF=0, PF=0, AF=0.
     /// LZCNT/TZCNT: CF = (src == 0), ZF = (result == 0).
@@ -1714,18 +1720,20 @@ fn cmps_prefix(instr: &Instruction) -> RepPrefix {
 }
 
 fn lift_bittest(instr: &Instruction, kind: BitTestKind) -> Op {
-    // Memory bit-base. Only an immediate index is handled: it is taken modulo
-    // the operand size, so the access stays within the operand. A register
-    // index on a memory base selects a bit in an arbitrarily long bit string
-    // (signed byte offset), which is left unsupported.
+    // Memory bit-base. An immediate index is taken modulo the operand size
+    // (stays within the operand); a register index selects a bit in a signed
+    // bit string (byte `mem + floor(idx/8)`), handled by `BitTestMemReg`.
     if instr.op_kind(0) == OpKind::Memory {
-        if instr.op_kind(1) != OpKind::Immediate8 {
-            return unsupported(instr);
-        }
-        return match (mem_ref(instr), mem_width(instr)) {
-            (Some(mem), Some(width)) if matches!(width, Width::W16 | Width::W32 | Width::W64) => {
-                Op::BitTestMem { kind, mem, width, idx: instr.immediate(1) }
-            }
+        let (mem, width) = match (mem_ref(instr), mem_width(instr)) {
+            (Some(m), Some(w)) if matches!(w, Width::W16 | Width::W32 | Width::W64) => (m, w),
+            _ => return unsupported(instr),
+        };
+        return match instr.op_kind(1) {
+            OpKind::Immediate8 => Op::BitTestMem { kind, mem, width, idx: instr.immediate(1) },
+            OpKind::Register => match map_reg(instr.op_register(1)) {
+                Some(idx) if idx.width == width => Op::BitTestMemReg { kind, mem, width, idx },
+                _ => unsupported(instr),
+            },
             _ => unsupported(instr),
         };
     }
@@ -4627,6 +4635,23 @@ impl Machine {
                     };
                     if let Some(nv) = newval {
                         self.store_n(ea, nbytes, nv as u128);
+                    }
+                }
+                Op::BitTestMemReg { kind, mem, width, idx } => {
+                    let base = self.ea(mem);
+                    let r = sign_extend(self.read(*idx) & width.mask(), *width) as i64;
+                    let byte_addr = base.wrapping_add(r.div_euclid(8) as u64);
+                    let bit = r.rem_euclid(8) as u32;
+                    let val = self.load_n(byte_addr, 1) as u64;
+                    self.cf = (val >> bit) & 1 != 0;
+                    let newval = match kind {
+                        BitTestKind::None => None,
+                        BitTestKind::Set => Some(val | (1u64 << bit)),
+                        BitTestKind::Reset => Some(val & !(1u64 << bit)),
+                        BitTestKind::Complement => Some(val ^ (1u64 << bit)),
+                    };
+                    if let Some(nv) = newval {
+                        self.store_n(byte_addr, 1, nv as u128);
                     }
                 }
                 Op::BitScan { reverse, dst, src, width } => {

@@ -533,6 +533,11 @@ pub const XMM_FMINMAX_P_RM: u8 = 0xA9;
 pub const XMM_FCMP_RR: u8 = 0xAA;
 /// `XMM_FCMP_RM dst_xmm, addr_reg, imm, dbl, scalar` — same, src from memory.
 pub const XMM_FCMP_RM: u8 = 0xAB;
+/// `BT_MEM_REG addr_reg, idx_reg, wbytes, kind, cf` — BT/BTS/BTR/BTC on a
+/// memory bit-base with a register index (bit-string). The index is read as a
+/// signed `wbytes`-wide value; the addressed byte is `[addr] + floor(idx/8)`
+/// and the bit is `idx mod 8`. `kind`: 0=BT, 1=BTS, 2=BTR, 3=BTC. CF ← old bit.
+pub const BT_MEM_REG: u8 = 0xAC;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2486,6 +2491,14 @@ impl Builder {
         self.u8(dbl as u8);
         self.u8(scalar as u8);
     }
+    pub fn bt_mem_reg(&mut self, addr: Reg, idx: Reg, wbytes: u8, kind: u8, cf: Reg) {
+        self.u8(BT_MEM_REG);
+        self.r(addr);
+        self.r(idx);
+        self.u8(wbytes);
+        self.u8(kind);
+        self.r(cf);
+    }
     pub fn xmm_bit_rr(&mut self, dst: u8, src: u8, kind: u8) {
         self.u8(XMM_BIT_RR);
         self.u8(dst);
@@ -4251,6 +4264,27 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, nbytes);
                     self.set_xmm(d, fp_cmp_mask(a, b, imm, dbl, scalar));
+                }
+                BT_MEM_REG => {
+                    let (addr_reg, idx_reg, wbytes, kind, cf) =
+                        (c.reg()?, c.reg()?, c.u8()?, c.u8()?, c.reg()?);
+                    let base = self.get(addr_reg)?;
+                    let raw = self.get(idx_reg)?;
+                    let shift = 64 - (wbytes as u32 * 8);
+                    let r = ((raw << shift) as i64) >> shift; // sign-extend to i64
+                    let byte_addr = base.wrapping_add(r.div_euclid(8) as u64);
+                    let bit = r.rem_euclid(8) as u32;
+                    let val = self.load_mem(byte_addr, MemWidth::B1, false);
+                    self.set(cf, (val >> bit) & 1)?;
+                    let newval = match kind {
+                        1 => Some(val | (1u64 << bit)),
+                        2 => Some(val & !(1u64 << bit)),
+                        3 => Some(val ^ (1u64 << bit)),
+                        _ => None,
+                    };
+                    if let Some(nv) = newval {
+                        self.store_mem(byte_addr, MemWidth::B1, nv);
+                    }
                 }
                 XMM_BIT_RR => {
                     let (d, s, kind) = (c.xmm()?, c.xmm()?, c.u8()?);

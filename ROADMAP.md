@@ -3401,6 +3401,31 @@ addressing), XLATB, PUSHFQ/POPFQ, MASKMOVDQU.
 **Counts.** vmguard-lift 32 · vmguard-compile 294 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 138 — BT/BTS/BTR/BTC on memory with a register index
+
+Completes the bit-test family: the register-index memory form, which x86
+addresses as a signed *bit string* rather than within the operand. The index
+register, read as a signed value of the operand width, selects byte
+`[mem] + floor(idx/8)` and bit `idx mod 8` (0..7); only the containing byte is
+affected. The exact byte/bit mapping — including negative indices
+(`idx=-1` → the previous byte, bit 7) and that no neighbouring byte changes —
+was confirmed against real `bts [mem],reg` on this host. `Op::BitTestMemReg
+{ kind, mem, width, idx }`: the reference `Machine` does the signed
+`div_euclid`/`rem_euclid` math; the signed cross-width arithmetic is awkward
+in open-coded micro-ops, so it compiles to one new VM opcode `BT_MEM_REG`
+(0xAC) whose dispatch sign-extends the index, computes the byte address and
+bit, and does the byte read-modify-write natively (mirroring the Machine).
+1 new pipeline test (295 total): `bt_mem_reg` runs a 7-case random
+differential (q/d/w, all four ops — the random index exercises both signed
+directions and the far-offset path) and ground-truth KATs (idx 5 → byte64
+bit5; idx −1 → byte63 bit7; BTC of a preset bit → clear + CF=1).
+
+Remaining deferred: 256-bit YMM (Windows-CI Ctx transfer). Still parked from
+the lift-scan: XLATB, PUSHFQ/POPFQ, MASKMOVDQU. The BT family is now complete.
+
+**Counts.** vmguard-lift 32 · vmguard-compile 295 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

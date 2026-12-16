@@ -2330,6 +2330,57 @@ fn bt_mem_imm() {
 }
 
 #[test]
+fn bt_mem_reg() {
+    // Register-index BT/BTS/BTR/BTC on a memory bit-base (signed bit-string
+    // addressing): byte = [rbx] + floor(idx/8), bit = idx mod 8. The byte/bit
+    // math was confirmed against real `bts [mem],reg` (incl. negative idx).
+    // run_case's random index exercises the signed offset (positive & negative)
+    // and the VM opcode vs the reference Machine agree on the touched byte + CF.
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let cases: &[(&str, Build)] = &[
+        ("bt q,rcx", |a| a.bt(qword_ptr(rbx), rcx).map(|_| ())),
+        ("bts q,rcx", |a| a.bts(qword_ptr(rbx), rcx).map(|_| ())),
+        ("btr q,rcx", |a| a.btr(qword_ptr(rbx), rcx).map(|_| ())),
+        ("btc q,rcx", |a| a.btc(qword_ptr(rbx), rcx).map(|_| ())),
+        ("bt d,ecx", |a| a.bt(dword_ptr(rbx), ecx).map(|_| ())),
+        ("bts d,ecx", |a| a.bts(dword_ptr(rbx), ecx).map(|_| ())),
+        ("bts w,cx", |a| a.bts(word_ptr(rbx), cx).map(|_| ())),
+    ];
+    for (name, build) in cases {
+        let c = mem(name, asm(*build));
+        run_case(&c, 300, 0xB7_7E60 ^ (name.len() as u64 * 211));
+    }
+
+    // Ground-truth: BTS [rbx],rcx with rcx=5 on a zeroed region → byte 64 bit 5.
+    let lbts = lift(&asm(|a| a.bts(qword_ptr(rbx), rcx)), 0x1000);
+    assert!(lbts.fully_supported, "bts mem,reg should lift: {:?}", lbts.ops);
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE + 64; // rbx = bit base
+    m.gpr[1] = 5; // rcx
+    assert!(m.run(&lbts.ops));
+    assert_eq!(mem_read(&m, MEM_BASE + 64, 1), 0x20, "bts idx 5 → byte64 bit5");
+    assert!(!m.cf, "bts old bit 0 → CF=0");
+
+    // Negative index: rcx = -1 → byte (base-1) bit 7.
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE + 64;
+    m.gpr[1] = (-1i64) as u64;
+    assert!(m.run(&lbts.ops));
+    assert_eq!(mem_read(&m, MEM_BASE + 63, 1), 0x80, "bts idx -1 → byte63 bit7");
+    assert!(!m.cf);
+
+    // BTC flips, and CF reports the old bit: pre-set byte 63 bit 7, idx -1.
+    let lbtc = lift(&asm(|a| a.btc(qword_ptr(rbx), rcx)), 0x1000);
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE + 64;
+    m.gpr[1] = (-1i64) as u64;
+    m.seed_mem(MEM_BASE + 63, &[0x80]);
+    assert!(m.run(&lbtc.ops));
+    assert_eq!(mem_read(&m, MEM_BASE + 63, 1), 0x00, "btc idx -1 flips bit7 → 0");
+    assert!(m.cf, "btc old bit was 1 → CF=1");
+}
+
+#[test]
 fn bts_reg() {
     let bytes = asm(|a| {
         a.bts(edx, ecx)?;
