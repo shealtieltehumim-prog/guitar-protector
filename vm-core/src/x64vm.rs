@@ -403,6 +403,12 @@ pub const XMM_CVT_PACKED_RM: u8 = 0x7F;
 pub const XMM_CLMUL_RR: u8 = 0x80;
 /// `XMM_CLMUL_RM dst_xmm, addr_reg, imm` — same, src from memory.
 pub const XMM_CLMUL_RM: u8 = 0x81;
+/// `XMM_PHMINPOS_RR dst_xmm, src_xmm` — PHMINPOSUW: find the minimum unsigned
+/// 16-bit word of `src` (lowest index wins ties); result word0 = that value,
+/// word1 = its index (0–7), words 2–7 = 0.
+pub const XMM_PHMINPOS_RR: u8 = 0x82;
+/// `XMM_PHMINPOS_RM dst_xmm, addr_reg` — same, src from memory.
+pub const XMM_PHMINPOS_RM: u8 = 0x83;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -600,6 +606,23 @@ fn clmul_select(a: u128, b: u128, imm: u8) -> u128 {
     let qa = (a >> (64 * (imm & 1) as u32)) as u64;
     let qb = (b >> (64 * ((imm >> 4) & 1) as u32)) as u64;
     clmul64(qa, qb)
+}
+
+/// PHMINPOSUW: minimum unsigned 16-bit word of `s` (lowest index wins ties) in
+/// result word 0, its index (0–7) in word 1, the rest zeroed. Mirrored in
+/// vmguard-lift.
+fn phminposuw(s: u128) -> u128 {
+    let word = |i: u32| ((s >> (i * 16)) & 0xFFFF) as u16;
+    let mut min = word(0);
+    let mut idx = 0u16;
+    for i in 1..8u32 {
+        let w = word(i);
+        if w < min {
+            min = w;
+            idx = i as u16;
+        }
+    }
+    (min as u128) | ((idx as u128) << 16)
 }
 
 /// Scalar FP → signed-integer conversion matching x86 CVT(T)SS/SD2SI,
@@ -1596,6 +1619,16 @@ impl Builder {
         self.u8(dst);
         self.r(addr);
         self.u8(imm);
+    }
+    pub fn xmm_phminpos_rr(&mut self, dst: u8, src: u8) {
+        self.u8(XMM_PHMINPOS_RR);
+        self.u8(dst);
+        self.u8(src);
+    }
+    pub fn xmm_phminpos_rm(&mut self, dst: u8, addr: Reg) {
+        self.u8(XMM_PHMINPOS_RM);
+        self.u8(dst);
+        self.r(addr);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn xmm_cmp_rr(&mut self, cf: Reg, pf: Reg, zf: Reg, src1: u8, src2: u8, dbl: bool) {
@@ -2996,6 +3029,17 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, clmul_select(a, b, imm));
+                }
+                XMM_PHMINPOS_RR => {
+                    let (d, s) = (c.xmm()?, c.xmm()?);
+                    let sv = self.get_xmm(s);
+                    self.set_xmm(d, phminposuw(sv));
+                }
+                XMM_PHMINPOS_RM => {
+                    let (d, addr_reg) = (c.xmm()?, c.reg()?);
+                    let addr = self.get(addr_reg)?;
+                    let sv = self.load_mem128(addr, 16);
+                    self.set_xmm(d, phminposuw(sv));
                 }
                 XMM_CMP_RR => {
                     let (cf, pf, zf) = (c.reg()?, c.reg()?, c.reg()?);

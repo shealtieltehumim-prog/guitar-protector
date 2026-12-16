@@ -811,6 +811,10 @@ pub enum Op {
     /// picks dst's qword, bit 4 picks src's. `src` is an XMM reg or m128.
     XmmClmul { imm: u8, dst: u8, src: XmmMem },
     XmmClmul3 { imm: u8, dst: u8, src1: u8, src2: XmmMem },
+    /// PHMINPOSUW — minimum unsigned 16-bit word of `src` (lowest index wins
+    /// ties) in result word 0, its index in word 1, rest zeroed. Single source
+    /// (the VEX form shares this). `src` is an XMM reg or m128.
+    XmmPhMinPos { dst: u8, src: XmmMem },
     /// Return — terminates execution here.
     Ret,
     /// An instruction this slice does not lift yet. Carries the mnemonic text
@@ -1416,6 +1420,8 @@ fn is_sse(instr: &Instruction) -> bool {
         Vdpps | Vdppd => instr.op_register(0).is_xmm(),
         Pclmulqdq => true,
         Vpclmulqdq => instr.op_register(0).is_xmm(),
+        Phminposuw => true,
+        Vphminposuw => instr.op_register(0).is_xmm(),
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
         Vpsllw | Vpslld | Vpsllq | Vpsrlw | Vpsrld | Vpsrlq | Vpsraw | Vpsrad => {
@@ -2531,6 +2537,18 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             let imm = instr.immediate8();
             return Op::XmmClmul3 { imm, dst, src1, src2 };
+        }
+        Phminposuw | Vphminposuw => {
+            // Single-source reduction; the VEX form shares the layout (pure-frontend).
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPhMinPos { dst, src };
         }
         Pmovmskb | Movmskps | Movmskpd => {
             let kind = match instr.mnemonic() {
@@ -4294,6 +4312,13 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = clmul_select(a, b, *imm);
                 }
+                Op::XmmPhMinPos { dst, src } => {
+                    let s = match src {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = phminposuw(s);
+                }
                 Op::XmmMoveMask { dst, src, kind } => {
                     let v = self.xmm[*src as usize];
                     self.write(*dst, xmm_movemask(v, *kind));
@@ -4925,6 +4950,22 @@ fn clmul_select(a: u128, b: u128, imm: u8) -> u128 {
     let qa = (a >> (64 * (imm & 1) as u32)) as u64;
     let qb = (b >> (64 * ((imm >> 4) & 1) as u32)) as u64;
     clmul64(qa, qb)
+}
+
+/// PHMINPOSUW: minimum unsigned 16-bit word of `s` (lowest index wins ties) in
+/// result word 0, its index (0–7) in word 1, the rest zeroed. Mirrored in vm-core.
+fn phminposuw(s: u128) -> u128 {
+    let word = |i: u32| ((s >> (i * 16)) & 0xFFFF) as u16;
+    let mut min = word(0);
+    let mut idx = 0u16;
+    for i in 1..8u32 {
+        let w = word(i);
+        if w < min {
+            min = w;
+            idx = i as u16;
+        }
+    }
+    (min as u128) | ((idx as u128) << 16)
 }
 
 /// Packed integer add/sub over `16 / lane_bytes` lanes, each modulo

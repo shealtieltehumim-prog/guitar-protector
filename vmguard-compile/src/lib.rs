@@ -2235,6 +2235,13 @@ impl Compiler {
                 }
                 self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
             }
+            Op::XmmPhMinPos { dst, src } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_phminpos_rr(*dst, *s),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_phminpos_rm(*dst, addr);
+                }
+            },
             Op::XmmPtest { dst, src } => {
                 self.b.xmm_ptest(*dst, *src, ZF, CF);
                 // PTEST clears OF/AF/PF/SF.

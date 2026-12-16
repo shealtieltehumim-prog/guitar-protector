@@ -2722,6 +2722,32 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 99 — PHMINPOSUW horizontal word-minimum (SSE + VEX)
+
+`Op::XmmPhMinPos { dst, src }` — PHMINPOSUW and VPHMINPOSUW: scan the
+eight unsigned 16-bit words of `src`, place the minimum value in result
+word 0 and its index (0–7, lowest index winning ties) in word 1, zeroing
+the rest. Single-source, so the VEX form routes in pure-frontend onto the
+same Op. A **new VM opcode** XMM_PHMINPOS_RR/RM (0x82/0x83) with builder,
+dispatch, and the `phminposuw` helper mirrored between vm-core and the
+lifter. Register and memory src. 2 new pipeline tests (238 total):
+`phminposuw_ground_truth` (min 0x10 found at index 3 with a later equal
+word proving the lowest-index tiebreak, and a VEX min-at-index-0 case)
+and a 3-variant sweep with the word range deliberately narrowed so ties
+occur often and the tiebreak is exercised.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 238 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
+**AES-NI deliberately not attempted from memory.** AESENC/AESDEC/…
+would be a natural next 128-bit family, but their correctness rests on
+the exact FIPS-197 S-box, ShiftRows and GF(2⁸) MixColumns constants —
+and this project's differential harness only checks reference-interpreter
+== VM, so a transcription error in those tables would agree with *itself*
+and pass green while being wrong against real hardware. Per "verified,
+not guessed," AES-NI is left for a pass that can check against published
+FIPS test vectors rather than self-consistency alone.
+
 ### Increment 98 — PCLMULQDQ carry-less multiply (SSE + VEX)
 
 `Op::XmmClmul { imm, dst, src }` (SSE 2-operand) and `Op::XmmClmul3`

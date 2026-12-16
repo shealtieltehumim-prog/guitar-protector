@@ -4713,6 +4713,64 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn phminposuw_ground_truth() {
+    // PHMINPOSUW xmm0, xmm1: min unsigned word in word0, its (lowest) index in word1.
+    let b = asm(|a| a.phminposuw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "phminposuw should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDEAD_BEEF_DEAD_BEEF_DEAD_BEEF_DEAD_BEEFu128; // overwritten
+    // words w0..w7 = [0x40,0x30,0x50,0x10,0x80,0x10,0x70,0x90]; min 0x10 first at index 3.
+    m.xmm[1] = 0x0090_0070_0010_0080_0010_0050_0030_0040u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(
+        m.xmm[0], 0x0000_0000_0000_0000_0000_0000_0003_0010u128,
+        "phminposuw: value 0x10, index 3 (lowest on tie)"
+    );
+
+    // VPHMINPOSUW xmm0, xmm1 (VEX): word0 is the min, at index 0.
+    let b = asm(|a| a.vphminposuw(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vphminposuw should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_0001u128; // w0 = 1 is the min
+    assert!(m.run(&l.ops));
+    assert_eq!(
+        m.xmm[0], 0x0000_0000_0000_0000_0000_0000_0000_0001u128,
+        "vphminposuw: value 1, index 0"
+    );
+}
+
+#[test]
+fn phminposuw_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("phminposuw", |a| a.phminposuw(xmm0, xmm1).map(|_| ())),
+        ("vphminposuw", |a| a.vphminposuw(xmm2, xmm3).map(|_| ())),
+        ("phminposuw_d_eq_s", |a| a.phminposuw(xmm0, xmm0).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_B111u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..48 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                // Narrow the word range so ties occur and the index tiebreak is exercised.
+                let mut v = 0u128;
+                for w in 0..8u32 {
+                    v |= ((rng.next() % 8) as u128) << (w * 16);
+                }
+                *lane = v;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn clmul_ground_truth() {
     // PCLMULQDQ xmm0, xmm1, 0x00: clmul(dst.q0, src.q0). clmul(3,3) = 0b11 ^ 0b110 = 5.
     let b = asm(|a| a.pclmulqdq(xmm0, xmm1, 0x00u32).map(|_| ()));
