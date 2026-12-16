@@ -3594,7 +3594,10 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         | Mnemonic::Prefetcht1
         | Mnemonic::Prefetcht2
         | Mnemonic::Prefetchnta
-        | Mnemonic::Prefetchw => Op::Nop,
+        | Mnemonic::Prefetchw
+        | Mnemonic::Prefetchwt1 => Op::Nop,
+        // Cache-management hints: no observable effect on the VM's memory model.
+        Mnemonic::Clflush | Mnemonic::Clflushopt | Mnemonic::Clwb | Mnemonic::Cldemote => Op::Nop,
         Mnemonic::Cld => Op::Cld,
         Mnemonic::Cbw => Op::SignExtendAx { dst_width: Width::W16 },
         Mnemonic::Cwde => Op::SignExtendAx { dst_width: Width::W32 },

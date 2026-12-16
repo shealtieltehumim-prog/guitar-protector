@@ -3044,6 +3044,20 @@ check still passes.
 **Counts.** vmguard-lift 30 · vmguard-compile 278 · vm-core 196 ·
 protect 11.  clippy fully clean (no filter); Windows check passes.
 
+### Increment 124 — cache-management no-ops (CLFLUSH family)
+
+Extends increment 121's no-op routing to the cache-management
+instructions that otherwise block a function: **CLFLUSH / CLFLUSHOPT /
+CLWB / CLDEMOTE** and the remaining prefetch hint **PREFETCHWT1**, all
+mapped to `Op::Nop` (their memory operand is discarded; they have no
+observable effect on the VM's flat memory model). No new Op or opcode.
+The `nop_class_instructions` test gains three more cases (CLFLUSH/
+CLFLUSHOPT/CLWB), each confirmed to lift, compile and leave all state
+unchanged; still 278 pipeline tests.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 278 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

@@ -1196,6 +1196,9 @@ fn nop_class_instructions() {
         reg("mfence", asm(|a| a.mfence())),
         mem("prefetcht0 [rbx]", asm(|a| a.prefetcht0(byte_ptr(rbx)))),
         mem("prefetchnta [rbx]", asm(|a| a.prefetchnta(byte_ptr(rbx)))),
+        mem("clflush [rbx]", asm(|a| a.clflush(byte_ptr(rbx)))),
+        mem("clflushopt [rbx]", asm(|a| a.clflushopt(byte_ptr(rbx)))),
+        mem("clwb [rbx]", asm(|a| a.clwb(byte_ptr(rbx)))),
     ];
     for c in &cases {
         run_case(c, 32, 0x000F_1E00 ^ c.name.len() as u64);
