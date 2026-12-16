@@ -396,6 +396,13 @@ pub enum CarryOp {
     Complement,
 }
 
+/// BMI2 parallel bit deposit (PDEP) / extract (PEXT). No flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepKind {
+    Pdep,
+    Pext,
+}
+
 /// An ALU source operand that may additionally be memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AluSrc {
@@ -436,6 +443,9 @@ pub enum Op {
     /// `start = control[7:0]` and `len = control[15:8]`. ZF per result; CF/OF
     /// cleared; SF/AF/PF cleared (SDM leaves them undefined).
     Bextr { dst: Gpr, src: AluSrc, control: Gpr, width: Width },
+    /// BMI2 PDEP/PEXT: scatter/gather bits of `src` through `mask`. No flags.
+    /// `src` is a register (VEX.vvvv), `mask` an r/m.
+    BitDeposit { kind: DepKind, dst: Gpr, src: Gpr, mask: AluSrc, width: Width },
     /// BMI2 BZHI: zero bits `[N..)` of `src`, where `N = index[7:0]`. CF set when
     /// `N >= operand size` (bits kept unchanged); ZF/SF per result; OF/AF/PF
     /// cleared (SDM leaves AF/PF undefined).
@@ -1152,6 +1162,33 @@ fn lift_bextr(instr: &Instruction) -> Op {
         _ => return unsupported(instr),
     };
     Op::Bextr { dst, src, control, width: dst.width }
+}
+
+fn lift_bitdeposit(instr: &Instruction, kind: DepKind) -> Op {
+    // PDEP/PEXT r, r, r/m — op0=dst, op1=src (VEX.vvvv reg), op2=mask (r/m), r32/r64.
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let src = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) if g.width == dst.width => g,
+            _ => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    let mask = match instr.op_kind(2) {
+        OpKind::Register => match map_reg(instr.op_register(2)) {
+            Some(g) if g.width == dst.width => AluSrc::Reg(g),
+            _ => return unsupported(instr),
+        },
+        OpKind::Memory => match mem_ref(instr) {
+            Some(m) => AluSrc::Mem(m),
+            None => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    Op::BitDeposit { kind, dst, src, mask, width: dst.width }
 }
 
 fn lift_bzhi(instr: &Instruction) -> Op {
@@ -3419,6 +3456,8 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Sarx => lift_shiftx(instr, ShiftKind::Sar),
         Mnemonic::Rorx => lift_rorx(instr),
         Mnemonic::Bextr => lift_bextr(instr),
+        Mnemonic::Pdep => lift_bitdeposit(instr, DepKind::Pdep),
+        Mnemonic::Pext => lift_bitdeposit(instr, DepKind::Pext),
         Mnemonic::Bzhi => lift_bzhi(instr),
         Mnemonic::Mulx => lift_mulx(instr),
         Mnemonic::Bswap => match dst_reg(instr) {
@@ -3897,6 +3936,16 @@ impl Machine {
                     self.sf = false;
                     self.af = false;
                     self.pf = false;
+                }
+                Op::BitDeposit { kind, dst, src, mask, width } => {
+                    let s = self.read(*src);
+                    let m = self.read_alusrc(*mask, *width);
+                    let nbytes = width.bits() / 8;
+                    let r = match kind {
+                        DepKind::Pdep => pdep_bits(s, m, nbytes),
+                        DepKind::Pext => pext_bits(s, m, nbytes),
+                    };
+                    self.write(*dst, r);
                 }
                 Op::Bzhi { dst, src, index, width } => {
                     let s = self.read_alusrc(*src, *width);
@@ -5594,6 +5643,43 @@ fn bswap_width(v: u64, w: Width) -> u64 {
 /// `start = control[7:0]` and `len = control[15:8]`, over an `nbytes`-byte
 /// operand. A start past the operand size yields 0; a len >= operand size keeps
 /// all remaining bits. Mirrored bit-for-bit in vm-core.
+/// BMI2 PDEP: scatter the low bits of `src` into the set positions of `mask`
+/// (over an `nbytes`-byte operand). Mirrored bit-for-bit in vm-core.
+fn pdep_bits(src: u64, mask: u64, nbytes: u32) -> u64 {
+    let wmask = if nbytes >= 8 { u64::MAX } else { (1u64 << (nbytes * 8)) - 1 };
+    let mut m = mask & wmask;
+    let mut r = 0u64;
+    let mut k = 0u32;
+    while m != 0 {
+        let lsb = m & m.wrapping_neg();
+        if (src >> k) & 1 != 0 {
+            r |= lsb;
+        }
+        m &= m - 1;
+        k += 1;
+    }
+    r
+}
+
+/// BMI2 PEXT: gather the `src` bits at the set positions of `mask` into the low
+/// bits of the result (over an `nbytes`-byte operand). Mirrored in vm-core.
+fn pext_bits(src: u64, mask: u64, nbytes: u32) -> u64 {
+    let wmask = if nbytes >= 8 { u64::MAX } else { (1u64 << (nbytes * 8)) - 1 };
+    let mut m = mask & wmask;
+    let s = src & wmask;
+    let mut r = 0u64;
+    let mut k = 0u32;
+    while m != 0 {
+        let lsb = m & m.wrapping_neg();
+        if s & lsb != 0 {
+            r |= 1u64 << k;
+        }
+        m &= m - 1;
+        k += 1;
+    }
+    r
+}
+
 fn bextr_extract(src: u64, control: u64, nbytes: u32) -> u64 {
     let opsize = nbytes * 8;
     let mask = if opsize >= 64 { u64::MAX } else { (1u64 << opsize) - 1 };

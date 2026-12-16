@@ -28,7 +28,7 @@
 use vm_core::x64vm::{Builder, MemWidth, Program, Reg};
 use vm_core::x64vm::Label;
 use vmguard_lift::{
-    AluKind, AluSrc, BitCountKind, BitTestKind, BlsKind, CarryOp, Cc, ExtSrc, FpArithKind, Gpr, Lifted, MaskKind,
+    AluKind, AluSrc, BitCountKind, BitTestKind, BlsKind, CarryOp, Cc, DepKind, ExtSrc, FpArithKind, Gpr, Lifted, MaskKind,
     MemRef, MulKind, Op, Operand, RAX, RCX, RDI, RDX, RSI, RepPrefix, Rm, RotKind, ShiftKind,
     StringKind, UnKind, Width, XmmBitKind, XmmLaneKind, XmmMem, XmmShiftCount,
 };
@@ -1400,6 +1400,17 @@ impl Compiler {
                 self.clear_flag(SF);
                 self.clear_flag(AF);
                 self.clear_flag(PF);
+            }
+            Op::BitDeposit { kind, dst, src, mask, width } => {
+                // Dedicated VM op scatters/gathers bits through the mask; no flags.
+                let maskv = self.read_alusrc(*mask, *width);
+                let srcv = self.gpr[src.idx as usize];
+                let dst_r = self.gpr[dst.idx as usize];
+                let nbytes = (width.bits() / 8) as u8;
+                match kind {
+                    DepKind::Pdep => self.b.pdep(dst_r, srcv, maskv, nbytes),
+                    DepKind::Pext => self.b.pext(dst_r, srcv, maskv, nbytes),
+                }
             }
             Op::Bzhi { dst, src, index, width } => {
                 // Dedicated VM op writes the result and CF (= N >= opsize); here

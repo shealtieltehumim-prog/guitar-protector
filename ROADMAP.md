@@ -2912,6 +2912,28 @@ flags and seeded memory.
 **Counts.** vmguard-lift 30 · vmguard-compile 269 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 117 — BMI2 PDEP / PEXT (parallel deposit / extract)
+
+`Op::BitDeposit { kind: DepKind, dst, src, mask, width }` — the two BMI2
+parallel bit ops that increment 110's "BMI fully covered" note had missed.
+PDEP scatters the low bits of `src` into the positions set in `mask`;
+PEXT gathers the `src` bits at the positions set in `mask` into the low
+bits of `dst`. No flags; `src` is a register (VEX.vvvv), `mask` an r/m.
+Both need the set-bit loop, so dedicated VM opcodes `PDEP` (0x8A) / `PEXT`
+(0x8B) carry the `pdep_bits` / `pext_bits` helpers (mirrored bit-for-bit
+in vmguard-lift and vm-core), each iterating the mask's set bits via
+`m & m.wrapping_neg()` / `m &= m - 1`. 2 new pipeline tests (271 total):
+`bitdeposit_ground_truth` (hand-computed `0xB`→`0x94`, the
+`0x12345678`/`0x0F0F0F0F` nibble gather `0x2468`, its inverse scatter
+`0x02040608`, and the mask-0 and mask-all-ones r64 edges) and
+`bitdeposit_pipeline`, a 6-case `run_case` sweep (r32/r64 register and
+r/m-mask forms) over fully random GPRs — arbitrary scatter/gather
+patterns — differential against the Machine.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 271 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes. — BMI1/BMI2 are now
+genuinely complete (PDEP/PEXT included).
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

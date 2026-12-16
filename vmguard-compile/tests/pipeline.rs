@@ -966,6 +966,70 @@ fn setcc_mem() {
 }
 
 #[test]
+fn bitdeposit_ground_truth() {
+    // PDEP eax, ecx, edx: deposit low bits of src through the mask (no flags).
+    // src=0xB (1011) through mask=0xB4 (10110100) → bits at positions 2,4,7 → 0x94.
+    let b = asm(|a| a.pdep(eax, ecx, edx));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pdep should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[1] = 0xB; // ecx (src)
+    m.gpr[2] = 0xB4; // edx (mask)
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x94, "pdep 0xB through 0xB4");
+
+    // PEXT eax, ecx, edx: gather src bits at mask positions into the low bits.
+    // src=0x12345678, mask=0x0F0F0F0F (each byte's low nibble) → 0x2468.
+    let b = asm(|a| a.pext(eax, ecx, edx));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[1] = 0x1234_5678;
+    m.gpr[2] = 0x0F0F_0F0F;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x2468, "pext low nibbles");
+
+    // PDEP is the inverse scatter of that gather.
+    let b = asm(|a| a.pdep(eax, ecx, edx));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[1] = 0x2468;
+    m.gpr[2] = 0x0F0F_0F0F;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x0204_0608, "pdep scatter to low nibbles");
+
+    // r64 edges: mask 0 → 0; mask all-ones → identity.
+    let b = asm(|a| a.pext(rax, rcx, rdx));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[1] = 0xDEAD_BEEF_CAFE_F00D;
+    m.gpr[2] = 0;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0, "pext mask 0 → 0");
+    let mut m = Machine::new();
+    m.gpr[1] = 0xDEAD_BEEF_CAFE_F00D;
+    m.gpr[2] = u64::MAX;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0xDEAD_BEEF_CAFE_F00D, "pext mask all-ones → src");
+}
+
+#[test]
+fn bitdeposit_pipeline() {
+    // run_case feeds fully-random GPRs (arbitrary scatter/gather patterns) and
+    // seeded memory for the r/m mask forms; PDEP/PEXT set no flags.
+    let cases = vec![
+        reg("pdep r32", asm(|a| a.pdep(eax, ebx, ecx))),
+        reg("pext r32", asm(|a| a.pext(edx, esi, edi))),
+        reg("pdep r64", asm(|a| a.pdep(rax, rcx, rdx))),
+        reg("pext r64", asm(|a| a.pext(rax, rcx, rdx))),
+        mem("pdep r64,[rbx]", asm(|a| a.pdep(rax, rcx, qword_ptr(rbx)))),
+        mem("pext r32,[rbx]", asm(|a| a.pext(eax, ecx, dword_ptr(rbx)))),
+    ];
+    for c in &cases {
+        run_case(c, 200, 0x0DEB_9A7 ^ c.name.len() as u64);
+    }
+}
+
+#[test]
 fn shifts_cl() {
     // CL-count shifts: run_case's random RCX exercises counts 0, 1 and >1.
     // Compared against Machine on all six flags (AF unchanged on both).

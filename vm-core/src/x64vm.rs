@@ -432,6 +432,13 @@ pub const BEXTR: u8 = 0x88;
 /// result to `dst` and `N >= operand size` (as 0/1) to `cf_reg`; the caller
 /// models ZF/SF and clears the rest.
 pub const BZHI: u8 = 0x89;
+/// `PDEP dst_reg, src_reg, mask_reg, nbytes` — BMI2 parallel bit deposit:
+/// scatter the low bits of `src` into the positions set in `mask`. No flags.
+pub const PDEP: u8 = 0x8A;
+/// `PEXT dst_reg, src_reg, mask_reg, nbytes` — BMI2 parallel bit extract:
+/// gather the `src` bits at the positions set in `mask` into the low bits of
+/// `dst`. No flags.
+pub const PEXT: u8 = 0x8B;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -694,6 +701,43 @@ fn bextr_extract(src: u64, control: u64, nbytes: u32) -> u64 {
 /// `nbytes`-byte operand. Returns `(result, carry)` where `carry` is set when
 /// `N >= operand size` (the source is then kept unchanged). Mirrored bit-for-bit
 /// in vmguard-lift.
+/// BMI2 PDEP: scatter the low bits of `src` into the set positions of `mask`
+/// (over an `nbytes`-byte operand). Mirrored bit-for-bit in vmguard-lift.
+fn pdep_bits(src: u64, mask: u64, nbytes: u32) -> u64 {
+    let wmask = if nbytes >= 8 { u64::MAX } else { (1u64 << (nbytes * 8)) - 1 };
+    let mut m = mask & wmask;
+    let mut r = 0u64;
+    let mut k = 0u32;
+    while m != 0 {
+        let lsb = m & m.wrapping_neg();
+        if (src >> k) & 1 != 0 {
+            r |= lsb;
+        }
+        m &= m - 1;
+        k += 1;
+    }
+    r
+}
+
+/// BMI2 PEXT: gather the `src` bits at the set positions of `mask` into the low
+/// bits of the result (over an `nbytes`-byte operand). Mirrored in vmguard-lift.
+fn pext_bits(src: u64, mask: u64, nbytes: u32) -> u64 {
+    let wmask = if nbytes >= 8 { u64::MAX } else { (1u64 << (nbytes * 8)) - 1 };
+    let mut m = mask & wmask;
+    let s = src & wmask;
+    let mut r = 0u64;
+    let mut k = 0u32;
+    while m != 0 {
+        let lsb = m & m.wrapping_neg();
+        if s & lsb != 0 {
+            r |= 1u64 << k;
+        }
+        m &= m - 1;
+        k += 1;
+    }
+    r
+}
+
 fn bzhi_compute(src: u64, index: u64, nbytes: u32) -> (u64, bool) {
     let opsize = nbytes * 8;
     let mask = if opsize >= 64 { u64::MAX } else { (1u64 << opsize) - 1 };
@@ -1759,6 +1803,20 @@ impl Builder {
         self.r(src);
         self.r(index);
         self.r(cf);
+        self.u8(nbytes);
+    }
+    pub fn pdep(&mut self, dst: Reg, src: Reg, mask: Reg, nbytes: u8) {
+        self.u8(PDEP);
+        self.r(dst);
+        self.r(src);
+        self.r(mask);
+        self.u8(nbytes);
+    }
+    pub fn pext(&mut self, dst: Reg, src: Reg, mask: Reg, nbytes: u8) {
+        self.u8(PEXT);
+        self.r(dst);
+        self.r(src);
+        self.r(mask);
         self.u8(nbytes);
     }
     #[allow(clippy::too_many_arguments)]
@@ -3219,6 +3277,20 @@ impl Vm {
                     let (r, carry) = bzhi_compute(src, index, nbytes as u32);
                     self.set(dst, r)?;
                     self.set(cf, carry as u64)?;
+                }
+                PDEP => {
+                    let dst = c.reg()?;
+                    let src = self.get(c.reg()?)?;
+                    let mask = self.get(c.reg()?)?;
+                    let nbytes = c.u8()?;
+                    self.set(dst, pdep_bits(src, mask, nbytes as u32))?;
+                }
+                PEXT => {
+                    let dst = c.reg()?;
+                    let src = self.get(c.reg()?)?;
+                    let mask = self.get(c.reg()?)?;
+                    let nbytes = c.u8()?;
+                    self.set(dst, pext_bits(src, mask, nbytes as u32))?;
                 }
                 XMM_CMP_RR => {
                     let (cf, pf, zf) = (c.reg()?, c.reg()?, c.reg()?);
