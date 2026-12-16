@@ -603,6 +603,11 @@ pub enum Op {
     /// three-operand non-destructive `dst = src1 OP src2` over `lane_bytes`
     /// (1/2/4/8) lanes, wrapping. 128-bit only; `src2` an XMM or m128.
     XmmPackedAddSub3 { sub: bool, lane_bytes: u8, dst: u8, src1: u8, src2: XmmMem },
+    /// VEX.128 packed integer compare (VPCMPEQB/W/D/Q, VPCMPGTB/W/D/Q),
+    /// three-operand `dst = cmp(src1, src2)` per `lane_bytes` (1/2/4/8) lane
+    /// (all-ones / zero). `gt` = signed greater-than, else equality. 128-bit
+    /// only; `src2` an XMM reg or m128.
+    XmmPackedCmp3 { gt: bool, lane_bytes: u8, dst: u8, src1: u8, src2: XmmMem },
     /// Packed integer add/sub: PADDB/W/D/Q and PSUBB/W/D/Q. Splits the 128-bit
     /// register into `16 / lane_bytes` lanes of `lane_bytes` ∈ {1,2,4,8} and
     /// does `dst[i] = dst[i] ± src[i]` per lane with wraparound (modular, no
@@ -1296,6 +1301,8 @@ fn is_sse(instr: &Instruction) -> bool {
         Pextrb | Pextrw | Pextrd | Pextrq => instr.op_kind(0) == OpKind::Register,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pcmpeqq | Pcmpgtq => true,
+        Vpcmpeqb | Vpcmpeqw | Vpcmpeqd | Vpcmpeqq | Vpcmpgtb | Vpcmpgtw | Vpcmpgtd
+        | Vpcmpgtq => instr.op_register(0).is_xmm(),
         Ptest => instr.op_kind(1) == OpKind::Register,
         Phaddw | Phaddd | Phsubw | Phsubd | Phaddsw | Phsubsw => true,
         Psignb | Psignw | Psignd => true,
@@ -1757,6 +1764,32 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedCmp { gt, dst, src, lane_bytes };
+        }
+        Vpcmpeqb | Vpcmpeqw | Vpcmpeqd | Vpcmpeqq | Vpcmpgtb | Vpcmpgtw | Vpcmpgtd
+        | Vpcmpgtq => {
+            let gt = matches!(instr.mnemonic(), Vpcmpgtb | Vpcmpgtw | Vpcmpgtd | Vpcmpgtq);
+            let lane_bytes = match instr.mnemonic() {
+                Vpcmpeqb | Vpcmpgtb => 1,
+                Vpcmpeqw | Vpcmpgtw => 2,
+                Vpcmpeqd | Vpcmpgtd => 4,
+                _ => 8, // Vpcmpeqq | Vpcmpgtq
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedCmp3 { gt, lane_bytes, dst, src1, src2 };
         }
         Ptest => {
             let dst = match xmm_idx(instr.op_register(0)) {
@@ -3078,6 +3111,14 @@ impl Machine {
                 Op::XmmPackedCmp { gt, dst, src, lane_bytes } => {
                     let a = self.xmm[*dst as usize];
                     let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_cmp(a, b, *gt, *lane_bytes);
+                }
+                Op::XmmPackedCmp3 { gt, lane_bytes, dst, src1, src2 } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
                         XmmMem::Xmm(s) => self.xmm[*s as usize],
                         XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
                     };

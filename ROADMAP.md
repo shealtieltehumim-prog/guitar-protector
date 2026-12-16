@@ -2378,6 +2378,21 @@ mnemonics.
 **Counts.** vmguard-lift 30 · vmguard-compile 182 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 72 — VEX.128 packed compare (3-operand)
+
+`Op::XmmPackedCmp3 { gt, lane_bytes, dst, src1, src2 }` — VPCMPEQB/W/D/Q
+and VPCMPGTB/W/D/Q, three-operand `dst = cmp(src1, src2)` per 1/2/4/8-byte
+lane (all-ones / zero), `gt` = signed greater-than else equality. Lowered
+via the scratch XMM, reusing the `packed_cmp` helper. 128-bit only.
+
+**Tests:** 2 new pipeline tests (184 total). `vex_pcmp_ground_truth`
+pins a distinct VPCMPEQD and a VPCMPGTQ with the `dst == src2` alias and
+signed 64-bit lanes (`5 > -1`); `vex_pcmp_pipeline_agreement` sweeps all
+eight mnemonics across aliasing shapes.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 184 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

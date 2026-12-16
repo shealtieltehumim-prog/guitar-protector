@@ -4482,6 +4482,65 @@ fn pmulhrsw_pipeline_agreement() {
 }
 
 #[test]
+fn vex_pcmp_ground_truth() {
+    // VPCMPEQD xmm0, xmm1, xmm2 (distinct, non-destructive): per-dword equality.
+    let b = asm(|a| a.vpcmpeqd(xmm0, xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpcmpeqd should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xDEAD_BEEF_DEAD_BEEF_DEAD_BEEF_DEAD_BEEFu128; // overwritten
+    m.xmm[1] = 0x0000_0001_0000_0002_0000_0003_0000_0004u128;
+    m.xmm[2] = 0x0000_0001_FFFF_FFFF_0000_0003_0000_0000u128;
+    assert!(m.run(&l.ops));
+    // dwords equal at positions 3 and 1 -> all-ones; else zero.
+    assert_eq!(
+        m.xmm[0],
+        0xFFFF_FFFF_0000_0000_FFFF_FFFF_0000_0000u128,
+        "vpcmpeqd distinct"
+    );
+
+    // VPCMPGTQ xmm0, xmm1, xmm0 (dst==src2): signed qword a>b, src2 preserved.
+    let b = asm(|a| a.vpcmpgtq(xmm0, xmm1, xmm0).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    // src1 (xmm1) qwords: [5, -1]; src2 (orig xmm0) qwords: [-1, 5]
+    m.xmm[1] = ((-1i64 as u64 as u128) << 64) | 5u128;
+    m.xmm[0] = ((5u128) << 64) | (-1i64 as u64 as u128);
+    assert!(m.run(&l.ops));
+    // lane0: 5 > -1 -> ones; lane1: -1 > 5 -> zero.
+    assert_eq!(m.xmm[0], 0x0000_0000_0000_0000_FFFF_FFFF_FFFF_FFFFu128, "vpcmpgtq signed");
+}
+
+#[test]
+fn vex_pcmp_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vpcmpeqb", |a| a.vpcmpeqb(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vpcmpeqw_d_s2", |a| a.vpcmpeqw(xmm0, xmm1, xmm0).map(|_| ())),
+        ("vpcmpeqd", |a| a.vpcmpeqd(xmm3, xmm4, xmm5).map(|_| ())),
+        ("vpcmpeqq", |a| a.vpcmpeqq(xmm6, xmm7, xmm6).map(|_| ())),
+        ("vpcmpgtb", |a| a.vpcmpgtb(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vpcmpgtw", |a| a.vpcmpgtw(xmm8, xmm9, xmm10).map(|_| ())),
+        ("vpcmpgtd_d_s1", |a| a.vpcmpgtd(xmm0, xmm0, xmm1).map(|_| ())),
+        ("vpcmpgtq", |a| a.vpcmpgtq(xmm11, xmm12, xmm13).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0D01u64.wrapping_add(name.len() as u64 * 61));
+        for trial in 0..40 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_move_ground_truth() {
     // VMOVDQA xmm0, xmm1 (reg->reg): full 128-bit copy.
     let b = asm(|a| a.vmovdqa(xmm0, xmm1).map(|_| ()));

@@ -1730,6 +1730,18 @@ impl Compiler {
                     self.b.xmm_pcmp_rm(*dst, addr, *gt, *lane_bytes);
                 }
             },
+            Op::XmmPackedCmp3 { gt, lane_bytes, dst, src1, src2 } => {
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_pcmp_rr(VEX_SCRATCH, *s, *gt, *lane_bytes),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pcmp_rm(VEX_SCRATCH, addr, *gt, *lane_bytes);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmPackedMul { kind, dst, src } => {
                 let k = match kind {
                     MulKind::LowW => 0,
