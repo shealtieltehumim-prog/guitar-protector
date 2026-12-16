@@ -702,6 +702,104 @@ fn xadd_pipeline() {
 }
 
 #[test]
+fn cmpxchg_ground_truth() {
+    // Not equal: CMPXCHG ecx, edx with eax=5, ecx=7 → acc loaded with dst (eax=7),
+    // ecx unchanged, edx unchanged; flags = CMP(5, 7).
+    let b = asm(|a| a.cmpxchg(ecx, edx));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "cmpxchg should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[0] = 5; // eax (accumulator)
+    m.gpr[1] = 7; // ecx (dst)
+    m.gpr[2] = 9; // edx (src)
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 7, "cmpxchg !=: acc = dst");
+    assert_eq!(m.gpr[1], 7, "cmpxchg !=: dst unchanged");
+    assert_eq!(m.gpr[2], 9, "cmpxchg !=: src unchanged");
+    assert!(!m.zf && m.cf && m.sf && m.af && !m.of, "cmpxchg CMP(5,7) flags");
+
+    // Equal: eax=5, ecx=5 → ZF=1, dst=src (ecx=9), acc unchanged.
+    let mut m = Machine::new();
+    m.gpr[0] = 5;
+    m.gpr[1] = 5;
+    m.gpr[2] = 9;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[1], 9, "cmpxchg ==: dst = src");
+    assert_eq!(m.gpr[0], 5, "cmpxchg ==: acc unchanged");
+    assert!(m.zf && !m.cf && !m.sf && !m.af && !m.of, "cmpxchg CMP(5,5) flags");
+
+    // Aliased dst == accumulator: CMPXCHG eax, ecx is always the equal branch
+    // (acc == dst trivially), so eax takes src.
+    let b = asm(|a| a.cmpxchg(eax, ecx));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[0] = 5;
+    m.gpr[1] = 9;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 9, "cmpxchg eax,ecx (aliased) → eax = src");
+    assert!(m.zf, "cmpxchg aliased is always equal");
+
+    // 64-bit equal.
+    let b = asm(|a| a.cmpxchg(rcx, rdx));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[0] = 0x1111_2222_3333_4444;
+    m.gpr[1] = 0x1111_2222_3333_4444;
+    m.gpr[2] = 0xDEAD_BEEF_CAFE_F00D;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[1], 0xDEAD_BEEF_CAFE_F00D, "cmpxchg r64 ==: dst = src");
+    assert!(m.zf, "cmpxchg r64 == sets ZF");
+}
+
+#[test]
+fn cmpxchg_pipeline() {
+    // Random run_case sweeps mostly hit the not-equal branch; the two aliased
+    // forms (dst == accumulator) always hit the equal branch, and the crafted
+    // block below pins the equal branch for a non-aliased register dst and for
+    // memory (both outcomes), so the VM is checked against the Machine on both
+    // paths and all six flags.
+    let cases = vec![
+        reg("cmpxchg r64", asm(|a| a.cmpxchg(rcx, rdx))),
+        reg("cmpxchg r32", asm(|a| a.cmpxchg(ecx, edx))),
+        reg("cmpxchg r16", asm(|a| a.cmpxchg(cx, dx))),
+        reg("cmpxchg r8", asm(|a| a.cmpxchg(cl, dl))),
+        reg("cmpxchg eax,ecx aliased", asm(|a| a.cmpxchg(eax, ecx))),
+        reg("cmpxchg rax,rbx aliased", asm(|a| a.cmpxchg(rax, rbx))),
+        mem("cmpxchg [rbx],rsi q", asm(|a| a.cmpxchg(qword_ptr(rbx), rsi))),
+        mem("cmpxchg [rbx],ecx d", asm(|a| a.cmpxchg(dword_ptr(rbx), ecx))),
+    ];
+    for c in &cases {
+        run_case(c, 300, 0x0C3C_9A7 ^ c.name.len() as u64);
+    }
+
+    // Crafted equal/not-equal states to exercise the memory writeback in both
+    // branches and a non-aliased register equal.
+    let flags = [true, true, true, true, true, true];
+    let memb = asm(|a| a.cmpxchg(dword_ptr(rbx), ecx));
+    let meml = lift(&memb, 0x1000);
+    assert!(meml.fully_supported);
+    let memp = compile(&meml).unwrap();
+    for (tag, acc) in [("mem equal", 0x1234_5678u64), ("mem !=", 0x1111_1111u64)] {
+        let mut gpr = [0u64; 16];
+        gpr[3] = MEM_BASE + 64; // rbx
+        gpr[0] = acc; // eax
+        gpr[1] = 0xAABB_CCDD; // ecx (src)
+        let mut seed = [0u8; MEM_LEN];
+        seed[64..68].copy_from_slice(&0x1234_5678u32.to_le_bytes()); // [rbx] dword
+        compare_once(tag, 0, &meml, &memp, gpr, flags, Some(&seed));
+    }
+    // Register equal, non-aliased: CMPXCHG ecx, edx with eax == ecx.
+    let regb = asm(|a| a.cmpxchg(ecx, edx));
+    let regl = lift(&regb, 0x1000);
+    let regp = compile(&regl).unwrap();
+    let mut gpr = [0u64; 16];
+    gpr[0] = 0x55; // eax
+    gpr[1] = 0x55; // ecx (dst == acc → equal)
+    gpr[2] = 0x99; // edx (src)
+    compare_once("reg equal non-aliased", 0, &regl, &regp, gpr, flags, None);
+}
+
+#[test]
 fn shifts_cl() {
     // CL-count shifts: run_case's random RCX exercises counts 0, 1 and >1.
     // Compared against Machine on all six flags (AF unchanged on both).

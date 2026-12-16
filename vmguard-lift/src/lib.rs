@@ -501,6 +501,11 @@ pub enum Op {
     /// XADD: `temp = dst + src` (full ADD flags); `src = old dst`; `dst = temp`.
     /// `dst` is an r/m, `src` a register of the same width.
     Xadd { dst: Rm, src: Gpr, width: Width },
+    /// CMPXCHG: compare the accumulator (AL/AX/EAX/RAX) with `dst`, setting all
+    /// six flags like `CMP acc, dst`. If equal (ZF=1) then `dst = src`; else the
+    /// accumulator is loaded with `dst` (and `dst` is written back unchanged).
+    /// `dst` is an r/m, `src` a register of the same width.
+    Cmpxchg { dst: Rm, src: Gpr, width: Width },
     /// Load SF/ZF/AF/PF/CF into AH (bit 1 reads 1), matching `lahf`.
     Lahf,
     /// Unconditional near jump to another op (by index into the op list).
@@ -1430,6 +1435,29 @@ fn lift_xadd(instr: &Instruction) -> Op {
         },
         OpKind::Memory => match (mem_ref(instr), mem_width(instr)) {
             (Some(m), Some(w)) if w == src.width => Op::Xadd { dst: Rm::Mem(m), src, width: w },
+            _ => unsupported(instr),
+        },
+        _ => unsupported(instr),
+    }
+}
+
+fn lift_cmpxchg(instr: &Instruction) -> Op {
+    // CMPXCHG r/m, reg — op0 = dst (r/m), op1 = src (register, same width).
+    // The accumulator (AL/AX/EAX/RAX) is implicit at the operand width.
+    let src = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) => g,
+            None => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    match instr.op_kind(0) {
+        OpKind::Register => match map_reg(instr.op_register(0)) {
+            Some(g) if g.width == src.width => Op::Cmpxchg { dst: Rm::Reg(g), src, width: g.width },
+            _ => unsupported(instr),
+        },
+        OpKind::Memory => match (mem_ref(instr), mem_width(instr)) {
+            (Some(m), Some(w)) if w == src.width => Op::Cmpxchg { dst: Rm::Mem(m), src, width: w },
             _ => unsupported(instr),
         },
         _ => unsupported(instr),
@@ -3374,6 +3402,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Pop => lift_pop(instr),
         Mnemonic::Xchg => lift_xchg(instr),
         Mnemonic::Xadd => lift_xadd(instr),
+        Mnemonic::Cmpxchg => lift_cmpxchg(instr),
         Mnemonic::Lea => match (dst_reg(instr), mem_ref(instr)) {
             (Some(dst), Some(mem)) if instr.op_kind(1) == OpKind::Memory => Op::Lea { dst, mem },
             _ => unsupported(instr),
@@ -3978,6 +4007,24 @@ impl Machine {
                             self.write_rm(*dst, *width, r);
                             self.write(*src, a);
                         }
+                    }
+                }
+                Op::Cmpxchg { dst, src, width } => {
+                    // Flags are set like `CMP acc, dst` (all six). Equal → dst =
+                    // src (accumulator untouched); else accumulator = dst (dst
+                    // written back unchanged).
+                    let acc = Gpr { idx: RAX, width: *width };
+                    let temp = self.read_rm(*dst, *width);
+                    let accv = self.read(acc);
+                    let _ = self.alu(AluKind::Sub, accv, temp, *width); // flags only
+                    if accv == temp {
+                        let srcv = self.read(*src);
+                        self.write_rm(*dst, *width, srcv);
+                    } else {
+                        // Memory dst's address uses the original registers, so store
+                        // the write-back before the accumulator is overwritten.
+                        self.write_rm(*dst, *width, temp);
+                        self.write(acc, temp);
                     }
                 }
                 Op::ShiftDouble { right, dst, src, count, width } => {

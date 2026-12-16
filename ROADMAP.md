@@ -2812,6 +2812,36 @@ memory, so the swap, the flags and the memory writeback all agree.
 protect 11.  clippy clean; Windows check passes. — next scalar gap:
 CMPXCHG (compare-exchange, with its ZF and conditional RMW).
 
+### Increment 112 — CMPXCHG (compare-exchange)
+
+`Op::Cmpxchg { dst: Rm, src, width }` — compare the implicit accumulator
+(AL/AX/EAX/RAX at the operand width) against `dst`, setting **all six**
+flags like `CMP acc, dst`; if equal (ZF=1) then `dst = src` (accumulator
+untouched), else the accumulator is loaded with `dst` (and `dst` is
+written back unchanged). **No new VM opcode**: the flags come from the
+existing `lower_sub_flags`, and the conditional writeback is done
+branchlessly — a `neg(ZF)` mask (all-ones iff equal) drives two
+`select_mask`s: `new_acc = equal ? acc : dst` and `new_dest = equal ?
+src : dst`. The one ordering subtlety is the `dst == accumulator` alias
+(`CMPXCHG rax, rbx`, always the equal branch, must end with `rax = src`):
+the accumulator is written *first* and the dst write wins. For a memory
+dst the effective address is captured and the store issued before the
+accumulator is touched. The reference `Machine` mirrors the SDM's
+two-branch form directly. 2 new pipeline tests (263 total):
+`cmpxchg_ground_truth` (not-equal → acc=dst with the exact CMP(5,7)
+flags, equal → dst=src, the `eax,ecx` always-equal alias, and a 64-bit
+equal) and `cmpxchg_pipeline`, an 8-case `run_case` sweep (r64/r32/r16/
+r8, both aliased always-equal forms, two memory forms) plus a crafted
+block pinning the equal branch for a non-aliased register dst and for
+memory in both outcomes, all differential against the Machine.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 263 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes. — **the planned scalar
+read-modify-write gaps (XADD, CMPXCHG) are now closed.** Remaining large
+items stay parked on their external-verification blockers: AES-NI
+(needs FIPS-197 vectors), SSE4.2 string PCMPxSTRx, and 256-bit YMM
+(needs a Windows-CI-verified 256-bit stub Ctx transfer).
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

@@ -1535,6 +1535,44 @@ impl Compiler {
                     }
                 }
             }
+            Op::Cmpxchg { dst, src, width } => {
+                // Flags like `CMP acc, dst`; then branchless selects pick the
+                // writeback: equal → dst=src (acc untouched), else → acc=dst
+                // (dst unchanged). `mask` is all-ones iff ZF==1 (equal).
+                let acc = Gpr { idx: RAX, width: *width };
+                match dst {
+                    Rm::Reg(g) => {
+                        let temp = self.read_gpr(*g, *width);
+                        let accv = self.read_gpr(acc, *width);
+                        let srcv = self.read_gpr(*src, *width);
+                        self.lower_sub_flags(accv, temp, *width);
+                        let mask = self.b.reg();
+                        self.b.neg(mask, ZF);
+                        let new_acc = self.select_mask(mask, accv, temp);
+                        let new_dest = self.select_mask(mask, srcv, temp);
+                        // Accumulator first, so an aliased dst (CMPXCHG rax, r)
+                        // keeps the equal-case dst=src write.
+                        self.write_gpr(acc, *width, new_acc);
+                        self.write_gpr(*g, *width, new_dest);
+                    }
+                    Rm::Mem(m) => {
+                        let w = mem_width(*width);
+                        let addr = self.effective_addr(m);
+                        let temp = self.b.reg();
+                        self.b.load(temp, addr, w, false);
+                        let accv = self.read_gpr(acc, *width);
+                        let srcv = self.read_gpr(*src, *width);
+                        self.lower_sub_flags(accv, temp, *width);
+                        let mask = self.b.reg();
+                        self.b.neg(mask, ZF);
+                        let new_acc = self.select_mask(mask, accv, temp);
+                        let new_dest = self.select_mask(mask, srcv, temp);
+                        // Store to the captured address before touching the acc.
+                        self.b.store(addr, new_dest, w);
+                        self.write_gpr(acc, *width, new_acc);
+                    }
+                }
+            }
             // Control flow is handled in `compile`, where the per-op label
             // table is in scope.
             Op::Ret | Op::Jmp { .. } | Op::Jcc { .. } | Op::Loop { .. } | Op::CallExt { .. }
