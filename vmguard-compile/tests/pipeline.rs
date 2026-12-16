@@ -1151,6 +1151,25 @@ fn lahf_sahf() {
 }
 
 #[test]
+fn nop_class_instructions() {
+    // CET landing pads, memory fences, and prefetch hints are architectural
+    // no-ops in the sequential VM: they must lift (fully_supported), compile,
+    // and leave every register/flag/memory byte unchanged. run_case asserts the
+    // lift and compile; the differential confirms the no-change semantics.
+    let cases = vec![
+        reg("endbr64", asm(|a| a.endbr64())),
+        reg("sfence", asm(|a| a.sfence())),
+        reg("lfence", asm(|a| a.lfence())),
+        reg("mfence", asm(|a| a.mfence())),
+        mem("prefetcht0 [rbx]", asm(|a| a.prefetcht0(byte_ptr(rbx)))),
+        mem("prefetchnta [rbx]", asm(|a| a.prefetchnta(byte_ptr(rbx)))),
+    ];
+    for c in &cases {
+        run_case(c, 32, 0x000F_1E00 ^ c.name.len() as u64);
+    }
+}
+
+#[test]
 fn shifts_cl() {
     // CL-count shifts: run_case's random RCX exercises counts 0, 1 and >1.
     // Compared against Machine on all six flags (AF unchanged on both).

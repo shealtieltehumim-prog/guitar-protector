@@ -3585,6 +3585,15 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Scasd => Op::String { kind: StringKind::Scas, width: Width::W32, prefix: cmps_prefix(instr) },
         Mnemonic::Scasq => Op::String { kind: StringKind::Scas, width: Width::W64, prefix: cmps_prefix(instr) },
         Mnemonic::Nop => Op::Nop,
+        // Architectural no-ops in the sequential VM model: CET landing pads,
+        // memory fences, and prefetch hints have no observable effect here.
+        Mnemonic::Endbr64 | Mnemonic::Endbr32 => Op::Nop,
+        Mnemonic::Sfence | Mnemonic::Lfence | Mnemonic::Mfence => Op::Nop,
+        Mnemonic::Prefetcht0
+        | Mnemonic::Prefetcht1
+        | Mnemonic::Prefetcht2
+        | Mnemonic::Prefetchnta
+        | Mnemonic::Prefetchw => Op::Nop,
         Mnemonic::Cld => Op::Cld,
         Mnemonic::Cbw => Op::SignExtendAx { dst_width: Width::W16 },
         Mnemonic::Cwde => Op::SignExtendAx { dst_width: Width::W32 },

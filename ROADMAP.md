@@ -2994,6 +2994,24 @@ preserved) and SAHF decoding `AH=0xC5` while OF survives, then a
 **Counts.** vmguard-lift 30 · vmguard-compile 276 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 121 — no-op-class instructions (ENDBR64/fences/prefetch)
+
+Routes the architectural no-ops that pepper modern binaries to the
+existing `Op::Nop` (shared exec/compile arm `Op::Nop | Op::Cld |
+Op::Pause => {}`), so they no longer lift to `Unsupported` and block a
+whole function: **ENDBR64/ENDBR32** (CET landing pads — emitted at
+nearly every function entry by current compilers), the memory fences
+**SFENCE/LFENCE/MFENCE** (no observable effect in the single-threaded
+sequential VM), and the **PREFETCHT0/T1/T2/NTA/W** hints (their memory
+operand is discarded — a prefetch neither reads nor faults). No new Op,
+no new VM opcode. 1 new pipeline test (277 total): `nop_class_instructions`
+runs each through `run_case`, which asserts the lift is `fully_supported`
+and compiles, and the differential confirms every register, flag and
+memory byte is left unchanged.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 277 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate
