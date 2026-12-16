@@ -2110,6 +2110,21 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmRound3 { double, mode, dst, src1, src2 } => {
+                // Scalar: low = round(src2), upper from src1. XMM_ROUND keeps the
+                // destination's upper lanes, so scratch=src1 provides them.
+                let flags = *double as u8; // packed = 0
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_round_rr(VEX_SCRATCH, *s, flags, *mode),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_round_rm(VEX_SCRATCH, addr, flags, *mode);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmDotProduct { double, imm, dst, src } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_dp_rr(*dst, *s, *imm, *double),
                 XmmMem::Mem(m) => {

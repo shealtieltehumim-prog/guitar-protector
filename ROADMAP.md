@@ -2667,6 +2667,24 @@ SSE form's implicit XMM0) and are deferred to their own increment.
 **Counts.** vmguard-lift 30 · vmguard-compile 218 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 90 — VEX.128 VROUND family
+
+Two shapes in one increment. **VROUNDPS / VROUNDPD** are single-source
+packed rounds → pure-frontend onto the existing packed `Op::XmmRound`
+(no new Op). **VROUNDSS / VROUNDSD** are three-operand scalar rounds:
+the low lane is `round(src2)`, the upper 96/64 bits come from **src1**
+(the same VEX scalar wrinkle as inc81) — `Op::XmmRound3`, lowered via
+the scratch XMM reusing `xmm_round_rr`/`_rm` (the VM's scalar ROUND
+already preserves the destination's upper lanes, so scratch=src1 carries
+them). All four IA rounding modes (nearest/floor/ceil/trunc). 2 new
+pipeline tests (220 total): `vex_round_ground_truth` (VROUNDPS floor of
+four lanes built via `f32::to_bits`, VROUNDSS ceil with upper 96 bits
+provably from src1) and a sweep of 6 shapes × 4 modes over finite
+seeded values.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 220 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

@@ -4713,6 +4713,66 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn vex_round_ground_truth() {
+    let mk4 = |a: f32, b: f32, c: f32, d: f32| {
+        (f32::to_bits(a) as u128)
+            | ((f32::to_bits(b) as u128) << 32)
+            | ((f32::to_bits(c) as u128) << 64)
+            | ((f32::to_bits(d) as u128) << 96)
+    };
+    // VROUNDPS xmm0, xmm1, 1 (floor): pure-frontend packed round, all 4 lanes.
+    let b = asm(|a| a.vroundps(xmm0, xmm1, 1u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vroundps should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = mk4(1.5, -1.5, 2.9, -2.1);
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], mk4(1.0, -2.0, 2.0, -3.0), "vroundps floor");
+
+    // VROUNDSS xmm0, xmm1, xmm2, 2 (ceil): low = ceil(src2.low); upper 96 from src1.
+    let b = asm(|a| a.vroundss(xmm0, xmm1, xmm2, 2u32).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x1111_1111_2222_2222_3333_3333_0000_0000u128; // src1 upper markers
+    m.xmm[2] = f32::to_bits(2.1) as u128; // src2 low = 2.1
+    assert!(m.run(&l.ops));
+    let expect = (0x1111_1111_2222_2222_3333_3333u128 << 32) | (f32::to_bits(3.0) as u128);
+    assert_eq!(m.xmm[0], expect, "vroundss ceil: low=3.0, upper 96 from src1");
+}
+
+#[test]
+fn vex_round_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler, u32) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vroundps", |a, i| a.vroundps(xmm0, xmm1, i).map(|_| ())),
+        ("vroundpd", |a, i| a.vroundpd(xmm2, xmm3, i).map(|_| ())),
+        ("vroundss", |a, i| a.vroundss(xmm0, xmm1, xmm2, i).map(|_| ())),
+        ("vroundss_d_s1", |a, i| a.vroundss(xmm0, xmm0, xmm1, i).map(|_| ())),
+        ("vroundsd", |a, i| a.vroundsd(xmm3, xmm4, xmm5, i).map(|_| ())),
+        ("vroundsd_d_s2", |a, i| a.vroundsd(xmm6, xmm7, xmm6, i).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        for imm in [0u32, 1, 2, 3] {
+            let bytes = asm(|a| build(a, imm));
+            let lifted = lift(&bytes, 0x1000);
+            assert!(lifted.fully_supported, "{name} imm={imm} should lift: {:?}", lifted.ops);
+            let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+            let mut rng = Rng(0x3000_5024u64.wrapping_add(name.len() as u64 * 71 + imm as u64));
+            for trial in 0..16 {
+                let mut xmm = [0u128; 16];
+                for lane in xmm.iter_mut() {
+                    // Seed with real finite doubles/floats so rounding exercises normals.
+                    let a = (rng.next() as f64 / 1e9) - 2.0;
+                    let bb = (rng.next() as f64 / 1e9) - 2.0;
+                    *lane = (f64::to_bits(a) as u128) | ((f64::to_bits(bb) as u128) << 64);
+                }
+                compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn vex_blendimm_ground_truth() {
     // VPBLENDW xmm0, xmm1, xmm2, 0xAA: odd words from src2, even words from src1.
     let b = asm(|a| a.vpblendw(xmm0, xmm1, xmm2, 0xAAu32).map(|_| ()));

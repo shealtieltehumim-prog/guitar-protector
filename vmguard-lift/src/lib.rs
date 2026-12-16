@@ -783,6 +783,7 @@ pub enum Op {
     /// every lane; otherwise only the low lane is rounded and the rest of
     /// `dst` is preserved. `src` is an XMM reg or m128.
     XmmRound { double: bool, packed: bool, mode: u8, dst: u8, src: XmmMem },
+    XmmRound3 { double: bool, mode: u8, dst: u8, src1: u8, src2: XmmMem },
     /// DPPS/DPPD — dot product. `imm` high nibble bits select which lane
     /// products enter the sum; low nibble bits select which result lanes get
     /// the sum (others zero). `double` selects 2×f64 vs 4×f32. `src` is an
@@ -1370,6 +1371,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Vpblendw | Vblendps | Vblendpd => instr.op_register(0).is_xmm(),
         Pblendvb | Blendvps | Blendvpd => true,
         Roundps | Roundpd | Roundss | Roundsd => true,
+        Vroundps | Vroundpd | Vroundss | Vroundsd => instr.op_register(0).is_xmm(),
         Dpps | Dppd => true,
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
@@ -2218,9 +2220,11 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             return Op::XmmBlendVar { lane_bytes, dst, src };
         }
-        Roundps | Roundpd | Roundss | Roundsd => {
-            let double = matches!(instr.mnemonic(), Roundpd | Roundsd);
-            let packed = matches!(instr.mnemonic(), Roundps | Roundpd);
+        Roundps | Roundpd | Roundss | Roundsd | Vroundps | Vroundpd => {
+            // VROUNDPS/PD are single-source packed rounds — pure-frontend onto the
+            // existing packed ROUND path (scalar VEX VROUNDSS/SD is 3-operand, below).
+            let double = matches!(instr.mnemonic(), Roundpd | Roundsd | Vroundpd);
+            let packed = matches!(instr.mnemonic(), Roundps | Roundpd | Vroundps | Vroundpd);
             let dst = match xmm_operand(instr, 0) {
                 Some(XmmMem::Xmm(d)) => d,
                 _ => return unsupported(instr),
@@ -2233,6 +2237,28 @@ fn lift_sse(instr: &Instruction) -> Op {
             // imm[2] set means "use MXCSR" (default round-to-nearest here).
             let mode = if imm & 0b100 != 0 { 0 } else { imm & 0b11 };
             return Op::XmmRound { double, packed, mode, dst, src };
+        }
+        Vroundss | Vroundsd => {
+            // 3-operand scalar: low lane = round(src2), upper lanes from src1.
+            let double = instr.mnemonic() == Vroundsd;
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            let imm = instr.immediate8();
+            let mode = if imm & 0b100 != 0 { 0 } else { imm & 0b11 };
+            return Op::XmmRound3 { double, mode, dst, src1, src2 };
         }
         Dpps | Dppd => {
             let double = instr.mnemonic() == Dppd;
@@ -3879,6 +3905,18 @@ impl Machine {
                         let r = fp_round_one((s & mask) as u64, *double, *mode);
                         self.xmm[di] = (self.xmm[di] & !mask) | ((r as u128) & mask);
                     }
+                }
+                Op::XmmRound3 { double, mode, dst, src1, src2 } => {
+                    // low lane = round(src2.low); upper lanes from src1.
+                    let upper = self.xmm[*src1 as usize];
+                    let s = match src2 {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    let nbytes = if *double { 8 } else { 4 };
+                    let mask = xmm_mask(nbytes);
+                    let r = fp_round_one((s & mask) as u64, *double, *mode);
+                    self.xmm[*dst as usize] = (upper & !mask) | ((r as u128) & mask);
                 }
                 Op::XmmDotProduct { double, imm, dst, src } => {
                     let a = self.xmm[*dst as usize];
