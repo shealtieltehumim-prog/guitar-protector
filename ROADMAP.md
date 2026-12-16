@@ -3058,6 +3058,42 @@ unchanged; still 278 pipeline tests.
 **Counts.** vmguard-lift 30 · vmguard-compile 278 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 125 — AES-NI forward round (AESENC / AESENCLAST)
+
+Unparks the first of the three big deferred items. AESENC/AESENCLAST
+are now lifted (`Op::XmmAesEnc { dst, src, last }`), compiled to new VM
+opcodes `XMM_AESENC_RR/RM` (0x8E/0x8F) and `XMM_AESENCLAST_RR/RM`
+(0x90/0x91), and executed by `aes_enc_round(state, rk, last)` — mirrored
+bit-for-bit in vmguard-lift and vm-core. The AES **S-box is generated
+from its GF(2^8) definition** (multiplicative inverse `x^254` + the
+affine map `b ^ rotl(b,1..4) ^ 0x63`) rather than transcribed, and the
+round applies ShiftRows, SubBytes, MixColumns (omitted for the last
+round) and the round-key XOR over the column-major 16-byte state (byte
+`i` = `(v >> 8i) & 0xFF`).
+
+**The verification blocker that caused the parking is resolved.** The
+earlier concern was that a differential harness only checks
+reference ≡ VM self-consistency, so a wrong S-box would pass green.
+The new `aesenc_kat` test removes that gap: it runs the **full AES-128
+ECB known-answer test** from FIPS-197 Appendix C.1 (plaintext
+`00112233…ff` under key `000102…0f`) as `PXOR + 9×AESENC + AESENCLAST`
+with round keys from an in-test key schedule, and asserts the compiled
+VM yields the canonical ciphertext `69c4e0d86a7b0430d8cdb78070b4c55a`.
+A wrong S-box, ShiftRows, MixColumns coefficient, round order or XMM
+byte order cannot reproduce that constant, so the whole path is anchored
+to a public value, not its own mirror. (The math was first proven in a
+standalone scratch program before porting.) Plus `aesenc_pipeline_agreement`:
+a random-vector differential over AESENC/AESENCLAST incl. dst==src and a
+memory round-key form. 2 new pipeline tests (280 total).
+
+Still deferred (unchanged): the AES **decrypt** path (AESDEC/AESDECLAST/
+AESIMC, needing the inverse S-box + InvMixColumns) and AESKEYGENASSIST;
+SSE4.2 string PCMPxSTRx; and 256-bit YMM. The decrypt path is now
+straightforward to add the same way (anchored by a decrypt KAT).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 280 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

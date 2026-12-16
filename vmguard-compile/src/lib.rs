@@ -2203,6 +2203,23 @@ impl Compiler {
                     self.b.xmm_pmuldq_rm(*dst, addr);
                 }
             },
+            Op::XmmAesEnc { dst, src, last } => match src {
+                XmmMem::Xmm(s) => {
+                    if *last {
+                        self.b.xmm_aesenclast_rr(*dst, *s);
+                    } else {
+                        self.b.xmm_aesenc_rr(*dst, *s);
+                    }
+                }
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    if *last {
+                        self.b.xmm_aesenclast_rm(*dst, addr);
+                    } else {
+                        self.b.xmm_aesenc_rm(*dst, addr);
+                    }
+                }
+            },
             Op::XmmPackedSadbw { dst, src } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_psadbw_rr(*dst, *s),
                 XmmMem::Mem(m) => {

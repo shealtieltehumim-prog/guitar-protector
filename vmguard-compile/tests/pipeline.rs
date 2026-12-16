@@ -8352,6 +8352,155 @@ fn pmuldq_pipeline_agreement() {
 }
 
 #[test]
+fn aesenc_kat() {
+    // Full AES-128 ECB known-answer test (FIPS-197 Appendix C.1): this is an
+    // EXTERNAL anchor — a wrong S-box, ShiftRows, MixColumns coefficient, round
+    // ordering, or XMM byte order cannot reproduce the canonical ciphertext, so
+    // the whole AESENC/AESENCLAST path is validated against a public constant,
+    // not merely against its own mirror.
+    fn pack16(b: [u8; 16]) -> u128 {
+        let mut v = 0u128;
+        for i in 0..16 {
+            v |= (b[i] as u128) << (8 * i);
+        }
+        v
+    }
+    // Independently-generated S-box (landmark-checked) for the key schedule.
+    fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut p = 0u8;
+        for _ in 0..8 {
+            if b & 1 != 0 {
+                p ^= a;
+            }
+            let hi = a & 0x80;
+            a <<= 1;
+            if hi != 0 {
+                a ^= 0x1b;
+            }
+            b >>= 1;
+        }
+        p
+    }
+    fn gf_inv(x: u8) -> u8 {
+        if x == 0 {
+            return 0;
+        }
+        let mut r = 1u8;
+        let mut base = x;
+        let mut e = 254u32;
+        while e > 0 {
+            if e & 1 != 0 {
+                r = gf_mul(r, base);
+            }
+            base = gf_mul(base, base);
+            e >>= 1;
+        }
+        r
+    }
+    let mut sbox = [0u8; 256];
+    for x in 0..256usize {
+        let b = gf_inv(x as u8);
+        sbox[x] = b ^ b.rotate_left(1) ^ b.rotate_left(2) ^ b.rotate_left(3) ^ b.rotate_left(4) ^ 0x63;
+    }
+    assert_eq!(sbox[0x00], 0x63, "sbox landmark");
+    assert_eq!(sbox[0xff], 0x16, "sbox landmark");
+
+    // AES-128 key expansion → 11 round keys.
+    let key: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut w = [[0u8; 4]; 44];
+    for i in 0..4 {
+        w[i] = [key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]];
+    }
+    let rcon = [0x01u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+    for i in 4..44 {
+        let mut t = w[i - 1];
+        if i % 4 == 0 {
+            t = [t[1], t[2], t[3], t[0]];
+            for x in t.iter_mut() {
+                *x = sbox[*x as usize];
+            }
+            t[0] ^= rcon[i / 4 - 1];
+        }
+        for j in 0..4 {
+            w[i][j] = w[i - 4][j] ^ t[j];
+        }
+    }
+    let mut rks = [0u128; 11];
+    for r in 0..11 {
+        let mut b = [0u8; 16];
+        for i in 0..4 {
+            for j in 0..4 {
+                b[4 * i + j] = w[4 * r + i][j];
+            }
+        }
+        rks[r] = pack16(b);
+    }
+
+    let pt = pack16([0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+    let ct = pack16([0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a]);
+
+    // xmm0 = state; xmm1..=xmm11 hold round keys rk0..rk10.
+    let bytes = asm(|a| {
+        a.pxor(xmm0, xmm1)?; // AddRoundKey rk0
+        a.aesenc(xmm0, xmm2)?;
+        a.aesenc(xmm0, xmm3)?;
+        a.aesenc(xmm0, xmm4)?;
+        a.aesenc(xmm0, xmm5)?;
+        a.aesenc(xmm0, xmm6)?;
+        a.aesenc(xmm0, xmm7)?;
+        a.aesenc(xmm0, xmm8)?;
+        a.aesenc(xmm0, xmm9)?;
+        a.aesenc(xmm0, xmm10)?;
+        a.aesenclast(xmm0, xmm11)?;
+        Ok(())
+    });
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "aes program should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile aes: {e:?}"));
+
+    let mut xmm = [0u128; 16];
+    xmm[0] = pt;
+    xmm[1..12].copy_from_slice(&rks);
+
+    // Ground truth: the reference Machine yields the canonical ciphertext.
+    let mut m = Machine::new();
+    m.xmm = xmm;
+    assert!(m.run(&lifted.ops), "aes program should run");
+    assert_eq!(m.xmm[0], ct, "AES-128 KAT ciphertext mismatch");
+
+    // Differential: the compiled VM agrees with the reference.
+    compare_once_xmm("aesenc_kat", 0, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+}
+
+#[test]
+fn aesenc_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("aesenc", |a| a.aesenc(xmm0, xmm1).map(|_| ())),
+        ("aesenc_same", |a| a.aesenc(xmm2, xmm2).map(|_| ())),
+        ("aesenclast", |a| a.aesenclast(xmm3, xmm4).map(|_| ())),
+        ("aesenclast_same", |a| a.aesenclast(xmm5, xmm5).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_AE5Cu64.wrapping_add(name.len() as u64 * 61));
+        for trial in 0..48 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+    // Memory round-key form (AESENC xmm, [rbx]).
+    let memcase = mem("aesenc xmm0,[rbx]", asm(|a| a.aesenc(xmm0, xmmword_ptr(rbx))));
+    run_case(&memcase, 32, 0x00AE_5C9Au64);
+}
+
+#[test]
 fn pmaddwd_ground_truth() {
     // PMADDWD dword0 = a[0]*b[0] + a[1]*b[1] (signed 16-bit lanes).
     // a = [0x0002, 0x0003, ...], b = [0x0005, 0x0007, ...]:

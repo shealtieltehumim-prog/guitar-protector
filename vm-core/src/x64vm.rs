@@ -444,6 +444,16 @@ pub const PEXT: u8 = 0x8B;
 pub const XMM_PMULDQ_RR: u8 = 0x8C;
 /// `XMM_PMULDQ_RM dst_xmm, addr_reg` — same, src from memory.
 pub const XMM_PMULDQ_RM: u8 = 0x8D;
+/// `XMM_AESENC_RR dst_xmm, src_xmm` — AES-NI AESENC: one AES encryption round
+/// (ShiftRows, SubBytes, MixColumns) on `dst`, then XOR the round key `src`.
+pub const XMM_AESENC_RR: u8 = 0x8E;
+/// `XMM_AESENC_RM dst_xmm, addr_reg` — same, round key from memory.
+pub const XMM_AESENC_RM: u8 = 0x8F;
+/// `XMM_AESENCLAST_RR dst_xmm, src_xmm` — AESENCLAST: last round (ShiftRows,
+/// SubBytes, no MixColumns), then XOR the round key `src`.
+pub const XMM_AESENCLAST_RR: u8 = 0x90;
+/// `XMM_AESENCLAST_RM dst_xmm, addr_reg` — same, round key from memory.
+pub const XMM_AESENCLAST_RM: u8 = 0x91;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -945,6 +955,102 @@ fn packed_muldq(a: u128, b: u128) -> u128 {
     let r0 = a0.wrapping_mul(b0) as u64;
     let r1 = a1.wrapping_mul(b1) as u64;
     (r0 as u128) | ((r1 as u128) << 64)
+}
+
+// --- AES-NI round primitives (FIPS-197). The S-box is generated from its
+// GF(2^8) definition (multiplicative inverse + affine map); both the generator
+// and the round functions below are verified against the canonical AES-128 KAT
+// (plaintext 00112233…ff under key 000102…0f → 69c4e0d8…). Mirrored in the lifter.
+const fn aes_gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    let mut i = 0;
+    while i < 8 {
+        if b & 1 != 0 {
+            p ^= a;
+        }
+        let hi = a & 0x80;
+        a <<= 1;
+        if hi != 0 {
+            a ^= 0x1b;
+        }
+        b >>= 1;
+        i += 1;
+    }
+    p
+}
+const fn aes_gf_inv(x: u8) -> u8 {
+    if x == 0 {
+        return 0;
+    }
+    // x^254 == x^-1 in GF(2^8).
+    let mut r = 1u8;
+    let mut base = x;
+    let mut e = 254u32;
+    while e > 0 {
+        if e & 1 != 0 {
+            r = aes_gf_mul(r, base);
+        }
+        base = aes_gf_mul(base, base);
+        e >>= 1;
+    }
+    r
+}
+const fn aes_sbox_of(x: u8) -> u8 {
+    let b = aes_gf_inv(x);
+    b ^ b.rotate_left(1) ^ b.rotate_left(2) ^ b.rotate_left(3) ^ b.rotate_left(4) ^ 0x63
+}
+const fn build_aes_sbox() -> [u8; 256] {
+    let mut s = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        s[i] = aes_sbox_of(i as u8);
+        i += 1;
+    }
+    s
+}
+static AES_SBOX: [u8; 256] = build_aes_sbox();
+
+/// One AES encryption round on a 128-bit state (byte `i` = `(v >> 8i) & 0xFF`,
+/// column-major AES matrix): ShiftRows, SubBytes, optionally MixColumns, then
+/// XOR the round key. `last` omits MixColumns (AESENCLAST). Mirrors the lifter.
+fn aes_enc_round(state: u128, rk: u128, last: bool) -> u128 {
+    let mut b = [0u8; 16];
+    for (i, byte) in b.iter_mut().enumerate() {
+        *byte = (state >> (8 * i)) as u8;
+    }
+    // ShiftRows: row r rotates left by r (new[r+4c] = old[r + 4*((c+r)%4)]).
+    let mut sr = [0u8; 16];
+    for row in 0..4usize {
+        for col in 0..4usize {
+            sr[row + 4 * col] = b[row + 4 * ((col + row) % 4)];
+        }
+    }
+    // SubBytes.
+    for x in sr.iter_mut() {
+        *x = AES_SBOX[*x as usize];
+    }
+    // MixColumns (skipped for the last round).
+    let mixed = if last {
+        sr
+    } else {
+        let mut o = [0u8; 16];
+        for c in 0..4usize {
+            let s0 = sr[4 * c];
+            let s1 = sr[4 * c + 1];
+            let s2 = sr[4 * c + 2];
+            let s3 = sr[4 * c + 3];
+            o[4 * c] = aes_gf_mul(s0, 2) ^ aes_gf_mul(s1, 3) ^ s2 ^ s3;
+            o[4 * c + 1] = s0 ^ aes_gf_mul(s1, 2) ^ aes_gf_mul(s2, 3) ^ s3;
+            o[4 * c + 2] = s0 ^ s1 ^ aes_gf_mul(s2, 2) ^ aes_gf_mul(s3, 3);
+            o[4 * c + 3] = aes_gf_mul(s0, 3) ^ s1 ^ s2 ^ aes_gf_mul(s3, 2);
+        }
+        o
+    };
+    let mut out = 0u128;
+    for (i, &byte) in mixed.iter().enumerate() {
+        out |= (byte as u128) << (8 * i);
+    }
+    out ^ rk
 }
 
 /// PSADBW — per 64-bit half, sum of absolute unsigned-byte differences,
@@ -2113,6 +2219,26 @@ impl Builder {
     }
     pub fn xmm_pmuldq_rm(&mut self, dst: u8, addr: Reg) {
         self.u8(XMM_PMULDQ_RM);
+        self.u8(dst);
+        self.r(addr);
+    }
+    pub fn xmm_aesenc_rr(&mut self, dst: u8, src: u8) {
+        self.u8(XMM_AESENC_RR);
+        self.u8(dst);
+        self.u8(src);
+    }
+    pub fn xmm_aesenc_rm(&mut self, dst: u8, addr: Reg) {
+        self.u8(XMM_AESENC_RM);
+        self.u8(dst);
+        self.r(addr);
+    }
+    pub fn xmm_aesenclast_rr(&mut self, dst: u8, src: u8) {
+        self.u8(XMM_AESENCLAST_RR);
+        self.u8(dst);
+        self.u8(src);
+    }
+    pub fn xmm_aesenclast_rm(&mut self, dst: u8, addr: Reg) {
+        self.u8(XMM_AESENCLAST_RM);
         self.u8(dst);
         self.r(addr);
     }
@@ -3647,6 +3773,32 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, packed_muldq(a, b));
+                }
+                XMM_AESENC_RR => {
+                    let (d, s) = (c.xmm()?, c.xmm()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, aes_enc_round(a, b, false));
+                }
+                XMM_AESENC_RM => {
+                    let (d, addr_reg) = (c.xmm()?, c.reg()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, aes_enc_round(a, b, false));
+                }
+                XMM_AESENCLAST_RR => {
+                    let (d, s) = (c.xmm()?, c.xmm()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, aes_enc_round(a, b, true));
+                }
+                XMM_AESENCLAST_RM => {
+                    let (d, addr_reg) = (c.xmm()?, c.reg()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, aes_enc_round(a, b, true));
                 }
                 XMM_PSADBW_RR => {
                     let (d, s) = (c.xmm()?, c.xmm()?);
