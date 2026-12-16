@@ -798,6 +798,10 @@ pub enum Op {
     /// or m128.
     XmmPackedMulUdq { dst: u8, src: XmmMem },
     XmmPackedMulUdq3 { dst: u8, src1: u8, src2: XmmMem },
+    /// PMULDQ — multiply the low *signed* 32 bits of each 64-bit lane (dwords
+    /// 0 and 2) into two signed 64-bit products.
+    XmmPackedMulDq { dst: u8, src: XmmMem },
+    XmmPackedMulDq3 { dst: u8, src1: u8, src2: XmmMem },
     /// PSADBW — sum of absolute differences of unsigned bytes. For each
     /// 64-bit half, `sum(|a[i]-b[i]|)` over its eight bytes is placed in the
     /// low word of that qword; the rest of each qword is zeroed. `src` is an
@@ -1784,8 +1788,9 @@ fn is_sse(instr: &Instruction) -> bool {
         Vpacksswb | Vpackssdw | Vpackuswb | Vpackusdw => instr.op_register(0).is_xmm(),
         Pmaddwd => true,
         Pmuludq => true,
+        Pmuldq => true,
         Psadbw => true,
-        Vpmaddwd | Vpmuludq | Vpsadbw => instr.op_register(0).is_xmm(),
+        Vpmaddwd | Vpmuludq | Vpmuldq | Vpsadbw => instr.op_register(0).is_xmm(),
         Pshufb => true,
         Vpshufb => instr.op_register(0).is_xmm(),
         Pabsb | Pabsw | Pabsd => true,
@@ -2376,6 +2381,17 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             return Op::XmmPackedMulUdq { dst, src };
         }
+        Pmuldq => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedMulDq { dst, src };
+        }
         Psadbw => {
             let dst = match xmm_operand(instr, 0) {
                 Some(XmmMem::Xmm(d)) => d,
@@ -2387,7 +2403,7 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             return Op::XmmPackedSadbw { dst, src };
         }
-        Vpmaddwd | Vpmuludq | Vpsadbw => {
+        Vpmaddwd | Vpmuludq | Vpmuldq | Vpsadbw => {
             let dst = match xmm_operand(instr, 0) {
                 Some(XmmMem::Xmm(d)) => d,
                 _ => return unsupported(instr),
@@ -2406,6 +2422,7 @@ fn lift_sse(instr: &Instruction) -> Op {
             return match instr.mnemonic() {
                 Vpmaddwd => Op::XmmPackedMaddWd3 { dst, src1, src2 },
                 Vpmuludq => Op::XmmPackedMulUdq3 { dst, src1, src2 },
+                Vpmuldq => Op::XmmPackedMulDq3 { dst, src1, src2 },
                 _ => Op::XmmPackedSadbw3 { dst, src1, src2 }, // Vpsadbw
             };
         }
@@ -4696,6 +4713,14 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = packed_muludq(a, b);
                 }
+                Op::XmmPackedMulDq { dst, src } => {
+                    let a = self.xmm[*dst as usize];
+                    let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_muldq(a, b);
+                }
                 Op::XmmPackedSadbw { dst, src } => {
                     let a = self.xmm[*dst as usize];
                     let b = match src {
@@ -4719,6 +4744,14 @@ impl Machine {
                         XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
                     };
                     self.xmm[*dst as usize] = packed_muludq(a, b);
+                }
+                Op::XmmPackedMulDq3 { dst, src1, src2 } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_muldq(a, b);
                 }
                 Op::XmmPackedSadbw3 { dst, src1, src2 } => {
                     let a = self.xmm[*src1 as usize];
@@ -6035,6 +6068,18 @@ fn packed_muludq(a: u128, b: u128) -> u128 {
     let r0 = a0 * b0;
     let r1 = a1 * b1;
     (r0 & u64::MAX as u128) | ((r1 & u64::MAX as u128) << 64)
+}
+
+/// PMULDQ — multiply the low *signed* 32 bits of each 64-bit lane (dwords 0 and
+/// 2) into two signed 64-bit products. Mirrors vm-core.
+fn packed_muldq(a: u128, b: u128) -> u128 {
+    let a0 = (a as u32) as i32 as i64;
+    let b0 = (b as u32) as i32 as i64;
+    let a1 = ((a >> 64) as u32) as i32 as i64;
+    let b1 = ((b >> 64) as u32) as i32 as i64;
+    let r0 = a0.wrapping_mul(b0) as u64;
+    let r1 = a1.wrapping_mul(b1) as u64;
+    (r0 as u128) | ((r1 as u128) << 64)
 }
 
 /// PSADBW — sum of absolute differences of unsigned bytes. Each 64-bit half

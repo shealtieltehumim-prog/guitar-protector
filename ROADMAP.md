@@ -2955,6 +2955,27 @@ perturbs only CF and ADOX only OF.
 **Counts.** vmguard-lift 30 · vmguard-compile 273 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 119 — PMULDQ / VPMULDQ (signed 32×32→64 multiply)
+
+`Op::XmmPackedMulDq{,3}` — the signed sibling of the already-present
+PMULUDQ: multiply the **signed** low 32 bits of each 64-bit lane (dwords
+0 and 2) into two signed 64-bit products, the upper dwords ignored. A
+mechanical clone of the PMULUDQ wiring (legacy RR/RM + the VEX 3-operand
+`VPMULDQ` through the scratch register) with a new `packed_muldq` helper
+that sign-extends each dword (`as u32 as i32 as i64`) before a
+wrapping `i64` multiply — mirrored bit-for-bit in vmguard-lift and
+vm-core. New VM opcodes `XMM_PMULDQ_RR` (0x8C) / `XMM_PMULDQ_RM` (0x8D).
+2 new pipeline tests (275 total): `pmuldq_ground_truth` (hand-computed
+`-2·3 = -6` and `-4·-5 = 20` across the two lanes, confirming the
+sign-extension the unsigned form lacks) and `pmuldq_pipeline_agreement`
+(80 random vectors), plus two `VPMULDQ` cases folded into the existing
+VEX madd/mul/sad sweep.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 275 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes. — closes the last gap
+in the packed-integer-multiply family (PMULUDQ/PMULDQ/PMULHW/PMULHUW/
+PMULHRSW/PMADDWD/PMADDUBSW all covered).
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

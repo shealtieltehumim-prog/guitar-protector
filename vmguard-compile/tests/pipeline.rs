@@ -6842,6 +6842,8 @@ fn vex_madd_mul_sad_pipeline_agreement() {
         ("vpmaddwd_d_s1", |a| a.vpmaddwd(xmm0, xmm0, xmm1).map(|_| ())),
         ("vpmuludq", |a| a.vpmuludq(xmm3, xmm4, xmm5).map(|_| ())),
         ("vpmuludq_d_s2", |a| a.vpmuludq(xmm6, xmm7, xmm6).map(|_| ())),
+        ("vpmuldq", |a| a.vpmuldq(xmm3, xmm4, xmm5).map(|_| ())),
+        ("vpmuldq_d_s2", |a| a.vpmuldq(xmm6, xmm7, xmm6).map(|_| ())),
         ("vpsadbw", |a| a.vpsadbw(xmm8, xmm9, xmm10).map(|_| ())),
         ("vpsadbw_same", |a| a.vpsadbw(xmm0, xmm0, xmm0).map(|_| ())),
     ];
@@ -8220,6 +8222,38 @@ fn pmuludq_pipeline_agreement() {
         xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
         xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
         compare_once_xmm("pmuludq", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+    }
+}
+
+#[test]
+fn pmuldq_ground_truth() {
+    // PMULDQ: qword0 = signed(a.dword0) * signed(b.dword0); qword1 = dwords 2.
+    // a.dword0 = -2, b.dword0 = 3 → -6; a.dword2 = -4, b.dword2 = -5 → 20.
+    // Upper dwords (1 and 3) are ignored.
+    let b = asm(|a| a.pmuldq(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pmuldq should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    // dwords low→high: a = [-2, DEADBEEF, -4, CAFE], b = [3, 1111, -5, 2222]
+    m.xmm[0] = 0x0000_CAFE_FFFF_FFFC_DEAD_BEEF_FFFF_FFFEu128;
+    m.xmm[1] = 0x0000_2222_FFFF_FFFB_0000_1111_0000_0003u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0] & u128::from(u64::MAX), 0xFFFF_FFFF_FFFF_FFFA, "pmuldq qword0 = -6");
+    assert_eq!(m.xmm[0] >> 64, 0x14, "pmuldq qword1 = 20");
+}
+
+#[test]
+fn pmuldq_pipeline_agreement() {
+    let bytes = asm(|a| a.pmuldq(xmm0, xmm1).map(|_| ()));
+    let lifted = lift(&bytes, 0x1000);
+    assert!(lifted.fully_supported, "pmuldq should lift: {:?}", lifted.ops);
+    let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile pmuldq: {e:?}"));
+    let mut rng = Rng(0x3000_0D01u64 ^ 0x6D75_6C64u64);
+    for trial in 0..80 {
+        let mut xmm = [0u128; 16];
+        xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        compare_once_xmm("pmuldq", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
     }
 }
 

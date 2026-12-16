@@ -439,6 +439,11 @@ pub const PDEP: u8 = 0x8A;
 /// gather the `src` bits at the positions set in `mask` into the low bits of
 /// `dst`. No flags.
 pub const PEXT: u8 = 0x8B;
+/// `XMM_PMULDQ_RR dst_xmm, src_xmm` — PMULDQ: multiply the low *signed* 32 bits
+/// of each 64-bit lane (dwords 0 and 2) into two signed 64-bit products.
+pub const XMM_PMULDQ_RR: u8 = 0x8C;
+/// `XMM_PMULDQ_RM dst_xmm, addr_reg` — same, src from memory.
+pub const XMM_PMULDQ_RM: u8 = 0x8D;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -928,6 +933,18 @@ fn packed_muludq(a: u128, b: u128) -> u128 {
     let r0 = a0 * b0;
     let r1 = a1 * b1;
     (r0 & u64::MAX as u128) | ((r1 & u64::MAX as u128) << 64)
+}
+
+/// PMULDQ — multiply the low *signed* 32 bits of each 64-bit lane (dwords 0 and
+/// 2) into two signed 64-bit products. Mirrors the lifter.
+fn packed_muldq(a: u128, b: u128) -> u128 {
+    let a0 = (a as u32) as i32 as i64;
+    let b0 = (b as u32) as i32 as i64;
+    let a1 = ((a >> 64) as u32) as i32 as i64;
+    let b1 = ((b >> 64) as u32) as i32 as i64;
+    let r0 = a0.wrapping_mul(b0) as u64;
+    let r1 = a1.wrapping_mul(b1) as u64;
+    (r0 as u128) | ((r1 as u128) << 64)
 }
 
 /// PSADBW — per 64-bit half, sum of absolute unsigned-byte differences,
@@ -2086,6 +2103,16 @@ impl Builder {
     }
     pub fn xmm_pmuludq_rm(&mut self, dst: u8, addr: Reg) {
         self.u8(XMM_PMULUDQ_RM);
+        self.u8(dst);
+        self.r(addr);
+    }
+    pub fn xmm_pmuldq_rr(&mut self, dst: u8, src: u8) {
+        self.u8(XMM_PMULDQ_RR);
+        self.u8(dst);
+        self.u8(src);
+    }
+    pub fn xmm_pmuldq_rm(&mut self, dst: u8, addr: Reg) {
+        self.u8(XMM_PMULDQ_RM);
         self.u8(dst);
         self.r(addr);
     }
@@ -3607,6 +3634,19 @@ impl Vm {
                     let a = self.get_xmm(d);
                     let b = self.load_mem128(addr, 16);
                     self.set_xmm(d, packed_muludq(a, b));
+                }
+                XMM_PMULDQ_RR => {
+                    let (d, s) = (c.xmm()?, c.xmm()?);
+                    let a = self.get_xmm(d);
+                    let b = self.get_xmm(s);
+                    self.set_xmm(d, packed_muldq(a, b));
+                }
+                XMM_PMULDQ_RM => {
+                    let (d, addr_reg) = (c.xmm()?, c.reg()?);
+                    let addr = self.get(addr_reg)?;
+                    let a = self.get_xmm(d);
+                    let b = self.load_mem128(addr, 16);
+                    self.set_xmm(d, packed_muldq(a, b));
                 }
                 XMM_PSADBW_RR => {
                     let (d, s) = (c.xmm()?, c.xmm()?);
