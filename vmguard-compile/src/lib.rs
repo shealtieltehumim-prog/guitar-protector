@@ -1506,6 +1506,35 @@ impl Compiler {
                 self.write_gpr(*a, a.width, vb);
                 self.write_gpr(*b, b.width, va);
             }
+            Op::Xadd { dst, src, width } => {
+                // temp = dst + src (ADD flags); src = old dst; dst = temp.
+                match dst {
+                    Rm::Reg(g) => {
+                        // Snapshot old dst: read_gpr hands back the live GPR for
+                        // W64, and we must not clobber it before src is written.
+                        let a0 = self.read_gpr(*g, *width);
+                        let a = self.b.reg();
+                        self.b.mov(a, a0);
+                        let b = self.read_gpr(*src, *width);
+                        let sum = self.alu_compute(AluKind::Add, a, b, *width);
+                        // src first, then dst, so an aliased destination keeps the sum.
+                        self.write_gpr(*src, *width, a);
+                        self.write_gpr(*g, *width, sum);
+                    }
+                    Rm::Mem(m) => {
+                        // Capture the address once (from the original registers),
+                        // store the sum, then overwrite src with the old dst.
+                        let w = mem_width(*width);
+                        let addr = self.effective_addr(m);
+                        let a = self.b.reg();
+                        self.b.load(a, addr, w, false);
+                        let b = self.read_gpr(*src, *width);
+                        let sum = self.alu_compute(AluKind::Add, a, b, *width);
+                        self.b.store(addr, sum, w);
+                        self.write_gpr(*src, *width, a);
+                    }
+                }
+            }
             // Control flow is handled in `compile`, where the per-op label
             // table is in scope.
             Op::Ret | Op::Jmp { .. } | Op::Jcc { .. } | Op::Loop { .. } | Op::CallExt { .. }

@@ -634,6 +634,74 @@ fn alu_with_memory() {
 }
 
 #[test]
+fn xadd_ground_truth() {
+    // XADD eax, ecx: eax=10, ecx=3 → eax=13 (sum), ecx=10 (old dst). ADD flags.
+    let b = asm(|a| a.xadd(eax, ecx));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "xadd should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[0] = 10;
+    m.gpr[1] = 3;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 13, "xadd dst = sum");
+    assert_eq!(m.gpr[1], 10, "xadd src = old dst");
+    assert!(!m.cf && !m.of && !m.zf && !m.sf && !m.af, "xadd 10+3 flags clear");
+
+    // Aliased destination: XADD eax, eax → eax ends as the sum (dst write wins).
+    let b = asm(|a| a.xadd(eax, eax));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[0] = 5;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 10, "xadd eax,eax → 2*eax");
+
+    // 32-bit wrap: 0xFFFFFFFF + 1 = 0 → CF, ZF, AF set; OF clear; src = old dst.
+    let b = asm(|a| a.xadd(eax, ecx));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[0] = 0xFFFF_FFFF;
+    m.gpr[1] = 1;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0, "xadd wrap → 0");
+    assert_eq!(m.gpr[1], 0xFFFF_FFFF, "xadd src = old dst");
+    assert!(m.cf && m.zf && m.af && !m.of && !m.sf, "xadd wrap flags");
+
+    // 64-bit signed overflow: i64::MAX + 1 → OF set, SF set, CF clear.
+    let b = asm(|a| a.xadd(rax, rcx));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[0] = 0x7FFF_FFFF_FFFF_FFFF;
+    m.gpr[1] = 1;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x8000_0000_0000_0000, "xadd r64 overflow value");
+    assert!(m.of && m.sf && !m.cf, "xadd r64 signed overflow flags");
+}
+
+#[test]
+fn xadd_pipeline() {
+    // run_case randomizes GPRs + all six flags + seeded memory, so the swap,
+    // the full ADD flags, and the memory writeback are all differentially
+    // checked. rbx (PTR_GPR) points into the buffer for the memory cases.
+    let cases = vec![
+        reg("xadd r64", asm(|a| a.xadd(rax, rcx))),
+        reg("xadd r32", asm(|a| a.xadd(ecx, edx))),
+        reg("xadd r16", asm(|a| a.xadd(cx, dx))),
+        reg("xadd r8", asm(|a| a.xadd(cl, dl))),
+        reg("xadd r64 aliased", asm(|a| a.xadd(rax, rax))),
+        reg("xadd r32 aliased", asm(|a| a.xadd(eax, eax))),
+        mem("xadd [rbx],rsi q", asm(|a| a.xadd(qword_ptr(rbx), rsi))),
+        mem("xadd [rbx],ecx d", asm(|a| a.xadd(dword_ptr(rbx), ecx))),
+        mem("xadd [rbx+2],dx w", asm(|a| a.xadd(word_ptr(rbx + 2), dx))),
+        mem("xadd [rbx+1],al b", asm(|a| a.xadd(byte_ptr(rbx + 1), al))),
+        // src is the address base: store uses the original rbx, then rbx := old [rbx].
+        mem("xadd [rbx],rbx q", asm(|a| a.xadd(qword_ptr(rbx), rbx))),
+    ];
+    for c in &cases {
+        run_case(c, 300, 0x0ADD_9A7 ^ c.name.len() as u64);
+    }
+}
+
+#[test]
 fn shifts_cl() {
     // CL-count shifts: run_case's random RCX exercises counts 0, 1 and >1.
     // Compared against Machine on all six flags (AF unchanged on both).

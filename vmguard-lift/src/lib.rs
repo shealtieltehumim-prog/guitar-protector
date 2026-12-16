@@ -498,6 +498,9 @@ pub enum Op {
     Cmov { cc: Cc, dst: Gpr, src: Operand },
     /// Exchange two registers (no flags).
     Xchg { a: Gpr, b: Gpr },
+    /// XADD: `temp = dst + src` (full ADD flags); `src = old dst`; `dst = temp`.
+    /// `dst` is an r/m, `src` a register of the same width.
+    Xadd { dst: Rm, src: Gpr, width: Width },
     /// Load SF/ZF/AF/PF/CF into AH (bit 1 reads 1), matching `lahf`.
     Lahf,
     /// Unconditional near jump to another op (by index into the op list).
@@ -1407,6 +1410,28 @@ fn lift_xchg(instr: &Instruction) -> Op {
                 _ => unsupported(instr),
             }
         }
+        _ => unsupported(instr),
+    }
+}
+
+fn lift_xadd(instr: &Instruction) -> Op {
+    // XADD r/m, reg — op0 = dst (r/m), op1 = src (register, same width).
+    let src = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) => g,
+            None => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    match instr.op_kind(0) {
+        OpKind::Register => match map_reg(instr.op_register(0)) {
+            Some(g) if g.width == src.width => Op::Xadd { dst: Rm::Reg(g), src, width: g.width },
+            _ => unsupported(instr),
+        },
+        OpKind::Memory => match (mem_ref(instr), mem_width(instr)) {
+            (Some(m), Some(w)) if w == src.width => Op::Xadd { dst: Rm::Mem(m), src, width: w },
+            _ => unsupported(instr),
+        },
         _ => unsupported(instr),
     }
 }
@@ -3348,6 +3373,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Push => lift_push(instr),
         Mnemonic::Pop => lift_pop(instr),
         Mnemonic::Xchg => lift_xchg(instr),
+        Mnemonic::Xadd => lift_xadd(instr),
         Mnemonic::Lea => match (dst_reg(instr), mem_ref(instr)) {
             (Some(dst), Some(mem)) if instr.op_kind(1) == OpKind::Memory => Op::Lea { dst, mem },
             _ => unsupported(instr),
@@ -3933,6 +3959,26 @@ impl Machine {
                     let (va, vb) = (self.read(*a), self.read(*b));
                     self.write(*a, vb);
                     self.write(*b, va);
+                }
+                Op::Xadd { dst, src, width } => {
+                    // temp = dst + src (ADD flags); src = old dst; dst = temp.
+                    let a = self.read_rm(*dst, *width);
+                    let b = self.read(*src);
+                    let r = self.alu(AluKind::Add, a, b, *width);
+                    match dst {
+                        // Register dst: write src first, then dst, so an aliased
+                        // destination (XADD eax, eax) ends holding the sum.
+                        Rm::Reg(_) => {
+                            self.write(*src, a);
+                            self.write_rm(*dst, *width, r);
+                        }
+                        // Memory dst: store first (its address is computed from the
+                        // original registers), then overwrite src with old dst.
+                        Rm::Mem(_) => {
+                            self.write_rm(*dst, *width, r);
+                            self.write(*src, a);
+                        }
+                    }
                 }
                 Op::ShiftDouble { right, dst, src, count, width } => {
                     let w = *width;

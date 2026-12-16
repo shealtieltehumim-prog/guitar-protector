@@ -2787,6 +2787,31 @@ protect 11.  clippy clean; Windows check passes. — **BMI1/BMI2 now
 fully covered** (ANDN, BLSI/BLSR/BLSMSK, SHLX/SHRX/SARX, RORX, MULX,
 BEXTR, BZHI; plus TZCNT/LZCNT from the bit-count family).
 
+### Increment 111 — XADD (exchange-and-add)
+
+`Op::Xadd { dst: Rm, src, width }` — `temp = dst + src` with the full
+ADD flags, `src = old dst`, `dst = temp`. `dst` is an r/m, `src` a
+register of the same width (8/16/32/64). **No new VM opcode**: it
+composes from the existing load/store/add plus `alu_compute(Add)`, which
+already sets CF/OF/AF/SF/ZF/PF exactly. The two hazards are handled in
+both the compiler and the reference `Machine`: for a **register** dst,
+`src` is written before `dst`, so an aliased destination (`XADD eax,
+eax`) ends holding the sum; for a **memory** dst, the effective address
+is captured and the store done *before* `src` is overwritten, so a case
+like `XADD [rbx], rbx` (src is the address base) stores to the original
+address. Partial-register writeback into `src` follows the same W8/W16
+preserve-upper, W32 zero-extend rules as the rest of the ALU. 2 new
+pipeline tests (261 total): `xadd_ground_truth` (the 10+3 swap, the
+`eax,eax` alias → 2×, a 32-bit carry/zero/aux wrap, and a 64-bit signed
+overflow) and `xadd_pipeline`, an 11-case `run_case` sweep (r64/r32/r16/
+r8, both aliased forms, and five memory forms incl. the address-aliased
+`[rbx], rbx`) run against random GPRs, all six random flags and seeded
+memory, so the swap, the flags and the memory writeback all agree.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 261 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes. — next scalar gap:
+CMPXCHG (compare-exchange, with its ZF and conditional RMW).
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate
