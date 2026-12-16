@@ -3225,6 +3225,34 @@ EAX/EDX-driven lengths) and 256-bit YMM (Windows-CI Ctx transfer).
 **Counts.** vmguard-lift 30 · vmguard-compile 286 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 131 — SSE4.2 PCMPESTRI / PCMPESTRM (explicit length)
+
+The explicit-length string compares. The aggregation (EqualAny / Ranges /
+EqualEach / EqualOrdered, polarity, index, flags, mask) is identical to the
+implicit variants, so the shared body was factored into
+`pcmpstr_aggregate(op1, op2, len1, len2, imm)` plus the length-agnostic
+`pcmpstr_index_of` / `pcmpstr_flags_of` / `pcmpstr_mask_of`; `pcmpistr_core`
+(null-scan lengths) and the new `pcmpestr_core` (lengths from EAX/EDX) both
+call it. The one genuinely new rule is `pcmpestr_len`: a length is the
+absolute value of the signed 32-bit register, saturated to N — verified
+against real hardware (incl. negative and oversized inputs) before porting.
+`Op::XmmPcmpestri`/`XmmPcmpestrm` lift and compile to new VM opcodes
+`XMM_PCMPESTRI_RR/RM` (0xA0/0xA1) and `XMM_PCMPESTRM_RR/RM` (0xA2/0xA3),
+which additionally read the EAX/EDX length regs. 2 new pipeline tests (288
+total): `pcmpestri_kat` (EqualOrdered `"bc"`(2) in `"abcd"`(4) → ECX=1 with
+the CPU's CF/ZF/SF/OF, a no-match → 16, and EDX=100 clamped to 16) and
+`pcmpestrm_kat` (EqualEach `"abc"`(3)/`"abd"`(3) bit mask `0xFFFB` and unit
+mask `…ff00ffff`), each followed by an 8–9-imm-mode random differential that
+also randomises EAX/EDX across `-4..=19` to exercise clamping, plus a memory
+form. All four index/flags/mask paths were matched bit-for-bit to the real
+`_mm_cmpestri`/c/z/s/o and `_mm_cmpestrm` over thousands of random cases.
+
+Remaining deferred: 256-bit YMM (Windows-CI Ctx transfer) — the whole
+SSE4.2 string family is now covered.
+
+**Counts.** vmguard-lift 32 · vmguard-compile 288 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

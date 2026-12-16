@@ -824,6 +824,14 @@ pub enum Op {
     /// SSE4.2 PCMPISTRM (implicit-length string compare, mask → XMM0). Same
     /// flags as PCMPISTRI; the mask result is written to XMM0.
     XmmPcmpistrm { src1: u8, src2: XmmMem, imm: u8 },
+    /// SSE4.2 PCMPESTRI (explicit-length string compare, index → ECX). Like
+    /// PCMPISTRI but the valid element counts come from EAX (src1) and EDX
+    /// (src2), each taken as the absolute value of the signed 32-bit register
+    /// saturated to the element count.
+    XmmPcmpestri { src1: u8, src2: XmmMem, imm: u8 },
+    /// SSE4.2 PCMPESTRM (explicit-length string compare, mask → XMM0). Like
+    /// PCMPISTRM with explicit lengths from EAX/EDX (see `XmmPcmpestri`).
+    XmmPcmpestrm { src1: u8, src2: XmmMem, imm: u8 },
     /// PSADBW — sum of absolute differences of unsigned bytes. For each
     /// 64-bit half, `sum(|a[i]-b[i]|)` over its eight bytes is placed in the
     /// low word of that qword; the rest of each qword is zeroed. `src` is an
@@ -1814,6 +1822,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Aesenc | Aesenclast | Aesdec | Aesdeclast | Aesimc | Aeskeygenassist => true,
         Insertps => true,
         Pcmpistri | Pcmpistrm => true,
+        Pcmpestri | Pcmpestrm => true,
         Psadbw => true,
         Vpmaddwd | Vpmuludq | Vpmuldq | Vpsadbw => instr.op_register(0).is_xmm(),
         Pshufb => true,
@@ -2495,6 +2504,28 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPcmpistrm { src1, src2, imm: instr.immediate8() };
+        }
+        Pcmpestri => {
+            let src1 = match xmm_idx(instr.op_register(0)) {
+                Some(s) => s,
+                None => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPcmpestri { src1, src2, imm: instr.immediate8() };
+        }
+        Pcmpestrm => {
+            let src1 = match xmm_idx(instr.op_register(0)) {
+                Some(s) => s,
+                None => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPcmpestrm { src1, src2, imm: instr.immediate8() };
         }
         Psadbw => {
             let dst = match xmm_operand(instr, 0) {
@@ -4886,8 +4917,9 @@ impl Machine {
                         XmmMem::Xmm(s) => self.xmm[*s as usize],
                         XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
                     };
-                    let (fc, fz, fs, fo) = pcmpistr_flags(a, b, *imm);
-                    let idx = pcmpistri_index(a, b, *imm);
+                    let (ir2, l1, l2) = pcmpistr_core(a, b, *imm);
+                    let (fc, fz, fs, fo) = pcmpstr_flags_of(ir2, l1, l2, *imm);
+                    let idx = pcmpstr_index_of(ir2, *imm);
                     self.write(Gpr { idx: RCX, width: Width::W32 }, idx as u64);
                     self.cf = fc;
                     self.zf = fz;
@@ -4901,8 +4933,44 @@ impl Machine {
                         XmmMem::Xmm(s) => self.xmm[*s as usize],
                         XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
                     };
-                    let (fc, fz, fs, fo) = pcmpistr_flags(a, b, *imm);
-                    self.xmm[0] = pcmpistrm_mask(a, b, *imm);
+                    let (ir2, l1, l2) = pcmpistr_core(a, b, *imm);
+                    let (fc, fz, fs, fo) = pcmpstr_flags_of(ir2, l1, l2, *imm);
+                    self.xmm[0] = pcmpstr_mask_of(ir2, *imm);
+                    self.cf = fc;
+                    self.zf = fz;
+                    self.sf = fs;
+                    self.of = fo;
+                    self.af = false;
+                }
+                Op::XmmPcmpestri { src1, src2, imm } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    let eax = self.gpr[RAX as usize];
+                    let edx = self.gpr[RDX as usize];
+                    let (ir2, l1, l2) = pcmpestr_core(a, b, eax, edx, *imm);
+                    let (fc, fz, fs, fo) = pcmpstr_flags_of(ir2, l1, l2, *imm);
+                    let idx = pcmpstr_index_of(ir2, *imm);
+                    self.write(Gpr { idx: RCX, width: Width::W32 }, idx as u64);
+                    self.cf = fc;
+                    self.zf = fz;
+                    self.sf = fs;
+                    self.of = fo;
+                    self.af = false;
+                }
+                Op::XmmPcmpestrm { src1, src2, imm } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    let eax = self.gpr[RAX as usize];
+                    let edx = self.gpr[RDX as usize];
+                    let (ir2, l1, l2) = pcmpestr_core(a, b, eax, edx, *imm);
+                    let (fc, fz, fs, fo) = pcmpstr_flags_of(ir2, l1, l2, *imm);
+                    self.xmm[0] = pcmpstr_mask_of(ir2, *imm);
                     self.cf = fc;
                     self.zf = fz;
                     self.sf = fs;
@@ -6474,7 +6542,10 @@ fn insertps_place(dst: u128, sel: u32, imm: u8) -> u128 {
 /// SSE4.2 implicit-length string compare core, verified bit-for-bit against the
 /// real PCMPISTRI/PCMPISTRM hardware. Returns `(IntRes2, len1, len2)`. Mirrors
 /// vm-core.
-fn pcmpistr_core(op1: u128, op2: u128, imm: u8) -> (u16, u32, u32) {
+/// Aggregation shared by PCMPISTR* (implicit length) and PCMPESTR* (explicit
+/// length from EAX/EDX). Given the two operands and the valid element counts
+/// `len1`/`len2`, returns IntRes2 (post-polarity). Mirrored in vm-core.
+fn pcmpstr_aggregate(op1: u128, op2: u128, len1: usize, len2: usize, imm: u8) -> u16 {
     let word = imm & 1 != 0;
     let n: usize = if word { 8 } else { 16 };
     let agg = (imm >> 2) & 3;
@@ -6488,11 +6559,6 @@ fn pcmpistr_core(op1: u128, op2: u128, imm: u8) -> (u16, u32, u32) {
             if signed { (by as i8) as i32 } else { by as i32 }
         }
     };
-    let is_null = |v: u128, i: usize| -> bool {
-        if word { ((v >> (16 * i)) & 0xFFFF) == 0 } else { ((v >> (8 * i)) & 0xFF) == 0 }
-    };
-    let len1 = (0..n).find(|&i| is_null(op1, i)).unwrap_or(n);
-    let len2 = (0..n).find(|&i| is_null(op2, i)).unwrap_or(n);
     let cmp = |j: usize, i: usize| -> bool {
         if agg == 1 {
             if j.is_multiple_of(2) { elem(op1, j) <= elem(op2, i) } else { elem(op2, i) <= elem(op1, j) }
@@ -6541,16 +6607,45 @@ fn pcmpistr_core(op1: u128, op2: u128, imm: u8) -> (u16, u32, u32) {
     }
     let full: u16 = if word { 0xFF } else { 0xFFFF };
     let validmask: u16 = if len2 >= n { full } else { (1u16 << len2) - 1 };
-    let ir2 = match (imm >> 4) & 3 {
+    match (imm >> 4) & 3 {
         1 => (!ir1) & full,
         3 => (ir1 ^ validmask) & full,
         _ => ir1 & full,
+    }
+}
+
+/// Implicit length (PCMPISTR*): length = index of the first null element.
+fn pcmpistr_core(op1: u128, op2: u128, imm: u8) -> (u16, u32, u32) {
+    let word = imm & 1 != 0;
+    let n: usize = if word { 8 } else { 16 };
+    let is_null = |v: u128, i: usize| -> bool {
+        if word { ((v >> (16 * i)) & 0xFFFF) == 0 } else { ((v >> (8 * i)) & 0xFF) == 0 }
     };
+    let len1 = (0..n).find(|&i| is_null(op1, i)).unwrap_or(n);
+    let len2 = (0..n).find(|&i| is_null(op2, i)).unwrap_or(n);
+    let ir2 = pcmpstr_aggregate(op1, op2, len1, len2, imm);
     (ir2, len1 as u32, len2 as u32)
 }
 
-fn pcmpistri_index(op1: u128, op2: u128, imm: u8) -> u32 {
-    let (ir2, _, _) = pcmpistr_core(op1, op2, imm);
+/// Explicit length (PCMPESTR*): lengths come from EAX/EDX, interpreted as the
+/// absolute value of the signed 32-bit register, saturated to N. Mirrored in
+/// vm-core.
+fn pcmpestr_len(reg: u64, imm: u8) -> usize {
+    let n: usize = if imm & 1 != 0 { 8 } else { 16 };
+    let a = ((reg as u32) as i32 as i64).unsigned_abs() as usize;
+    a.min(n)
+}
+
+fn pcmpestr_core(op1: u128, op2: u128, eax: u64, edx: u64, imm: u8) -> (u16, u32, u32) {
+    let len1 = pcmpestr_len(eax, imm);
+    let len2 = pcmpestr_len(edx, imm);
+    let ir2 = pcmpstr_aggregate(op1, op2, len1, len2, imm);
+    (ir2, len1 as u32, len2 as u32)
+}
+
+/// ECX index from IntRes2: LSB (imm[6]=0) or MSB (imm[6]=1) set-bit position,
+/// or N when IntRes2 is zero. Shared by PCMPISTRI / PCMPESTRI.
+fn pcmpstr_index_of(ir2: u16, imm: u8) -> u32 {
     let n: u32 = if imm & 1 != 0 { 8 } else { 16 };
     if ir2 == 0 {
         n
@@ -6561,16 +6656,15 @@ fn pcmpistri_index(op1: u128, op2: u128, imm: u8) -> u32 {
     }
 }
 
-fn pcmpistr_flags(op1: u128, op2: u128, imm: u8) -> (bool, bool, bool, bool) {
-    let (ir2, len1, len2) = pcmpistr_core(op1, op2, imm);
+/// (CF, ZF, SF, OF) from IntRes2 and lengths. Shared by the I/E variants.
+fn pcmpstr_flags_of(ir2: u16, len1: u32, len2: u32, imm: u8) -> (bool, bool, bool, bool) {
     let n: u32 = if imm & 1 != 0 { 8 } else { 16 };
     (ir2 != 0, len2 < n, len1 < n, ir2 & 1 != 0)
 }
 
-/// PCMPISTRM mask (→ XMM0): imm[6]=0 → IntRes2 bit mask zero-extended; imm[6]=1
-/// → each set bit expanded to an all-ones element. Mirrors vm-core.
-fn pcmpistrm_mask(op1: u128, op2: u128, imm: u8) -> u128 {
-    let (ir2, _, _) = pcmpistr_core(op1, op2, imm);
+/// Mask (→ XMM0) from IntRes2: imm[6]=0 → bit mask zero-extended; imm[6]=1 →
+/// each set bit expanded to an all-ones element. Shared by PCMPISTRM/PCMPESTRM.
+fn pcmpstr_mask_of(ir2: u16, imm: u8) -> u128 {
     let word = imm & 1 != 0;
     let n = if word { 8 } else { 16 };
     if imm & 0x40 != 0 {

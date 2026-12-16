@@ -2281,6 +2281,37 @@ impl Compiler {
                 }
                 self.clear_flag(AF);
             }
+            Op::XmmPcmpestri { src1, src2, imm } => {
+                // Explicit lengths from EAX/EDX; ECX index; CF/ZF/SF/OF set, AF cleared.
+                let dst = self.gpr[RCX as usize];
+                let eax = self.gpr[RAX as usize];
+                let edx = self.gpr[RDX as usize];
+                match src2 {
+                    XmmMem::Xmm(s) => {
+                        self.b.xmm_pcmpestri_rr(dst, *src1, *s, eax, edx, CF, ZF, SF, OF, *imm)
+                    }
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pcmpestri_rm(dst, *src1, addr, eax, edx, CF, ZF, SF, OF, *imm);
+                    }
+                }
+                self.clear_flag(AF);
+            }
+            Op::XmmPcmpestrm { src1, src2, imm } => {
+                // Explicit lengths from EAX/EDX; XMM0 mask; CF/ZF/SF/OF set, AF cleared.
+                let eax = self.gpr[RAX as usize];
+                let edx = self.gpr[RDX as usize];
+                match src2 {
+                    XmmMem::Xmm(s) => {
+                        self.b.xmm_pcmpestrm_rr(*src1, *s, eax, edx, CF, ZF, SF, OF, *imm)
+                    }
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pcmpestrm_rm(*src1, addr, eax, edx, CF, ZF, SF, OF, *imm);
+                    }
+                }
+                self.clear_flag(AF);
+            }
             Op::XmmPackedSadbw { dst, src } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_psadbw_rr(*dst, *s),
                 XmmMem::Mem(m) => {

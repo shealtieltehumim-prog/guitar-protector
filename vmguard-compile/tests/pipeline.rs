@@ -8887,6 +8887,150 @@ fn pcmpistrm_kat() {
 }
 
 #[test]
+fn pcmpestri_kat() {
+    // SSE4.2 PCMPESTRI — explicit lengths from EAX/EDX. EqualOrdered (imm=0x0C):
+    // find "bc" (EAX=2) in "abcd" (EDX=4) → ECX=1, CF=ZF=SF=1, OF=0. Ground truth
+    // read off the real `_mm_cmpestri`/c/z/s/o on this host.
+    let b = asm(|a| a.pcmpestri(xmm1, xmm2, 0x0Cu32));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pcmpestri should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[0] = 2; // eax = len(op1)
+    m.gpr[2] = 4; // edx = len(op2)
+    m.gpr[1] = 0xDEAD_BEEF_0000_0000; // rcx; low 32 overwritten
+    m.xmm[1] = 0x6362; // "bc"
+    m.xmm[2] = 0x6463_6261; // "abcd"
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[1], 1, "pcmpestri 'bc' in 'abcd' → ECX=1");
+    assert!(m.cf && m.zf && m.sf && !m.of, "pcmpestri flags for the match case");
+
+    // No match: "xy"(2) not in "abcd"(4) → ECX=16, CF=0.
+    let mut m = Machine::new();
+    m.gpr[0] = 2;
+    m.gpr[2] = 4;
+    m.xmm[1] = 0x7978; // "xy"
+    m.xmm[2] = 0x6463_6261;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[1], 16, "pcmpestri no match → 16");
+    assert!(!m.cf, "pcmpestri no match → CF=0");
+
+    // Length saturation: EDX=100 is clamped to N=16, still finds "bc" at 1.
+    let mut m = Machine::new();
+    m.gpr[0] = 2;
+    m.gpr[2] = 100;
+    m.xmm[1] = 0x6362;
+    m.xmm[2] = 0x6463_6261;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[1], 1, "pcmpestri EDX=100 clamps to 16 → still matches");
+
+    // Differential (ECX + CF/ZF/SF/OF) across imm modes with random strings AND
+    // random explicit lengths in EAX/EDX (incl. negative and oversized, which
+    // the op takes as |len| saturated to N).
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pcmpestri_00", |a| a.pcmpestri(xmm0, xmm1, 0x00).map(|_| ())),
+        ("pcmpestri_04", |a| a.pcmpestri(xmm0, xmm1, 0x04).map(|_| ())),
+        ("pcmpestri_08", |a| a.pcmpestri(xmm0, xmm1, 0x08).map(|_| ())),
+        ("pcmpestri_0c", |a| a.pcmpestri(xmm0, xmm1, 0x0C).map(|_| ())),
+        ("pcmpestri_40", |a| a.pcmpestri(xmm0, xmm1, 0x40).map(|_| ())),
+        ("pcmpestri_4c", |a| a.pcmpestri(xmm0, xmm1, 0x4C).map(|_| ())),
+        ("pcmpestri_18", |a| a.pcmpestri(xmm0, xmm1, 0x18).map(|_| ())),
+        ("pcmpestri_01", |a| a.pcmpestri(xmm0, xmm1, 0x01).map(|_| ())),
+        ("pcmpestri_09", |a| a.pcmpestri(xmm0, xmm1, 0x09).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_E571u64.wrapping_add(name.len() as u64 * 53));
+        for trial in 0..64 {
+            let mut xmm = [0u128; 16];
+            for lane in [0usize, 1] {
+                let mut v = 0u128;
+                for k in 0..16 {
+                    v |= ((rng.next() % 5) as u128) << (8 * k);
+                }
+                xmm[lane] = v;
+            }
+            let mut gpr = [0u64; 16];
+            // EAX/EDX: signed 32-bit lengths spanning -4..=19 to exercise clamping.
+            gpr[0] = ((rng.next() % 24) as i64 - 4) as u64;
+            gpr[2] = ((rng.next() % 24) as i64 - 4) as u64;
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], xmm, None);
+        }
+    }
+    // Memory second-operand form.
+    let memcase = mem("pcmpestri xmm0,[rbx],0x0c", asm(|a| a.pcmpestri(xmm0, xmmword_ptr(rbx), 0x0Cu32)));
+    run_case(&memcase, 48, 0x0E57_1A9Au64);
+}
+
+#[test]
+fn pcmpestrm_kat() {
+    // SSE4.2 PCMPESTRM — explicit lengths. EqualEach bit mask (imm=0x08):
+    // "abc"(EAX=3) vs "abd"(EDX=3) → XMM0 = 0xFFFB. Ground truth off the real CPU.
+    let b = asm(|a| a.pcmpestrm(xmm1, xmm2, 0x08u32));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "pcmpestrm should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[0] = 3;
+    m.gpr[2] = 3;
+    m.xmm[0] = 0xDEAD_BEEF; // overwritten
+    m.xmm[1] = 0x0063_6261; // "abc"
+    m.xmm[2] = 0x0064_6261; // "abd"
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0xFFFB, "pcmpestrm bit mask");
+    assert!(m.cf && m.zf && m.sf && m.of, "pcmpestrm flags");
+
+    // Unit mask (imm=0x48).
+    let b = asm(|a| a.pcmpestrm(xmm1, xmm2, 0x48u32));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[0] = 3;
+    m.gpr[2] = 3;
+    m.xmm[1] = 0x0063_6261;
+    m.xmm[2] = 0x0064_6261;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0xffff_ffff_ffff_ffff_ffff_ffff_ff00_ffffu128, "pcmpestrm unit mask");
+
+    // Differential (XMM0 + CF/ZF/SF/OF) across imm modes, random strings + lengths.
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pcmpestrm_00", |a| a.pcmpestrm(xmm1, xmm2, 0x00).map(|_| ())),
+        ("pcmpestrm_04", |a| a.pcmpestrm(xmm1, xmm2, 0x04).map(|_| ())),
+        ("pcmpestrm_08", |a| a.pcmpestrm(xmm1, xmm2, 0x08).map(|_| ())),
+        ("pcmpestrm_0c", |a| a.pcmpestrm(xmm1, xmm2, 0x0C).map(|_| ())),
+        ("pcmpestrm_40", |a| a.pcmpestrm(xmm1, xmm2, 0x40).map(|_| ())),
+        ("pcmpestrm_48", |a| a.pcmpestrm(xmm1, xmm2, 0x48).map(|_| ())),
+        ("pcmpestrm_18", |a| a.pcmpestrm(xmm1, xmm2, 0x18).map(|_| ())),
+        ("pcmpestrm_01", |a| a.pcmpestrm(xmm1, xmm2, 0x01).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_E57Du64.wrapping_add(name.len() as u64 * 53));
+        for trial in 0..64 {
+            let mut xmm = [0u128; 16];
+            for lane in [1usize, 2] {
+                let mut v = 0u128;
+                for k in 0..16 {
+                    v |= ((rng.next() % 5) as u128) << (8 * k);
+                }
+                xmm[lane] = v;
+            }
+            let mut gpr = [0u64; 16];
+            gpr[0] = ((rng.next() % 24) as i64 - 4) as u64;
+            gpr[2] = ((rng.next() % 24) as i64 - 4) as u64;
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], xmm, None);
+        }
+    }
+    let memcase = mem("pcmpestrm xmm1,[rbx],0x0c", asm(|a| a.pcmpestrm(xmm1, xmmword_ptr(rbx), 0x0Cu32)));
+    run_case(&memcase, 48, 0x0E57_D19Au64);
+}
+
+#[test]
 fn pmaddwd_ground_truth() {
     // PMADDWD dword0 = a[0]*b[0] + a[1]*b[1] (signed 16-bit lanes).
     // a = [0x0002, 0x0003, ...], b = [0x0005, 0x0007, ...]:
