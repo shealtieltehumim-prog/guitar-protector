@@ -2594,6 +2594,23 @@ bits 64–95, not dword3 — the random sweep had already agreed.)
 **Counts.** vmguard-lift 30 · vmguard-compile 210 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 86 — VEX.128 PSIGN / PMADDUBSW / PMULHRSW (3-operand)
+
+Three more SSSE3 VEX ops via the scratch XMM reusing existing VM opcodes
+(no new opcodes): `Op::XmmPackedSign3` (VPSIGNB/W/D — per-lane negate /
+zero / keep src1 by the sign of src2), `Op::XmmPackedMaddUbsw3`
+(VPMADDUBSW — **non-commutative**: src1 unsigned bytes × src2 signed
+bytes, adjacent sums saturated to i16), `Op::XmmPackedMulHrsw3`
+(VPMULHRSW — Q15 rounded signed multiply-high). Register and memory
+src2. Both non-commutative ops keep src1 in the correct operand
+position because the scratch holds src1. 2 new pipeline tests (212
+total): `vex_sign_madd_mulhrsw_ground_truth` (VPSIGND negate/zero/keep,
+VPMADDUBSW `sat(200*-1 + 2*3) = -194`) and a 7-variant sweep across all
+five mnemonics and aliasing shapes (incl. VPMADDUBSW `dst == src2`).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 212 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly

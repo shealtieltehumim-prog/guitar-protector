@@ -756,14 +756,17 @@ pub enum Op {
     /// lane if the `src` lane is negative, zero it if `src` is zero, else
     /// leave it. `src` is an XMM reg or m128.
     XmmPackedSign { lane_bytes: u8, dst: u8, src: XmmMem },
+    XmmPackedSign3 { lane_bytes: u8, dst: u8, src1: u8, src2: XmmMem },
     /// PMADDUBSW — multiply the unsigned bytes of `dst` by the signed bytes
     /// of `src`, add adjacent products, and saturate each sum to a signed
     /// 16-bit word (8 words out). `src` is an XMM reg or m128.
     XmmPackedMaddUbsw { dst: u8, src: XmmMem },
+    XmmPackedMaddUbsw3 { dst: u8, src1: u8, src2: XmmMem },
     /// PMULHRSW — packed Q15 rounded multiply-high of signed words:
     /// `((a*b >> 14) + 1) >> 1` per word (8 words). `src` is an XMM reg or
     /// m128.
     XmmPackedMulHrsw { dst: u8, src: XmmMem },
+    XmmPackedMulHrsw3 { dst: u8, src1: u8, src2: XmmMem },
     /// PBLENDW/BLENDPS/BLENDPD — immediate blend: for each `lane_bytes`
     /// (2/4/8) lane, bit `i` of `imm` selects `src` (1) or `dst` (0). `src`
     /// is an XMM reg or m128.
@@ -1351,6 +1354,8 @@ fn is_sse(instr: &Instruction) -> bool {
         Psignb | Psignw | Psignd => true,
         Pmaddubsw => true,
         Pmulhrsw => true,
+        Vpsignb | Vpsignw | Vpsignd => instr.op_register(0).is_xmm(),
+        Vpmaddubsw | Vpmulhrsw => instr.op_register(0).is_xmm(),
         Pblendw | Blendps | Blendpd => true,
         Pblendvb | Blendvps | Blendvpd => true,
         Roundps | Roundpd | Roundss | Roundsd => true,
@@ -2090,6 +2095,30 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedMulHrsw { dst, src };
+        }
+        Vpsignb | Vpsignw | Vpsignd | Vpmaddubsw | Vpmulhrsw => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return match instr.mnemonic() {
+                Vpsignb => Op::XmmPackedSign3 { lane_bytes: 1, dst, src1, src2 },
+                Vpsignw => Op::XmmPackedSign3 { lane_bytes: 2, dst, src1, src2 },
+                Vpsignd => Op::XmmPackedSign3 { lane_bytes: 4, dst, src1, src2 },
+                Vpmaddubsw => Op::XmmPackedMaddUbsw3 { dst, src1, src2 },
+                _ => Op::XmmPackedMulHrsw3 { dst, src1, src2 }, // Vpmulhrsw
+            };
         }
         Pblendw | Blendps | Blendpd => {
             let lane_bytes = match instr.mnemonic() {
@@ -3710,6 +3739,30 @@ impl Machine {
                 Op::XmmPackedMulHrsw { dst, src } => {
                     let d = self.xmm[*dst as usize];
                     let s = match src {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_mulhrsw(d, s);
+                }
+                Op::XmmPackedSign3 { lane_bytes, dst, src1, src2 } => {
+                    let d = self.xmm[*src1 as usize]; // data
+                    let s = match src2 {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize], // sign control
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_sign(d, s, *lane_bytes);
+                }
+                Op::XmmPackedMaddUbsw3 { dst, src1, src2 } => {
+                    let d = self.xmm[*src1 as usize]; // unsigned bytes
+                    let s = match src2 {
+                        XmmMem::Xmm(r) => self.xmm[*r as usize], // signed bytes
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_madd_ubsw(d, s);
+                }
+                Op::XmmPackedMulHrsw3 { dst, src1, src2 } => {
+                    let d = self.xmm[*src1 as usize];
+                    let s = match src2 {
                         XmmMem::Xmm(r) => self.xmm[*r as usize],
                         XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
                     };

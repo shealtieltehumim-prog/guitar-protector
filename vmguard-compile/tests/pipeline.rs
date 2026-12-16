@@ -4713,6 +4713,65 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn vex_sign_madd_mulhrsw_ground_truth() {
+    // VPSIGND xmm0, xmm1, xmm2: per dword, src2<0 negates src1, src2==0 zeros, src2>0 keeps.
+    let b = asm(|a| a.vpsignd(xmm0, xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpsignd should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128; // overwritten
+    m.xmm[1] = 0x0000_0000_0000_0064_0000_0064_0000_0064u128; // src1 dwords 100,100,100,0
+    m.xmm[2] = 0x0000_0000_0000_0005_0000_0000_FFFF_FFFFu128; // src2 dwords -1,0,5,0
+    assert!(m.run(&l.ops));
+    // [-100=0xFFFFFF9C, 0, 100, 0]
+    assert_eq!(
+        m.xmm[0], 0x0000_0000_0000_0064_0000_0000_FFFF_FF9Cu128,
+        "vpsignd negate/zero/keep"
+    );
+
+    // VPMADDUBSW xmm0, xmm1, xmm2 (non-commutative: src1 unsigned, src2 signed).
+    // word0 = sat_i16(200*(-1) + 2*3) = sat(-194) = 0xFF3E.
+    let b = asm(|a| a.vpmaddubsw(xmm0, xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_02C8u128; // src1 bytes b0=200,b1=2
+    m.xmm[2] = 0x0000_0000_0000_0000_0000_0000_0000_03FFu128; // src2 bytes s0=-1,s1=3
+    assert!(m.run(&l.ops));
+    assert_eq!(
+        m.xmm[0] & 0xFFFF, 0xFF3E,
+        "vpmaddubsw word0 = sat(200*-1 + 2*3) = -194"
+    );
+}
+
+#[test]
+fn vex_sign_madd_mulhrsw_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vpsignb", |a| a.vpsignb(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vpsignw_d_s1", |a| a.vpsignw(xmm0, xmm0, xmm1).map(|_| ())),
+        ("vpsignd", |a| a.vpsignd(xmm3, xmm4, xmm5).map(|_| ())),
+        ("vpmaddubsw", |a| a.vpmaddubsw(xmm6, xmm7, xmm8).map(|_| ())),
+        ("vpmaddubsw_d_s2", |a| a.vpmaddubsw(xmm0, xmm1, xmm0).map(|_| ())),
+        ("vpmulhrsw", |a| a.vpmulhrsw(xmm9, xmm10, xmm11).map(|_| ())),
+        ("vpmulhrsw_same", |a| a.vpmulhrsw(xmm2, xmm2, xmm2).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_515Du64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..40 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_madd_mul_sad_ground_truth() {
     // VPMADDWD xmm0, xmm1, xmm2: dword0 = a.w0*b.w0 + a.w1*b.w1 (signed).
     let b = asm(|a| a.vpmaddwd(xmm0, xmm1, xmm2).map(|_| ()));

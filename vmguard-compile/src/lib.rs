@@ -2023,6 +2023,42 @@ impl Compiler {
                     self.b.xmm_pmulhrsw_rm(*dst, addr);
                 }
             },
+            Op::XmmPackedSign3 { lane_bytes, dst, src1, src2 } => {
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_psign_rr(VEX_SCRATCH, *s, *lane_bytes),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_psign_rm(VEX_SCRATCH, addr, *lane_bytes);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
+            Op::XmmPackedMaddUbsw3 { dst, src1, src2 } => {
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_pmaddubsw_rr(VEX_SCRATCH, *s),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pmaddubsw_rm(VEX_SCRATCH, addr);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
+            Op::XmmPackedMulHrsw3 { dst, src1, src2 } => {
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_pmulhrsw_rr(VEX_SCRATCH, *s),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pmulhrsw_rm(VEX_SCRATCH, addr);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmBlendImm { lane_bytes, imm, dst, src } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_blendimm_rr(*dst, *s, *imm, *lane_bytes),
                 XmmMem::Mem(m) => {
