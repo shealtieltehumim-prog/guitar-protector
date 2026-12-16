@@ -812,6 +812,8 @@ pub enum Op {
     XmmAesDec { dst: u8, src: XmmMem, last: bool },
     /// AES-NI AESIMC: `dst = InvMixColumns(src)` (no round-key XOR).
     XmmAesImc { dst: u8, src: XmmMem },
+    /// AES-NI AESKEYGENASSIST: key-schedule assist with `rcon` = imm8.
+    XmmAesKeygen { dst: u8, src: XmmMem, rcon: u8 },
     /// PSADBW — sum of absolute differences of unsigned bytes. For each
     /// 64-bit half, `sum(|a[i]-b[i]|)` over its eight bytes is placed in the
     /// low word of that qword; the rest of each qword is zeroed. `src` is an
@@ -1799,7 +1801,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pmaddwd => true,
         Pmuludq => true,
         Pmuldq => true,
-        Aesenc | Aesenclast | Aesdec | Aesdeclast | Aesimc => true,
+        Aesenc | Aesenclast | Aesdec | Aesdeclast | Aesimc | Aeskeygenassist => true,
         Psadbw => true,
         Vpmaddwd | Vpmuludq | Vpmuldq | Vpsadbw => instr.op_register(0).is_xmm(),
         Pshufb => true,
@@ -2437,6 +2439,17 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmAesImc { dst, src };
+        }
+        Aeskeygenassist => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmAesKeygen { dst, src, rcon: instr.immediate8() };
         }
         Psadbw => {
             let dst = match xmm_operand(instr, 0) {
@@ -4804,6 +4817,13 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = aes_imc(v);
                 }
+                Op::XmmAesKeygen { dst, src, rcon } => {
+                    let v = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = aes_keygenassist(v, *rcon);
+                }
                 Op::XmmPackedSadbw { dst, src } => {
                     let a = self.xmm[*dst as usize];
                     let b = match src {
@@ -6326,6 +6346,29 @@ fn aes_dec_round(state: u128, rk: u128, last: bool) -> u128 {
 /// AESIMC: InvMixColumns of a 128-bit value (no round-key XOR). Mirrors vm-core.
 fn aes_imc(v: u128) -> u128 {
     aes_pack(&aes_inv_mix_columns(&aes_bytes(v)))
+}
+
+fn aes_sub_word(w: u32) -> u32 {
+    let b = w.to_le_bytes();
+    u32::from_le_bytes([
+        AES_SBOX[b[0] as usize],
+        AES_SBOX[b[1] as usize],
+        AES_SBOX[b[2] as usize],
+        AES_SBOX[b[3] as usize],
+    ])
+}
+
+/// AESKEYGENASSIST: `[SubWord(X1), RotWord(SubWord(X1))^rcon, SubWord(X3),
+/// RotWord(SubWord(X3))^rcon]` over `src`'s dwords, with RotWord(w) =
+/// `w.rotate_right(8)`. Mirrors vm-core.
+fn aes_keygenassist(src: u128, rcon: u8) -> u128 {
+    let x1 = (src >> 32) as u32;
+    let x3 = (src >> 96) as u32;
+    let d0 = aes_sub_word(x1);
+    let d1 = aes_sub_word(x1).rotate_right(8) ^ (rcon as u32);
+    let d2 = aes_sub_word(x3);
+    let d3 = aes_sub_word(x3).rotate_right(8) ^ (rcon as u32);
+    (d0 as u128) | ((d1 as u128) << 32) | ((d2 as u128) << 64) | ((d3 as u128) << 96)
 }
 
 /// PSADBW — sum of absolute differences of unsigned bytes. Each 64-bit half

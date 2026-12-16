@@ -2244,6 +2244,13 @@ impl Compiler {
                     self.b.xmm_aesimc_rm(*dst, addr);
                 }
             },
+            Op::XmmAesKeygen { dst, src, rcon } => match src {
+                XmmMem::Xmm(s) => self.b.xmm_aeskeygen_rr(*dst, *s, *rcon),
+                XmmMem::Mem(m) => {
+                    let addr = self.effective_addr(m);
+                    self.b.xmm_aeskeygen_rm(*dst, addr, *rcon);
+                }
+            },
             Op::XmmPackedSadbw { dst, src } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_psadbw_rr(*dst, *s),
                 XmmMem::Mem(m) => {

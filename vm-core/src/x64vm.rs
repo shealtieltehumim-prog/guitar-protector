@@ -469,6 +469,11 @@ pub const XMM_AESDECLAST_RM: u8 = 0x95;
 pub const XMM_AESIMC_RR: u8 = 0x96;
 /// `XMM_AESIMC_RM dst_xmm, addr_reg` — same, src from memory.
 pub const XMM_AESIMC_RM: u8 = 0x97;
+/// `XMM_AESKEYGEN_RR dst_xmm, src_xmm, imm8` — AESKEYGENASSIST: the AES key
+/// schedule assist (SubWord/RotWord of dwords 1 and 3, with `imm8` as RCON).
+pub const XMM_AESKEYGEN_RR: u8 = 0x98;
+/// `XMM_AESKEYGEN_RM dst_xmm, addr_reg, imm8` — same, src from memory.
+pub const XMM_AESKEYGEN_RM: u8 = 0x99;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1130,6 +1135,29 @@ fn aes_dec_round(state: u128, rk: u128, last: bool) -> u128 {
 /// AESIMC: InvMixColumns of a 128-bit value (no round-key XOR). Mirrors the lifter.
 fn aes_imc(v: u128) -> u128 {
     aes_pack(&aes_inv_mix_columns(&aes_bytes(v)))
+}
+
+fn aes_sub_word(w: u32) -> u32 {
+    let b = w.to_le_bytes();
+    u32::from_le_bytes([
+        AES_SBOX[b[0] as usize],
+        AES_SBOX[b[1] as usize],
+        AES_SBOX[b[2] as usize],
+        AES_SBOX[b[3] as usize],
+    ])
+}
+
+/// AESKEYGENASSIST: with `src` dwords X0..X3, produce
+/// `[SubWord(X1), RotWord(SubWord(X1))^rcon, SubWord(X3), RotWord(SubWord(X3))^rcon]`,
+/// where RotWord(w) = `w.rotate_right(8)`. Mirrors the lifter.
+fn aes_keygenassist(src: u128, rcon: u8) -> u128 {
+    let x1 = (src >> 32) as u32;
+    let x3 = (src >> 96) as u32;
+    let d0 = aes_sub_word(x1);
+    let d1 = aes_sub_word(x1).rotate_right(8) ^ (rcon as u32);
+    let d2 = aes_sub_word(x3);
+    let d3 = aes_sub_word(x3).rotate_right(8) ^ (rcon as u32);
+    (d0 as u128) | ((d1 as u128) << 32) | ((d2 as u128) << 64) | ((d3 as u128) << 96)
 }
 
 /// PSADBW — per 64-bit half, sum of absolute unsigned-byte differences,
@@ -2350,6 +2378,18 @@ impl Builder {
         self.u8(XMM_AESIMC_RM);
         self.u8(dst);
         self.r(addr);
+    }
+    pub fn xmm_aeskeygen_rr(&mut self, dst: u8, src: u8, imm: u8) {
+        self.u8(XMM_AESKEYGEN_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(imm);
+    }
+    pub fn xmm_aeskeygen_rm(&mut self, dst: u8, addr: Reg, imm: u8) {
+        self.u8(XMM_AESKEYGEN_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(imm);
     }
     pub fn xmm_psadbw_rr(&mut self, dst: u8, src: u8) {
         self.u8(XMM_PSADBW_RR);
@@ -3945,6 +3985,19 @@ impl Vm {
                     let addr = self.get(addr_reg)?;
                     let v = self.load_mem128(addr, 16);
                     self.set_xmm(d, aes_imc(v));
+                }
+                XMM_AESKEYGEN_RR => {
+                    let (d, s) = (c.xmm()?, c.xmm()?);
+                    let imm = c.u8()?;
+                    let v = self.get_xmm(s);
+                    self.set_xmm(d, aes_keygenassist(v, imm));
+                }
+                XMM_AESKEYGEN_RM => {
+                    let (d, addr_reg) = (c.xmm()?, c.reg()?);
+                    let addr = self.get(addr_reg)?;
+                    let imm = c.u8()?;
+                    let v = self.load_mem128(addr, 16);
+                    self.set_xmm(d, aes_keygenassist(v, imm));
                 }
                 XMM_PSADBW_RR => {
                     let (d, s) = (c.xmm()?, c.xmm()?);

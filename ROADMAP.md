@@ -3127,6 +3127,34 @@ SSE4.2 string PCMPxSTRx, and 256-bit YMM. The AES block round-functions
 **Counts.** vmguard-lift 30 · vmguard-compile 282 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 127 — AES-NI key-schedule assist (AESKEYGENASSIST)
+
+Completes AES-NI. `Op::XmmAesKeygen { dst, src, rcon }` is lifted,
+compiled to new VM opcodes `XMM_AESKEYGEN_RR/RM` (0x98/0x99, each
+carrying the imm8), and executed by `aes_keygenassist(src, rcon)` —
+mirrored in vmguard-lift and vm-core. For `src`'s dwords X0..X3 it yields
+`[SubWord(X1), RotWord(SubWord(X1))^rcon, SubWord(X3),
+RotWord(SubWord(X3))^rcon]`, where `SubWord` S-boxes each byte and
+`RotWord(w) = w.rotate_right(8)`.
+
+**External anchor:** `aeskeygenassist_kat` builds the full AES-128 key
+schedule the AES-NI way — the Machine's AESKEYGENASSIST for the hard
+part, a plain word XOR-chain for the rest — and asserts the 11 round
+keys equal the FIPS schedule (the one that yields the canonical KAT
+ciphertext). A wrong RotWord direction, SubWord or RCON placement would
+diverge from that schedule. (Verified in a scratch program first.) Plus a
+random-vector VM↔Machine differential and a memory-operand form. 1 new
+pipeline test (283 total).
+
+**AES-NI is now complete** — AESENC, AESENCLAST, AESDEC, AESDECLAST,
+AESIMC and AESKEYGENASSIST, all KAT-anchored. Of the three originally
+parked items, this one is fully closed; only SSE4.2 string PCMPxSTRx and
+256-bit YMM remain (the latter still needs a Windows-CI-verified 256-bit
+stub Ctx transfer, the same gap as Phase 15).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 283 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

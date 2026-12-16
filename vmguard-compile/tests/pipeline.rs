@@ -8666,6 +8666,57 @@ fn aesdec_pipeline_agreement() {
 }
 
 #[test]
+fn aeskeygenassist_kat() {
+    // Run `aeskeygenassist xmm0, xmm1, imm` on the reference Machine.
+    fn kga(src: u128, imm: u8) -> u128 {
+        let bytes = asm(|a| a.aeskeygenassist(xmm0, xmm1, imm as u32));
+        let l = lift(&bytes, 0x1000);
+        assert!(l.fully_supported, "aeskeygenassist should lift: {:?}", l.ops);
+        let mut m = Machine::new();
+        m.xmm[1] = src;
+        assert!(m.run(&l.ops), "aeskeygenassist should run");
+        m.xmm[0]
+    }
+    // External anchor: build the AES-128 key schedule the AES-NI way — the
+    // Machine's AESKEYGENASSIST for the hard part, a plain word XOR-chain for the
+    // rest — and require it to equal the FIPS schedule that yields the KAT.
+    let key = aes128_test_round_keys()[0]; // rk0 == the cipher key
+    let rcon = [0x01u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+    let mut rks = [0u128; 11];
+    rks[0] = key;
+    for i in 1..=10 {
+        let t = kga(rks[i - 1], rcon[i - 1]);
+        let assist = (t >> 96) as u32; // word3 = RotWord(SubWord(X3)) ^ rcon
+        let prev = rks[i - 1];
+        let p = [
+            prev as u32,
+            (prev >> 32) as u32,
+            (prev >> 64) as u32,
+            (prev >> 96) as u32,
+        ];
+        let w0 = p[0] ^ assist;
+        let w1 = p[1] ^ w0;
+        let w2 = p[2] ^ w1;
+        let w3 = p[3] ^ w2;
+        rks[i] = (w0 as u128) | ((w1 as u128) << 32) | ((w2 as u128) << 64) | ((w3 as u128) << 96);
+    }
+    assert_eq!(rks, aes128_test_round_keys(), "AESKEYGENASSIST key schedule != FIPS schedule");
+
+    // Differential VM==Machine over random inputs (RR) and a memory form.
+    let bytes = asm(|a| a.aeskeygenassist(xmm0, xmm1, 0x1b));
+    let lifted = lift(&bytes, 0x1000);
+    let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile aeskeygenassist: {e:?}"));
+    let mut rng = Rng(0x3000_6A51u64);
+    for trial in 0..48 {
+        let mut xmm = [0u128; 16];
+        xmm[1] = ((rng.next() as u128) << 64) | rng.next() as u128;
+        compare_once_xmm("aeskeygenassist", trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+    }
+    let memcase = mem("aeskeygenassist xmm0,[rbx]", asm(|a| a.aeskeygenassist(xmm0, xmmword_ptr(rbx), 0x08)));
+    run_case(&memcase, 32, 0x006A_519Au64);
+}
+
+#[test]
 fn pmaddwd_ground_truth() {
     // PMADDWD dword0 = a[0]*b[0] + a[1]*b[1] (signed 16-bit lanes).
     // a = [0x0002, 0x0003, ...], b = [0x0005, 0x0007, ...]:
