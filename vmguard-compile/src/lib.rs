@@ -1385,6 +1385,22 @@ impl Compiler {
                     self.write_gpr(*dst, *width, res);
                 }
             }
+            Op::Bextr { dst, src, control, width } => {
+                // Dedicated VM op does the dynamic start/len extraction; here we
+                // model the flags: ZF per result, CF/OF/SF/AF/PF cleared.
+                let val = self.read_alusrc(*src, *width);
+                let ctl = self.gpr[control.idx as usize];
+                let dst_r = self.gpr[dst.idx as usize];
+                let nbytes = (width.bits() / 8) as u8;
+                self.b.bextr(dst_r, val, ctl, nbytes);
+                let w = mem_width(*width);
+                self.b.fzero(ZF, dst_r, w);
+                self.clear_flag(CF);
+                self.clear_flag(OF);
+                self.clear_flag(SF);
+                self.clear_flag(AF);
+                self.clear_flag(PF);
+            }
             Op::Mulx { dst_hi, dst_lo, src, width } => {
                 // Unsigned wide multiply rDX * src; no flags. Write lo then hi so a
                 // shared destination keeps the high half (per SDM).

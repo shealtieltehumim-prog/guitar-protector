@@ -422,6 +422,10 @@ pub const CRC32: u8 = 0x86;
 /// `BSWAP dst_reg, src_reg, nbytes` — reverse the byte order of `src`'s low
 /// `nbytes` (4 or 8) bytes into `dst`. Sets no flags.
 pub const BSWAP: u8 = 0x87;
+/// `BEXTR dst_reg, src_reg, control_reg, nbytes` — extract `control[15:8]` bits
+/// of `src` starting at bit `control[7:0]`, over an `nbytes`-byte operand. Sets
+/// no flags (the caller models ZF and clears the rest).
+pub const BEXTR: u8 = 0x88;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -662,6 +666,24 @@ fn mpsadbw(a: u128, b: u128, imm: u8) -> u128 {
 /// first) into `crc` using the reflected Castagnoli polynomial 0x82F63B78, with
 /// no pre/post complement. Mirrored in vmguard-lift. (Sanity anchor:
 /// `crc32_accumulate(0, 0x80, 1) == 0x82F63B78`.)
+/// BMI1 BEXTR: extract `len` bits of `src` starting at bit `start`, where
+/// `start = control[7:0]` and `len = control[15:8]`, over an `nbytes`-byte
+/// operand. A start past the operand size yields 0; a len >= operand size keeps
+/// all remaining bits. Mirrored bit-for-bit in vmguard-lift.
+fn bextr_extract(src: u64, control: u64, nbytes: u32) -> u64 {
+    let opsize = nbytes * 8;
+    let mask = if opsize >= 64 { u64::MAX } else { (1u64 << opsize) - 1 };
+    let s = src & mask;
+    let start = (control & 0xFF) as u32;
+    let len = ((control >> 8) & 0xFF) as u32;
+    let temp = if start >= opsize { 0 } else { s >> start };
+    if len >= opsize {
+        temp & mask
+    } else {
+        temp & ((1u64 << len) - 1)
+    }
+}
+
 fn crc32_accumulate(mut crc: u32, data: u64, nbytes: u32) -> u32 {
     const POLY: u32 = 0x82F6_3B78;
     for b in 0..nbytes {
@@ -1700,6 +1722,13 @@ impl Builder {
         self.u8(BSWAP);
         self.r(dst);
         self.r(src);
+        self.u8(nbytes);
+    }
+    pub fn bextr(&mut self, dst: Reg, src: Reg, control: Reg, nbytes: u8) {
+        self.u8(BEXTR);
+        self.r(dst);
+        self.r(src);
+        self.r(control);
         self.u8(nbytes);
     }
     #[allow(clippy::too_many_arguments)]
@@ -3139,6 +3168,13 @@ impl Vm {
                     let nbytes = c.u8()?;
                     let r = if nbytes == 8 { src.swap_bytes() } else { (src as u32).swap_bytes() as u64 };
                     self.set(dst, r)?;
+                }
+                BEXTR => {
+                    let dst = c.reg()?;
+                    let src = self.get(c.reg()?)?;
+                    let control = self.get(c.reg()?)?;
+                    let nbytes = c.u8()?;
+                    self.set(dst, bextr_extract(src, control, nbytes as u32))?;
                 }
                 XMM_CMP_RR => {
                     let (cf, pf, zf) = (c.reg()?, c.reg()?, c.reg()?);

@@ -424,6 +424,10 @@ pub enum Op {
     /// BMI2 RORX: `dst = rotate_right(src, imm & (bits-1))`, affects **no** flags.
     /// `src` is an r/m.
     Rorx { dst: Gpr, src: AluSrc, imm: u8, width: Width },
+    /// BMI1 BEXTR: extract `len` bits of `src` starting at bit `start`, where
+    /// `start = control[7:0]` and `len = control[15:8]`. ZF per result; CF/OF
+    /// cleared; SF/AF/PF cleared (SDM leaves them undefined).
+    Bextr { dst: Gpr, src: AluSrc, control: Gpr, width: Width },
     /// BMI2 MULX: unsigned `rDX * src` → `(dst_hi:dst_lo)` full double-width
     /// product, affecting **no** flags. The multiplicand rDX is implicit; `src`
     /// is an r/m. If `dst_hi == dst_lo`, the high half is written.
@@ -1090,6 +1094,34 @@ fn lift_rorx(instr: &Instruction) -> Op {
     };
     let imm = instr.immediate8();
     Op::Rorx { dst, src, imm, width: dst.width }
+}
+
+fn lift_bextr(instr: &Instruction) -> Op {
+    // BEXTR dst, src(r/m), control(reg) — 3-operand, r32/r64. start=ctl[7:0],
+    // len=ctl[15:8].
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let src = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) if g.width == dst.width => AluSrc::Reg(g),
+            _ => return unsupported(instr),
+        },
+        OpKind::Memory => match mem_ref(instr) {
+            Some(m) => AluSrc::Mem(m),
+            None => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    let control = match instr.op_kind(2) {
+        OpKind::Register => match map_reg(instr.op_register(2)) {
+            Some(g) if g.width == dst.width => g,
+            _ => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    Op::Bextr { dst, src, control, width: dst.width }
 }
 
 fn lift_shiftx(instr: &Instruction, kind: ShiftKind) -> Op {
@@ -3251,6 +3283,7 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Shrx => lift_shiftx(instr, ShiftKind::Shr),
         Mnemonic::Sarx => lift_shiftx(instr, ShiftKind::Sar),
         Mnemonic::Rorx => lift_rorx(instr),
+        Mnemonic::Bextr => lift_bextr(instr),
         Mnemonic::Mulx => lift_mulx(instr),
         Mnemonic::Bswap => match dst_reg(instr) {
             // BSWAP is defined only for 32- and 64-bit registers.
@@ -3709,6 +3742,19 @@ impl Machine {
                     let n = (*imm as u32) & (bits - 1);
                     let r = if n == 0 { a } else { ((a >> n) | (a << (bits - n))) & mask };
                     self.write(*dst, r);
+                }
+                Op::Bextr { dst, src, control, width } => {
+                    let s = self.read_alusrc(*src, *width);
+                    let ctl = self.read(*control);
+                    let nbytes = width.bits() / 8;
+                    let r = bextr_extract(s, ctl, nbytes);
+                    self.write(*dst, r);
+                    self.zf = r == 0;
+                    self.cf = false;
+                    self.of = false;
+                    self.sf = false;
+                    self.af = false;
+                    self.pf = false;
                 }
                 Op::Mulx { dst_hi, dst_lo, src, width } => {
                     let w = *width;
@@ -5310,6 +5356,24 @@ fn mpsadbw(a: u128, b: u128, imm: u8) -> u128 {
         out |= ((sad as u16) as u128) << (i * 16);
     }
     out
+}
+
+/// BMI1 BEXTR: extract `len` bits of `src` starting at bit `start`, where
+/// `start = control[7:0]` and `len = control[15:8]`, over an `nbytes`-byte
+/// operand. A start past the operand size yields 0; a len >= operand size keeps
+/// all remaining bits. Mirrored bit-for-bit in vm-core.
+fn bextr_extract(src: u64, control: u64, nbytes: u32) -> u64 {
+    let opsize = nbytes * 8;
+    let mask = if opsize >= 64 { u64::MAX } else { (1u64 << opsize) - 1 };
+    let s = src & mask;
+    let start = (control & 0xFF) as u32;
+    let len = ((control >> 8) & 0xFF) as u32;
+    let temp = if start >= opsize { 0 } else { s >> start };
+    if len >= opsize {
+        temp & mask
+    } else {
+        temp & ((1u64 << len) - 1)
+    }
 }
 
 /// The bare x86 CRC32 instruction: fold `nbytes` low bytes of `data` (LSB

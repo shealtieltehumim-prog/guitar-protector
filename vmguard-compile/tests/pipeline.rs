@@ -4934,6 +4934,88 @@ fn shiftx_pipeline_agreement() {
 }
 
 #[test]
+fn bextr_ground_truth() {
+    // BEXTR eax, ebx, ecx: start=ctl[7:0], len=ctl[15:8].
+    // ebx=0x12345678, ctl: start=4, len=8 → (0x12345678>>4)&0xFF = 0x67.
+    let b = asm(|a| a.bextr(eax, ebx, ecx).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "bextr should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[3] = 0x1234_5678; // ebx (src)
+    m.gpr[1] = (8 << 8) | 4; // ecx: len=8, start=4
+    m.cf = true;
+    m.of = true;
+    m.sf = true; // all must be cleared
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x67, "bextr [4..12) of 0x12345678");
+    assert!(!m.zf && !m.cf && !m.of && !m.sf, "bextr: ZF=0, CF/OF/SF cleared");
+
+    // start past operand size → 0, ZF set.
+    let mut m = Machine::new();
+    m.gpr[3] = 0xFFFF_FFFF;
+    m.gpr[1] = (8 << 8) | 40; // start=40 >= 32
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0, "bextr start>=opsize → 0");
+    assert!(m.zf && !m.cf && !m.of, "bextr zero result: ZF set, CF/OF cleared");
+
+    // len = 0 → 0, ZF set.
+    let mut m = Machine::new();
+    m.gpr[3] = 0xDEAD_BEEF;
+    m.gpr[1] = 4; // len=0, start=4
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0, "bextr len=0 → 0");
+    assert!(m.zf, "bextr len=0 sets ZF");
+
+    // r64: len >= operand size keeps all remaining bits from `start`.
+    let b = asm(|a| a.bextr(rax, rbx, rcx).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[3] = 0xDEAD_BEEF_CAFE_F00D;
+    m.gpr[1] = (200 << 8) | 16; // start=16, len=200 (>=64)
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x0000_DEAD_BEEF_CAFE, "bextr r64 >>16, len saturated");
+    assert!(!m.zf, "bextr nonzero result clears ZF");
+
+    // r64: len caps the window below the operand size.
+    let mut m = Machine::new();
+    m.gpr[3] = 0xFFFF_FFFF_FFFF_FFFF;
+    m.gpr[1] = (12 << 8) | 8; // start=8, len=12 → 12 ones
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0xFFF, "bextr 12-bit window of all-ones");
+}
+
+#[test]
+fn bextr_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    // (name, build, control-reg gpr index, operand bits) — the index lets us
+    // craft in-range start/len so the extraction window itself is exercised,
+    // not only the start>=opsize path that random 64-bit controls mostly hit.
+    let variants: &[(&str, Build, usize, u64)] = &[
+        ("bextr_r32", |a| a.bextr(eax, ebx, ecx).map(|_| ()), 1, 32),
+        ("bextr_r64", |a| a.bextr(rdx, rsi, rdi).map(|_| ()), 7, 64),
+    ];
+    for (name, build, ctl_idx, width_bits) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_B3E7u64.wrapping_add(name.len() as u64 * 59));
+        for trial in 0..48 {
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+            }
+            if trial % 2 == 0 {
+                let start = rng.next() % *width_bits;
+                let len = rng.next() % (*width_bits + 1);
+                gpr[*ctl_idx] = (len << 8) | start;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [true, true, true, true, true, true], [0u128; 16], None);
+        }
+    }
+}
+
+#[test]
 fn bls_ground_truth() {
     // src = 0x58 = 0b1011000 (lowest set bit at position 3).
     // BLSI → 0x08 (CF=src!=0=1), BLSR → 0x50 (CF=src==0=0), BLSMSK → 0x0F (CF=0).
