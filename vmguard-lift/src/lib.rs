@@ -418,6 +418,9 @@ pub enum Op {
     /// Blsr = `src & (src-1)`, Blsmsk = `src ^ (src-1)`. OF=AF=0, SZP per result;
     /// CF = (src != 0) for Blsi, (src == 0) for Blsr/Blsmsk.
     Bls { kind: BlsKind, dst: Gpr, src: AluSrc, width: Width },
+    /// BMI2 flag-free shift SHLX/SHRX/SARX: `dst = src <shift> (count & (bits-1))`,
+    /// count from a register; affects **no** flags. `src` is an r/m.
+    ShiftX { kind: ShiftKind, dst: Gpr, src: AluSrc, count: Gpr, width: Width },
     /// ALU where one operand is memory: `dst = dst <kind> src` at `width`,
     /// setting flags like [`Op::Alu`]. `writeback == false` is CMP/TEST.
     /// Exactly one of `dst`/`src` is memory (as x86 requires).
@@ -1032,6 +1035,33 @@ fn lift_alu(instr: &Instruction, kind: AluKind, writeback: bool) -> Op {
         },
         _ => unsupported(instr),
     }
+}
+
+fn lift_shiftx(instr: &Instruction, kind: ShiftKind) -> Op {
+    // SHLX/SHRX/SARX dst, src(r/m), count(reg) — 3-operand, r32/r64, no flags.
+    let dst = match dst_reg(instr) {
+        Some(d) if matches!(d.width, Width::W32 | Width::W64) => d,
+        _ => return unsupported(instr),
+    };
+    let src = match instr.op_kind(1) {
+        OpKind::Register => match map_reg(instr.op_register(1)) {
+            Some(g) if g.width == dst.width => AluSrc::Reg(g),
+            _ => return unsupported(instr),
+        },
+        OpKind::Memory => match mem_ref(instr) {
+            Some(m) => AluSrc::Mem(m),
+            None => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    let count = match instr.op_kind(2) {
+        OpKind::Register => match map_reg(instr.op_register(2)) {
+            Some(g) if g.width == dst.width => g,
+            _ => return unsupported(instr),
+        },
+        _ => return unsupported(instr),
+    };
+    Op::ShiftX { kind, dst, src, count, width: dst.width }
 }
 
 fn lift_bls(instr: &Instruction, kind: BlsKind) -> Op {
@@ -3162,6 +3192,9 @@ fn lift_one(instr: &Instruction, idx_of: &std::collections::HashMap<u64, usize>)
         Mnemonic::Blsi => lift_bls(instr, BlsKind::Blsi),
         Mnemonic::Blsr => lift_bls(instr, BlsKind::Blsr),
         Mnemonic::Blsmsk => lift_bls(instr, BlsKind::Blsmsk),
+        Mnemonic::Shlx => lift_shiftx(instr, ShiftKind::Shl),
+        Mnemonic::Shrx => lift_shiftx(instr, ShiftKind::Shr),
+        Mnemonic::Sarx => lift_shiftx(instr, ShiftKind::Sar),
         Mnemonic::Bswap => match dst_reg(instr) {
             // BSWAP is defined only for 32- and 64-bit registers.
             Some(dst) if matches!(dst.width, Width::W32 | Width::W64) => {
@@ -3598,6 +3631,18 @@ impl Machine {
                     self.of = false;
                     self.af = false;
                     self.set_szp(r, *width);
+                    self.write(*dst, r);
+                }
+                Op::ShiftX { kind, dst, src, count, width } => {
+                    // Flag-free: dst = src <shift> (count & (bits-1)).
+                    let mask = width.mask();
+                    let a = self.read_alusrc(*src, *width) & mask;
+                    let n = (self.read(*count) & shift_count_mask(*width)) as u32;
+                    let r = match kind {
+                        ShiftKind::Shl => a.wrapping_shl(n) & mask,
+                        ShiftKind::Shr => a >> n,
+                        ShiftKind::Sar => (((sign_extend(a, *width) as i64) >> n) as u64) & mask,
+                    };
                     self.write(*dst, r);
                 }
                 Op::Shift { kind, dst, count } => {

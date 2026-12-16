@@ -4753,6 +4753,68 @@ fn nontemporal_move_aliases() {
 }
 
 #[test]
+fn shiftx_ground_truth() {
+    // SHLX/SHRX/SARX: flag-free shifts; count masked to width-1; flags untouched.
+    // SHLX eax, ebx, ecx: 0x12345678 << 4 = 0x23456780.
+    let b = asm(|a| a.shlx(eax, ebx, ecx).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "shlx should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[3] = 0x1234_5678; // ebx (src)
+    m.gpr[1] = 4; // ecx (count)
+    m.sf = true; // a leftover flag that must be preserved (SHLX sets no flags)
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x2345_6780, "shlx <<4");
+    assert!(m.sf, "shlx leaves flags untouched");
+
+    // SARX rax, rbx, rcx: arithmetic right shift of a negative value.
+    let b = asm(|a| a.sarx(rax, rbx, rcx).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[3] = 0xFFFF_FFFF_FFFF_FF00; // rbx = -256
+    m.gpr[1] = 4;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0xFFFF_FFFF_FFFF_FFF0, "sarx -256 >> 4 = -16 (sign-filled)");
+
+    // SHRX with a count >= width-masked: ecx=36 → 36 & 31 = 4 for r32.
+    let b = asm(|a| a.shrx(eax, ebx, ecx).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.gpr[3] = 0x8000_0000;
+    m.gpr[1] = 36; // masked to 4
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x0800_0000, "shrx count masked to 4");
+}
+
+#[test]
+fn shiftx_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("shlx_r32", |a| a.shlx(eax, ebx, ecx).map(|_| ())),
+        ("shrx_r32", |a| a.shrx(edx, esi, edi).map(|_| ())),
+        ("sarx_r32", |a| a.sarx(r8d, r9d, r10d).map(|_| ())),
+        ("shlx_r64", |a| a.shlx(rax, rbx, rcx).map(|_| ())),
+        ("shrx_r64", |a| a.shrx(rdx, rsi, rdi).map(|_| ())),
+        ("sarx_r64", |a| a.sarx(r8, r9, r10).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_58D7u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..32 {
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = ((rng.next() as u64) << 32) | rng.next() as u64;
+            }
+            // Pre-set all flags to a known pattern; SHLX/SHRX/SARX must preserve them.
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [true, true, true, true, true, true], [0u128; 16], None);
+        }
+    }
+}
+
+#[test]
 fn bls_ground_truth() {
     // src = 0x58 = 0b1011000 (lowest set bit at position 3).
     // BLSI → 0x08 (CF=src!=0=1), BLSR → 0x50 (CF=src==0=0), BLSMSK → 0x0F (CF=0).

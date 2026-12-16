@@ -2722,6 +2722,23 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 106 — BMI2 flag-free shifts SHLX / SHRX / SARX
+
+`Op::ShiftX { kind, dst, src, count, width }` — the BMI2 variable shifts
+that take the count from an **arbitrary register** (not CL) and, by
+design, **touch no flags**: `dst = src <shift> (count & (bits-1))`.
+Lowered straight onto the existing VM shl/shr/sar ops (which already
+mask the count to width-1) with no flag emission — no new VM opcode;
+r/m source. 2 new pipeline tests (251 total): `shiftx_ground_truth`
+(SHLX `0x12345678<<4`, SARX `-256>>4 = -16` sign-filled, SHRX with a
+count of 36 masked to 4, and an assertion that a pre-set SF survives
+untouched) and a 6-variant sweep over r32/r64 run with **all six flags
+pre-set to 1** so the differential harness confirms every flag is
+preserved.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 251 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 105 — BMI1 BLSI / BLSR / BLSMSK
 
 `Op::Bls { kind, dst, src, width }` — the three BMI1 lowest-set-bit

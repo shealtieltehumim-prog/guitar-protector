@@ -1352,6 +1352,19 @@ impl Compiler {
                 self.set_szp(res, *width);
                 self.write_gpr(*dst, *width, res);
             }
+            Op::ShiftX { kind, dst, src, count, width } => {
+                // Flag-free shift; the VM shift op masks the count to width-1.
+                let w = mem_width(*width);
+                let a = self.read_alusrc(*src, *width);
+                let cnt = self.read_gpr(*count, *width);
+                let res = self.b.reg();
+                match kind {
+                    ShiftKind::Shl => self.b.shl(res, a, cnt, w),
+                    ShiftKind::Shr => self.b.shr(res, a, cnt, w),
+                    ShiftKind::Sar => self.b.sar(res, a, cnt, w),
+                }
+                self.write_gpr(*dst, *width, res);
+            }
             Op::Shift { kind, dst, count } => self.lower_shift(*kind, *dst, *count)?,
             Op::Rotate { kind, dst, count } => self.lower_rotate(*kind, *dst, *count)?,
             Op::RotateCarry { kind, dst, count } => self.lower_rotate_carry(*kind, *dst, *count)?,
