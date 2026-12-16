@@ -2722,6 +2722,23 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 94 — duplicate moves MOVDDUP / MOVSLDUP / MOVSHDUP (SSE + VEX, pure-frontend)
+
+MOVDDUP/MOVSLDUP/MOVSHDUP and their VEX forms were unimplemented at
+every layer, but each is a single-source dword-duplicate that is exactly
+a fixed-immediate PSHUFD permute of pure bit copies: MOVDDUP →
+`[d0,d1,d0,d1]` (imm 0x44), MOVSLDUP → `[d0,d0,d2,d2]` (0xA0), MOVSHDUP →
+`[d1,d1,d3,d3]` (0xF5). So all six mnemonics route 1:1 onto the existing
+`Op::Pshufd` with the computed immediate — **pure-frontend, no new Op,
+VM opcode, compiler lowering or scratch** (same shape as inc88).
+Register source only, matching the PSHUFD path. 2 new pipeline tests
+(228 total): `dup_moves_ground_truth` (MOVDDUP qword duplicate,
+MOVSLDUP even-dword, VMOVSHDUP odd-dword, all pinned to exact bytes) and
+a 7-variant sweep over all six mnemonics plus a `dst == src` case.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 228 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 93 — FP horizontal add/sub: SSE **and** VEX (gap fill)
 
 Fills the gap flagged at inc87: HADDPS/HADDPD/HSUBPS/HSUBPD and their

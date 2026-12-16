@@ -4713,6 +4713,65 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn dup_moves_ground_truth() {
+    let src = 0xDDDD_3333_CCCC_2222_BBBB_1111_AAAA_0000u128; // dwords d0..d3
+
+    // MOVDDUP xmm0, xmm1: duplicate qword0 → [q0, q0].
+    let b = asm(|a| a.movddup(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "movddup should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = src;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0xBBBB_1111_AAAA_0000_BBBB_1111_AAAA_0000u128, "movddup");
+
+    // MOVSLDUP xmm0, xmm1: duplicate even dwords → [d0,d0,d2,d2].
+    let b = asm(|a| a.movsldup(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = src;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0xCCCC_2222_CCCC_2222_AAAA_0000_AAAA_0000u128, "movsldup");
+
+    // VMOVSHDUP xmm0, xmm1 (VEX): duplicate odd dwords → [d1,d1,d3,d3].
+    let b = asm(|a| a.vmovshdup(xmm0, xmm1).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vmovshdup should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[1] = src;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0xDDDD_3333_DDDD_3333_BBBB_1111_BBBB_1111u128, "vmovshdup");
+}
+
+#[test]
+fn dup_moves_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("movddup", |a| a.movddup(xmm0, xmm1).map(|_| ())),
+        ("movsldup", |a| a.movsldup(xmm2, xmm3).map(|_| ())),
+        ("movshdup", |a| a.movshdup(xmm4, xmm5).map(|_| ())),
+        ("vmovddup", |a| a.vmovddup(xmm0, xmm1).map(|_| ())),
+        ("vmovsldup", |a| a.vmovsldup(xmm6, xmm7).map(|_| ())),
+        ("vmovshdup", |a| a.vmovshdup(xmm8, xmm9).map(|_| ())),
+        ("movddup_d_eq_s", |a| a.movddup(xmm0, xmm0).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_D0D0u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..32 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn fp_haddsub_ground_truth() {
     let mk4 = |a: f32, b: f32, c: f32, d: f32| {
         (f32::to_bits(a) as u128)

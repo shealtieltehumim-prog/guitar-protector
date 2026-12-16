@@ -1391,6 +1391,8 @@ fn is_sse(instr: &Instruction) -> bool {
         }
         Movd | Movq => true,
         Movlhps | Movhlps => true,
+        Movddup | Movsldup | Movshdup => true,
+        Vmovddup | Vmovsldup | Vmovshdup => instr.op_register(0).is_xmm(),
         Pshufd | Shufps | Shufpd => true,
         Vpshufd => instr.op_register(0).is_xmm(),
         Vshufps | Vshufpd => instr.op_register(0).is_xmm(),
@@ -2526,6 +2528,28 @@ fn lift_sse(instr: &Instruction) -> Op {
                 _ => return unsupported(instr),
             };
             return Op::XmmLaneMove { kind, dst, src: XmmMem::Xmm(src) };
+        }
+        Movddup | Movsldup | Movshdup | Vmovddup | Vmovsldup | Vmovshdup => {
+            // Single-source dword-duplicate moves, all expressible as a fixed-imm
+            // PSHUFD permute (pure bit copies, bit-exact): MOVDDUP → [d0,d1,d0,d1],
+            // MOVSLDUP → [d0,d0,d2,d2], MOVSHDUP → [d1,d1,d3,d3]. Register source.
+            let imm = match instr.mnemonic() {
+                Movddup | Vmovddup => 0x44u8,   // sels [0,1,0,1]
+                Movsldup | Vmovsldup => 0xA0,   // sels [0,0,2,2]
+                _ => 0xF5,                       // Movshdup | Vmovshdup: sels [1,1,3,3]
+            };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            return Op::Pshufd { dst, src, imm };
         }
         Pshufd | Shufps | Shufpd | Vpshufd => {
             // imm8 is op2 for PSHUFD/VPSHUFD and SHUFPS/PD. VPSHUFD is a single
