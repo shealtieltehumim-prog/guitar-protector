@@ -2842,6 +2842,26 @@ items stay parked on their external-verification blockers: AES-NI
 (needs FIPS-197 vectors), SSE4.2 string PCMPxSTRx, and 256-bit YMM
 (needs a Windows-CI-verified 256-bit stub Ctx transfer).
 
+### Increment 113 — XCHG with memory
+
+`Op::XchgMem { reg, mem, width }` — swap a register with a memory cell,
+no flags (the register–register form was already `Op::Xchg`). The lifter
+accepts the register as either operand (`XCHG [mem], reg` and
+`XCHG reg, [mem]`). **No new VM opcode**: the effective address is
+captured once, the memory value loaded, the register's old value stored
+back, and the loaded value written into the register — so even
+`XCHG [rbx], rbx` (the register is the address base) stores to the
+original address before the register is overwritten. Partial-register
+writeback follows the usual W8/W16 preserve-upper, W32 zero-extend
+rules. 2 new pipeline tests (265 total): `xchg_mem_ground_truth` (the
+0x1111↔0x2222 swap with flags left untouched and the W32 zero-extend of
+the register) and `xchg_mem_pipeline`, a 5-case `run_case` sweep
+(q/d/w/b widths and the address-aliased `[rbx], rbx`) against random
+GPRs, flags and seeded memory.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 265 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

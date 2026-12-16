@@ -12,7 +12,7 @@ use iced_x86::code_asm::*;
 
 use vm_core::x64vm::{Vm, VmError};
 use vmguard_compile::{compile, flag_regs, gpr_reg};
-use vmguard_lift::{lift, Machine, RAX, RBP, RBX, RCX, RDI, RSI, RSP};
+use vmguard_lift::{lift, Machine, Width, RAX, RBP, RBX, RCX, RDI, RSI, RSP};
 
 /// Deterministic xorshift so any failure reproduces.
 struct Rng(u64);
@@ -797,6 +797,44 @@ fn cmpxchg_pipeline() {
     gpr[1] = 0x55; // ecx (dst == acc → equal)
     gpr[2] = 0x99; // edx (src)
     compare_once("reg equal non-aliased", 0, &regl, &regp, gpr, flags, None);
+}
+
+#[test]
+fn xchg_mem_ground_truth() {
+    // XCHG [rbx], ecx: [rbx]=0x1111, ecx=0x2222 → [rbx]=0x2222, ecx=0x1111. No flags.
+    let b = asm(|a| a.xchg(dword_ptr(rbx), ecx));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "xchg mem should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[3] = MEM_BASE + 64; // rbx
+    m.gpr[1] = 0x2222; // ecx
+    let mut seed = [0u8; MEM_LEN];
+    seed[64..68].copy_from_slice(&0x1111u32.to_le_bytes());
+    m.seed_mem(MEM_BASE, &seed);
+    m.cf = true; // flags must be untouched
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[1], 0x1111, "xchg: reg gets old mem");
+    assert_eq!(m.load(MEM_BASE + 64, Width::W32), 0x2222, "xchg: mem gets old reg");
+    assert!(m.cf, "xchg sets no flags");
+    // Upper 32 bits of rcx are cleared by the 32-bit write (zero-extend).
+    assert_eq!(m.gpr[1] >> 32, 0, "xchg r32 zero-extends reg");
+}
+
+#[test]
+fn xchg_mem_pipeline() {
+    // run_case randomizes GPRs, flags and seeded memory; XCHG touches neither
+    // flags nor anything but the register and the memory cell.
+    let cases = vec![
+        mem("xchg [rbx],rsi q", asm(|a| a.xchg(qword_ptr(rbx), rsi))),
+        mem("xchg [rbx],ecx d", asm(|a| a.xchg(dword_ptr(rbx), ecx))),
+        mem("xchg [rbx+2],dx w", asm(|a| a.xchg(word_ptr(rbx + 2), dx))),
+        mem("xchg [rbx+1],al b", asm(|a| a.xchg(byte_ptr(rbx + 1), al))),
+        // reg is the address base: store uses the original rbx, then rbx := old mem.
+        mem("xchg [rbx],rbx q", asm(|a| a.xchg(qword_ptr(rbx), rbx))),
+    ];
+    for c in &cases {
+        run_case(c, 300, 0x0C86_9A7 ^ c.name.len() as u64);
+    }
 }
 
 #[test]

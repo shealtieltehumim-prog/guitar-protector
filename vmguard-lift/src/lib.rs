@@ -498,6 +498,9 @@ pub enum Op {
     Cmov { cc: Cc, dst: Gpr, src: Operand },
     /// Exchange two registers (no flags).
     Xchg { a: Gpr, b: Gpr },
+    /// Exchange a register with a memory location (no flags). `reg` and the
+    /// memory operand share `width`.
+    XchgMem { reg: Gpr, mem: MemRef, width: Width },
     /// XADD: `temp = dst + src` (full ADD flags); `src = old dst`; `dst = temp`.
     /// `dst` is an r/m, `src` a register of the same width.
     Xadd { dst: Rm, src: Gpr, width: Width },
@@ -1415,6 +1418,15 @@ fn lift_xchg(instr: &Instruction) -> Op {
                 _ => unsupported(instr),
             }
         }
+        // XCHG reg, [mem] and XCHG [mem], reg — the register may be either operand.
+        (OpKind::Register, OpKind::Memory) => match (map_reg(instr.op_register(0)), mem_ref(instr), mem_width(instr)) {
+            (Some(reg), Some(mem), Some(width)) if reg.width == width => Op::XchgMem { reg, mem, width },
+            _ => unsupported(instr),
+        },
+        (OpKind::Memory, OpKind::Register) => match (map_reg(instr.op_register(1)), mem_ref(instr), mem_width(instr)) {
+            (Some(reg), Some(mem), Some(width)) if reg.width == width => Op::XchgMem { reg, mem, width },
+            _ => unsupported(instr),
+        },
         _ => unsupported(instr),
     }
 }
@@ -3988,6 +4000,14 @@ impl Machine {
                     let (va, vb) = (self.read(*a), self.read(*b));
                     self.write(*a, vb);
                     self.write(*b, va);
+                }
+                Op::XchgMem { reg, mem, width } => {
+                    // Capture the address first, then swap register ↔ memory.
+                    let addr = self.ea(mem);
+                    let vmem = self.load(addr, *width);
+                    let vreg = self.read(*reg);
+                    self.store(addr, *width, vreg);
+                    self.write(*reg, vmem);
                 }
                 Op::Xadd { dst, src, width } => {
                     // temp = dst + src (ADD flags); src = old dst; dst = temp.

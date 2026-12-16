@@ -1506,6 +1506,17 @@ impl Compiler {
                 self.write_gpr(*a, a.width, vb);
                 self.write_gpr(*b, b.width, va);
             }
+            Op::XchgMem { reg, mem, width } => {
+                // Capture the address once, load memory, store the register's old
+                // value to it, then load the old memory value into the register.
+                let w = mem_width(*width);
+                let addr = self.effective_addr(mem);
+                let vmem = self.b.reg();
+                self.b.load(vmem, addr, w, false);
+                let vreg = self.read_gpr(*reg, *width);
+                self.b.store(addr, vreg, w);
+                self.write_gpr(*reg, *width, vmem);
+            }
             Op::Xadd { dst, src, width } => {
                 // temp = dst + src (ADD flags); src = old dst; dst = temp.
                 match dst {
