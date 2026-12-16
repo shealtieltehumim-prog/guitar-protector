@@ -814,6 +814,9 @@ pub enum Op {
     XmmAesImc { dst: u8, src: XmmMem },
     /// AES-NI AESKEYGENASSIST: key-schedule assist with `rcon` = imm8.
     XmmAesKeygen { dst: u8, src: XmmMem, rcon: u8 },
+    /// INSERTPS: copy source dword `imm[7:6]` (register form) or an m32 into
+    /// `dst` dword `imm[5:4]`, then zero each `dst` dword flagged by `imm[3:0]`.
+    XmmInsertps { dst: u8, src: XmmMem, imm: u8 },
     /// PSADBW — sum of absolute differences of unsigned bytes. For each
     /// 64-bit half, `sum(|a[i]-b[i]|)` over its eight bytes is placed in the
     /// low word of that qword; the rest of each qword is zeroed. `src` is an
@@ -1802,6 +1805,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Pmuludq => true,
         Pmuldq => true,
         Aesenc | Aesenclast | Aesdec | Aesdeclast | Aesimc | Aeskeygenassist => true,
+        Insertps => true,
         Psadbw => true,
         Vpmaddwd | Vpmuludq | Vpmuldq | Vpsadbw => instr.op_register(0).is_xmm(),
         Pshufb => true,
@@ -1821,7 +1825,7 @@ fn is_sse(instr: &Instruction) -> bool {
             instr.op_register(0).is_xmm() && instr.op_register(1).is_xmm()
         }
         Pinsrb | Pinsrw | Pinsrd | Pinsrq => instr.op_kind(1) == OpKind::Register,
-        Pextrb | Pextrw | Pextrd | Pextrq => instr.op_kind(0) == OpKind::Register,
+        Pextrb | Pextrw | Pextrd | Pextrq | Extractps => instr.op_kind(0) == OpKind::Register,
         Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd => true,
         Pcmpeqq | Pcmpgtq => true,
         Vpcmpeqb | Vpcmpeqw | Vpcmpeqd | Vpcmpeqq | Vpcmpgtb | Vpcmpgtw | Vpcmpgtd
@@ -2451,6 +2455,17 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             return Op::XmmAesKeygen { dst, src, rcon: instr.immediate8() };
         }
+        Insertps => {
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src = match xmm_operand(instr, 1) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmInsertps { dst, src, imm: instr.immediate8() };
+        }
         Psadbw => {
             let dst = match xmm_operand(instr, 0) {
                 Some(XmmMem::Xmm(d)) => d,
@@ -2618,11 +2633,11 @@ fn lift_sse(instr: &Instruction) -> Op {
             let index = instr.immediate8() & (lanes - 1);
             return Op::XmmInsert { dst, src, elem_bytes, index };
         }
-        Pextrb | Pextrw | Pextrd | Pextrq => {
+        Pextrb | Pextrw | Pextrd | Pextrq | Extractps => {
             let elem_bytes = match instr.mnemonic() {
                 Pextrb => 1u8,
                 Pextrw => 2,
-                Pextrd => 4,
+                Pextrd | Extractps => 4, // EXTRACTPS extracts a 32-bit dword, like PEXTRD
                 _ => 8, // Pextrq
             };
             let dst = match instr.op_kind(0) {
@@ -4824,6 +4839,17 @@ impl Machine {
                     };
                     self.xmm[*dst as usize] = aes_keygenassist(v, *rcon);
                 }
+                Op::XmmInsertps { dst, src, imm } => {
+                    let sel = match src {
+                        XmmMem::Xmm(s) => {
+                            let v = self.xmm[*s as usize];
+                            let count_s = ((*imm >> 6) & 3) as u32;
+                            (v >> (32 * count_s)) as u32
+                        }
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 4) as u32,
+                    };
+                    self.xmm[*dst as usize] = insertps_place(self.xmm[*dst as usize], sel, *imm);
+                }
                 Op::XmmPackedSadbw { dst, src } => {
                     let a = self.xmm[*dst as usize];
                     let b = match src {
@@ -6369,6 +6395,21 @@ fn aes_keygenassist(src: u128, rcon: u8) -> u128 {
     let d2 = aes_sub_word(x3);
     let d3 = aes_sub_word(x3).rotate_right(8) ^ (rcon as u32);
     (d0 as u128) | ((d1 as u128) << 32) | ((d2 as u128) << 64) | ((d3 as u128) << 96)
+}
+
+/// INSERTPS: place `sel` into `dst` dword `imm[5:4]`, then zero each dword
+/// flagged by `imm[3:0]`. (Register-form source select `imm[7:6]` is applied by
+/// the caller.) Mirrors vm-core.
+fn insertps_place(dst: u128, sel: u32, imm: u8) -> u128 {
+    let count_d = ((imm >> 4) & 3) as u32;
+    let mut res =
+        (dst & !(0xFFFF_FFFFu128 << (32 * count_d))) | ((sel as u128) << (32 * count_d));
+    for i in 0..4u32 {
+        if (imm >> i) & 1 != 0 {
+            res &= !(0xFFFF_FFFFu128 << (32 * i));
+        }
+    }
+    res
 }
 
 /// PSADBW — sum of absolute differences of unsigned bytes. Each 64-bit half

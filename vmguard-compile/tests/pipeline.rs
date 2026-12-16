@@ -8717,6 +8717,57 @@ fn aeskeygenassist_kat() {
 }
 
 #[test]
+fn insertps_extractps() {
+    // INSERTPS xmm0, xmm1, 0x91: count_s=2, count_d=1, zmask=0b0001.
+    // → dword1 = src.dword2 (0x33333333); dword0 zeroed; dwords 2,3 kept.
+    let b = asm(|a| a.insertps(xmm0, xmm1, 0x91u32));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "insertps should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xAAAAAAAA_AAAAAAAA_AAAAAAAA_AAAAAAAAu128;
+    m.xmm[1] = 0x44444444_33333333_22222222_11111111u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.xmm[0], 0xAAAAAAAA_AAAAAAAA_33333333_00000000u128, "insertps result");
+
+    // EXTRACTPS eax, xmm0, 2: eax = dword2, zero-extended into rax.
+    let b = asm(|a| a.extractps(eax, xmm0, 2u32));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "extractps should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.gpr[0] = 0xDEAD_BEEF_0000_0000;
+    m.xmm[0] = 0x44444444_33333333_22222222_11111111u128;
+    assert!(m.run(&l.ops));
+    assert_eq!(m.gpr[0], 0x3333_3333, "extractps dword2 → eax (zero-extends rax)");
+
+    // INSERTPS differentials across random states (various imm modes).
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("insertps_e5", |a| a.insertps(xmm0, xmm1, 0xE5u32).map(|_| ())),
+        ("insertps_4a", |a| a.insertps(xmm2, xmm3, 0x4Au32).map(|_| ())),
+        ("insertps_same", |a| a.insertps(xmm4, xmm4, 0x0Fu32).map(|_| ())),
+        ("extractps_ecx", |a| a.extractps(ecx, xmm5, 1u32).map(|_| ())),
+        ("extractps_r8d", |a| a.extractps(r8d, xmm6, 3u32).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_1457u64.wrapping_add(name.len() as u64 * 47));
+        for trial in 0..32 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+    // INSERTPS with an m32 source (count_s ignored; dword1 ← [rbx], no zeroing).
+    let memcase = mem("insertps xmm0,[rbx],0x10", asm(|a| a.insertps(xmm0, dword_ptr(rbx), 0x10u32)));
+    run_case(&memcase, 32, 0x0014_579Au64);
+}
+
+#[test]
 fn pmaddwd_ground_truth() {
     // PMADDWD dword0 = a[0]*b[0] + a[1]*b[1] (signed 16-bit lanes).
     // a = [0x0002, 0x0003, ...], b = [0x0005, 0x0007, ...]:

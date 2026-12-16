@@ -474,6 +474,12 @@ pub const XMM_AESIMC_RM: u8 = 0x97;
 pub const XMM_AESKEYGEN_RR: u8 = 0x98;
 /// `XMM_AESKEYGEN_RM dst_xmm, addr_reg, imm8` — same, src from memory.
 pub const XMM_AESKEYGEN_RM: u8 = 0x99;
+/// `XMM_INSERTPS_RR dst_xmm, src_xmm, imm8` — INSERTPS: copy `src` dword
+/// `imm[7:6]` into `dst` dword `imm[5:4]`, then zero each `dst` dword whose
+/// `imm[3:0]` bit is set.
+pub const XMM_INSERTPS_RR: u8 = 0x9A;
+/// `XMM_INSERTPS_RM dst_xmm, addr_reg, imm8` — same, source dword from m32.
+pub const XMM_INSERTPS_RM: u8 = 0x9B;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1158,6 +1164,21 @@ fn aes_keygenassist(src: u128, rcon: u8) -> u128 {
     let d2 = aes_sub_word(x3);
     let d3 = aes_sub_word(x3).rotate_right(8) ^ (rcon as u32);
     (d0 as u128) | ((d1 as u128) << 32) | ((d2 as u128) << 64) | ((d3 as u128) << 96)
+}
+
+/// INSERTPS: place the already-selected `sel` dword into `dst` dword `imm[5:4]`,
+/// then zero each dword whose `imm[3:0]` bit is set. (Source-dword selection
+/// `imm[7:6]` for the register form is done by the caller.) Mirrors the lifter.
+fn insertps_place(dst: u128, sel: u32, imm: u8) -> u128 {
+    let count_d = ((imm >> 4) & 3) as u32;
+    let mut res =
+        (dst & !(0xFFFF_FFFFu128 << (32 * count_d))) | ((sel as u128) << (32 * count_d));
+    for i in 0..4u32 {
+        if (imm >> i) & 1 != 0 {
+            res &= !(0xFFFF_FFFFu128 << (32 * i));
+        }
+    }
+    res
 }
 
 /// PSADBW — per 64-bit half, sum of absolute unsigned-byte differences,
@@ -2387,6 +2408,18 @@ impl Builder {
     }
     pub fn xmm_aeskeygen_rm(&mut self, dst: u8, addr: Reg, imm: u8) {
         self.u8(XMM_AESKEYGEN_RM);
+        self.u8(dst);
+        self.r(addr);
+        self.u8(imm);
+    }
+    pub fn xmm_insertps_rr(&mut self, dst: u8, src: u8, imm: u8) {
+        self.u8(XMM_INSERTPS_RR);
+        self.u8(dst);
+        self.u8(src);
+        self.u8(imm);
+    }
+    pub fn xmm_insertps_rm(&mut self, dst: u8, addr: Reg, imm: u8) {
+        self.u8(XMM_INSERTPS_RM);
         self.u8(dst);
         self.r(addr);
         self.u8(imm);
@@ -3998,6 +4031,23 @@ impl Vm {
                     let imm = c.u8()?;
                     let v = self.load_mem128(addr, 16);
                     self.set_xmm(d, aes_keygenassist(v, imm));
+                }
+                XMM_INSERTPS_RR => {
+                    let (d, s) = (c.xmm()?, c.xmm()?);
+                    let imm = c.u8()?;
+                    let src = self.get_xmm(s);
+                    let count_s = ((imm >> 6) & 3) as u32;
+                    let sel = (src >> (32 * count_s)) as u32;
+                    let dst = self.get_xmm(d);
+                    self.set_xmm(d, insertps_place(dst, sel, imm));
+                }
+                XMM_INSERTPS_RM => {
+                    let (d, addr_reg) = (c.xmm()?, c.reg()?);
+                    let addr = self.get(addr_reg)?;
+                    let imm = c.u8()?;
+                    let sel = self.load_mem128(addr, 4) as u32;
+                    let dst = self.get_xmm(d);
+                    self.set_xmm(d, insertps_place(dst, sel, imm));
                 }
                 XMM_PSADBW_RR => {
                     let (d, s) = (c.xmm()?, c.xmm()?);

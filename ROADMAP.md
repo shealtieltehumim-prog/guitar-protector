@@ -3155,6 +3155,31 @@ stub Ctx transfer, the same gap as Phase 15).
 **Counts.** vmguard-lift 30 · vmguard-compile 283 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 128 — INSERTPS / EXTRACTPS (SSE4.1 dword insert/extract)
+
+Two remaining SSE4.1 scalar-FP element ops, both pure bit-pattern moves
+(no FP arithmetic) and so straightforwardly hand-verifiable. **EXTRACTPS**
+`r/m32, xmm, imm8` is semantically identical to PEXTRD — extract dword
+`imm[1:0]` to a GPR — so it simply joins the existing `XmmExtract` path
+(`elem_bytes = 4`), no new op. **INSERTPS** gets `Op::XmmInsertps { dst,
+src, imm }` compiled to new VM opcodes `XMM_INSERTPS_RR/RM` (0x9A/0x9B):
+copy the source dword (`imm[7:6]` of `src` for the register form, or the
+m32 for the memory form) into `dst` dword `imm[5:4]`, then zero each dword
+whose `imm[3:0]` bit is set (`insertps_place`, mirrored in both crates).
+1 new pipeline test (284 total): `insertps_extractps` pins the exact
+INSERTPS result (`0x91`: src dword2 → dst dword1, dword0 zeroed) and
+EXTRACTPS (`eax = dword2`, zero-extending rax), then a random-vector
+differential over several INSERTPS imm modes, EXTRACTPS to two registers,
+and an m32-source INSERTPS.
+
+Remaining deferred: SSE4.2 string PCMPxSTRx (no KAT-strength external
+anchor; its intricate imm8 mode semantics are the one place left where a
+test could only check reference≡VM, not reference≡spec) and 256-bit YMM
+(needs the Windows-CI-verified 256-bit stub Ctx transfer).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 284 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate
