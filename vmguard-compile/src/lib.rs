@@ -1828,6 +1828,18 @@ impl Compiler {
                     self.b.xmm_pavg_rm(*dst, addr, *lane_bytes);
                 }
             },
+            Op::XmmPackedAvg3 { dst, src1, src2, lane_bytes } => {
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_pavg_rr(VEX_SCRATCH, *s, *lane_bytes),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_pavg_rm(VEX_SCRATCH, addr, *lane_bytes);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::XmmPackedMaddWd { dst, src } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_pmaddwd_rr(*dst, *s),
                 XmmMem::Mem(m) => {

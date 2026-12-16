@@ -4662,6 +4662,57 @@ fn vex_pminmax_pipeline_agreement() {
 }
 
 #[test]
+fn vex_pavg_ground_truth() {
+    // VPAVGB xmm0, xmm1, xmm2 (distinct): unsigned rounding average (a+b+1)>>1 per byte.
+    let b = asm(|a| a.vpavgb(xmm0, xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vpavgb should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128; // overwritten
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_10FFu128; // byte0=0xFF, byte1=0x10
+    m.xmm[2] = 0x0000_0000_0000_0000_0000_0000_0000_2001u128; // byte0=0x01, byte1=0x20
+    assert!(m.run(&l.ops));
+    // (0xFF+0x01+1)>>1=0x80 ; (0x10+0x20+1)>>1=0x18
+    assert_eq!(m.xmm[0] & 0xFFFF, 0x1880, "vpavgb rounding average bytes");
+
+    // VPAVGW xmm0, xmm1, xmm0 (dst==src2): word rounding average; saturate-free carry.
+    let b = asm(|a| a.vpavgw(xmm0, xmm1, xmm0).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0000_FFFFu128; // src1 word0 = 0xFFFF
+    m.xmm[0] = 0x0000_0000_0000_0000_0000_0000_0000_FFFFu128; // src2 word0 = 0xFFFF
+    assert!(m.run(&l.ops));
+    // (0xFFFF+0xFFFF+1)>>1 = 0xFFFF
+    assert_eq!(m.xmm[0] & 0xFFFF, 0xFFFF, "vpavgw rounding average word, dst==src2");
+}
+
+#[test]
+fn vex_pavg_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("vpavgb", |a| a.vpavgb(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vpavgb_d_s1", |a| a.vpavgb(xmm0, xmm0, xmm1).map(|_| ())),
+        ("vpavgw", |a| a.vpavgw(xmm3, xmm4, xmm5).map(|_| ())),
+        ("vpavgw_d_s2", |a| a.vpavgw(xmm6, xmm7, xmm6).map(|_| ())),
+        ("vpavgb_same", |a| a.vpavgb(xmm8, xmm8, xmm8).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_0A76u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..40 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                *lane = ((rng.next() as u128) << 64) | rng.next() as u128;
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn vex_pmul_ground_truth() {
     // VPMULLW xmm0, xmm1, xmm2 (distinct): low 16 of each word product.
     // 0x0003*0x0005=0x000F; 0x1000*0x0010=0x10000 -> low16 0.

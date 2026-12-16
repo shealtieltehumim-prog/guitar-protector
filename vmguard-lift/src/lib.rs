@@ -688,6 +688,9 @@ pub enum Op {
     /// Per lane `(a + b + 1) >> 1` computed without overflow. `src` is an
     /// XMM reg or m128.
     XmmPackedAvg { dst: u8, src: XmmMem, lane_bytes: u8 },
+    /// VEX.128 packed unsigned rounding average (VPAVGB/VPAVGW), three-operand
+    /// `dst = avg(src1, src2)` per `lane_bytes` (1/2) lane. 128-bit only.
+    XmmPackedAvg3 { dst: u8, src1: u8, src2: XmmMem, lane_bytes: u8 },
     /// PMADDWD — multiply the eight signed 16-bit lanes pairwise and add
     /// adjacent products into four signed 32-bit results. `src` is an XMM
     /// reg or m128. The add wraps mod 2^32 (x86 does not saturate here).
@@ -1308,6 +1311,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Vpminub | Vpmaxub | Vpminsw | Vpmaxsw | Vpminsb | Vpmaxsb | Vpminuw | Vpmaxuw
         | Vpminsd | Vpmaxsd | Vpminud | Vpmaxud => instr.op_register(0).is_xmm(),
         Pavgb | Pavgw => true,
+        Vpavgb | Vpavgw => instr.op_register(0).is_xmm(),
         Pmaddwd => true,
         Pmuludq => true,
         Psadbw => true,
@@ -1708,6 +1712,25 @@ fn lift_sse(instr: &Instruction) -> Op {
                 None => return unsupported(instr),
             };
             return Op::XmmPackedAvg { dst, src, lane_bytes };
+        }
+        Vpavgb | Vpavgw => {
+            let lane_bytes = if instr.mnemonic() == Vpavgb { 1 } else { 2 };
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::XmmPackedAvg3 { dst, src1, src2, lane_bytes };
         }
         Pmaddwd => {
             let dst = match xmm_operand(instr, 0) {
@@ -3300,6 +3323,14 @@ impl Machine {
                 Op::XmmPackedAvg { dst, src, lane_bytes } => {
                     let a = self.xmm[*dst as usize];
                     let b = match src {
+                        XmmMem::Xmm(s) => self.xmm[*s as usize],
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
+                    };
+                    self.xmm[*dst as usize] = packed_avg(a, b, *lane_bytes);
+                }
+                Op::XmmPackedAvg3 { dst, src1, src2, lane_bytes } => {
+                    let a = self.xmm[*src1 as usize];
+                    let b = match src2 {
                         XmmMem::Xmm(s) => self.xmm[*s as usize],
                         XmmMem::Mem(m) => self.load_n(self.ea(m), 16),
                     };

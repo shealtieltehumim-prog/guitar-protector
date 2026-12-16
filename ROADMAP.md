@@ -2453,6 +2453,20 @@ VPSUBUSW `1-5→0` with `dst == src2`) and an 8-mnemonic aliasing sweep.
 **Counts.** vmguard-lift 30 · vmguard-compile 194 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 78 — VEX.128 packed unsigned rounding average (3-operand)
+
+`Op::XmmPackedAvg3 { dst, src1, src2, lane_bytes }` — VPAVGB/VPAVGW,
+three-operand `dst = (src1 + src2 + 1) >> 1` per unsigned 1/2-byte lane,
+via the scratch XMM, reusing the existing `packed_avg` helper and the
+`XMM_PAVG` VM opcode (no new VM opcode). Register and memory `src2`.
+2 new pipeline tests (196 total): `vex_pavg_ground_truth` (VPAVGB
+`(0xFF+0x01+1)>>1=0x80`, `(0x10+0x20+1)>>1=0x18`; VPAVGW
+`(0xFFFF+0xFFFF+1)>>1=0xFFFF` with `dst == src2`) and a 5-variant
+aliasing sweep (distinct / dst==src1 / dst==src2 / all-same).
+
+**Counts.** vmguard-lift 30 · vmguard-compile 196 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ---
 
 # Roadmap, honestly
