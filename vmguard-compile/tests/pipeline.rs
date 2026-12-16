@@ -4713,6 +4713,90 @@ fn vex_pavg_pipeline_agreement() {
 }
 
 #[test]
+fn vex_cvt_ground_truth() {
+    // VCVTSS2SD xmm0, xmm1, xmm2: low f64 = (f64)(src2 low f32); upper 64 from src1.
+    let b = asm(|a| a.vcvtss2sd(xmm0, xmm1, xmm2).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    assert!(l.fully_supported, "vcvtss2sd should lift: {:?}", l.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128; // overwritten
+    m.xmm[1] = 0xDEAD_BEEF_CAFE_BABE_0000_0000_0000_0000u128; // src1 upper marker
+    m.xmm[2] = f32::to_bits(2.5) as u128; // src2 low f32 = 2.5
+    assert!(m.run(&l.ops));
+    let expect = (0xDEAD_BEEF_CAFE_BABEu128 << 64) | (f64::to_bits(2.5) as u128);
+    assert_eq!(m.xmm[0], expect, "vcvtss2sd: low=2.5 f64, upper 64 from src1");
+
+    // VCVTSD2SS xmm0, xmm1, xmm0 (dst==src2): low f32 = (f32)(src2 low f64), upper from src1.
+    let b = asm(|a| a.vcvtsd2ss(xmm0, xmm1, xmm0).map(|_| ()));
+    let l = lift(&b, 0x1000);
+    let mut m = Machine::new();
+    m.xmm[1] = 0x1111_1111_2222_2222_3333_3333_4444_4444u128; // src1 upper 96 markers
+    m.xmm[0] = f64::to_bits(-6.25) as u128; // src2(=dst) low f64 = -6.25
+    assert!(m.run(&l.ops));
+    let expect = (0x1111_1111_2222_2222_3333_3333u128 << 32) | (f32::to_bits(-6.25) as u128);
+    assert_eq!(m.xmm[0], expect, "vcvtsd2ss dst==src2: low=-6.25 f32, upper 96 from src1");
+}
+
+#[test]
+fn vex_cvt_pipeline_agreement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    // float -> int (GPR dst), pure-frontend:
+    let f2i: &[(&str, Build)] = &[
+        ("vcvtss2si", |a| a.vcvtss2si(eax, xmm1).map(|_| ())),
+        ("vcvtsd2si", |a| a.vcvtsd2si(ecx, xmm2).map(|_| ())),
+        ("vcvttss2si", |a| a.vcvttss2si(rdx, xmm3).map(|_| ())),
+        ("vcvttsd2si", |a| a.vcvttsd2si(r8, xmm4).map(|_| ())),
+    ];
+    for (name, build) in f2i {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_C271u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..24 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                // Finite seed: low 32 bits an f32, low 64 bits an f64, upper random.
+                let v = (rng.next() as f64 / 1e7) - 300.0;
+                let f32bits = f32::to_bits(v as f32) as u128;
+                let f64bits = f64::to_bits(v) as u128;
+                // Low dword drives the f32 path; the full low qword drives the f64 path.
+                *lane = (f64bits & !0xFFFF_FFFFu128) | f32bits | ((rng.next() as u128) << 64);
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+
+    // 3-operand VEX converts (write XMM):
+    let three: &[(&str, Build)] = &[
+        ("vcvtss2sd", |a| a.vcvtss2sd(xmm0, xmm1, xmm2).map(|_| ())),
+        ("vcvtsd2ss_d_s1", |a| a.vcvtsd2ss(xmm0, xmm0, xmm1).map(|_| ())),
+        ("vcvtss2sd_d_s2", |a| a.vcvtss2sd(xmm3, xmm4, xmm3).map(|_| ())),
+        ("vcvtsi2sd", |a| a.vcvtsi2sd(xmm5, xmm6, ecx).map(|_| ())),
+        ("vcvtsi2ss", |a| a.vcvtsi2ss(xmm7, xmm8, rdx).map(|_| ())),
+    ];
+    for (name, build) in three {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0x3000_C3F2u64.wrapping_add(name.len() as u64 * 71));
+        for trial in 0..24 {
+            let mut xmm = [0u128; 16];
+            for lane in xmm.iter_mut() {
+                let v = (rng.next() as f64 / 1e7) - 300.0;
+                *lane = (f64::to_bits(v) as u128) | ((rng.next() as u128) << 64);
+            }
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = (rng.next() % 2_000_000).wrapping_sub(1_000_000);
+            }
+            compare_once_xmm(name, trial, &lifted, &prog, gpr, [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn dup_moves_ground_truth() {
     let src = 0xDDDD_3333_CCCC_2222_BBBB_1111_AAAA_0000u128; // dwords d0..d3
 

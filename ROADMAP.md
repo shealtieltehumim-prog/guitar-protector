@@ -2722,6 +2722,27 @@ every aliasing shape including `dst == mask`.
 **Counts.** vmguard-lift 30 · vmguard-compile 224 · vm-core 196 ·
 protect 11.  clippy clean; Windows check passes.
 
+### Increment 95 — VEX.128 scalar conversions (float↔int)
+
+Two shapes. **VCVTSS2SI/VCVTSD2SI/VCVTTSS2SI/VCVTTSD2SI** (float→int to a
+GPR) are 2-operand with the same layout as their SSE forms and write a
+GPR (no upper-lane concern) → pure-frontend onto `Op::CvtF2I`.
+**VCVTSS2SD/VCVTSD2SS** (`Op::CvtF2F3`) and **VCVTSI2SS/VCVTSI2SD**
+(`Op::CvtI2F3`) are three-operand: the low lane is the converted value
+(from src2, or from the GPR), and the upper 96/64 bits come from
+**src1** (the VEX scalar wrinkle). They lower via the scratch XMM reusing
+the existing `xmm_cvt_f2f`/`xmm_cvt_i2f` builders — the VM's CVT opcodes
+already preserve the destination's upper lanes, so scratch=src1 carries
+them. No new VM opcode; register and memory sources. 2 new pipeline
+tests (230 total): `vex_cvt_ground_truth` (VCVTSS2SD low=2.5 with upper
+64 from src1, VCVTSD2SS with `dst == src2` and upper 96 from src1) and a
+two-part sweep — the four float→int forms over finite-seeded lanes
+(GPR outputs differential-checked) and the four 3-operand converts over
+random GPR/XMM inputs and aliasing shapes.
+
+**Counts.** vmguard-lift 30 · vmguard-compile 230 · vm-core 196 ·
+protect 11.  clippy clean; Windows check passes.
+
 ### Increment 94 — duplicate moves MOVDDUP / MOVSLDUP / MOVSHDUP (SSE + VEX, pure-frontend)
 
 MOVDDUP/MOVSLDUP/MOVSHDUP and their VEX forms were unimplemented at

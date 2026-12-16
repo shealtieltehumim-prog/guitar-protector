@@ -1643,6 +1643,23 @@ impl Compiler {
                 };
                 self.b.xmm_cvt_i2f(*dst, src_reg, *src64, *to_double);
             }
+            Op::CvtI2F3 { dst, src1, src, src64, to_double } => {
+                // VEX VCVTSI2SS/SD: low = convert(GPR), upper from src1 via the scratch.
+                let iwidth = if *src64 { Width::W64 } else { Width::W32 };
+                let src_reg = match src {
+                    Rm::Reg(g) => self.read_gpr(*g, iwidth),
+                    Rm::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        let tmp = self.b.reg();
+                        self.b.load(tmp, addr, mem_width(iwidth), false);
+                        tmp
+                    }
+                };
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                self.b.xmm_cvt_i2f(VEX_SCRATCH, src_reg, *src64, *to_double);
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::CvtF2F { dst, src, to_double } => match src {
                 XmmMem::Xmm(s) => self.b.xmm_cvt_f2f_rr(*dst, *s, *to_double),
                 XmmMem::Mem(m) => {
@@ -1650,6 +1667,20 @@ impl Compiler {
                     self.b.xmm_cvt_f2f_rm(*dst, addr, *to_double);
                 }
             },
+            Op::CvtF2F3 { dst, src1, src2, to_double } => {
+                // VEX scalar convert: low = convert(src2), upper from src1. The VM's
+                // CVT preserves the destination's upper lanes, so scratch=src1 carries them.
+                const VEX_SCRATCH: u8 = 16;
+                self.b.xmm_mov_rr(VEX_SCRATCH, *src1, 16);
+                match src2 {
+                    XmmMem::Xmm(s) => self.b.xmm_cvt_f2f_rr(VEX_SCRATCH, *s, *to_double),
+                    XmmMem::Mem(m) => {
+                        let addr = self.effective_addr(m);
+                        self.b.xmm_cvt_f2f_rm(VEX_SCRATCH, addr, *to_double);
+                    }
+                }
+                self.b.xmm_mov_rr(*dst, VEX_SCRATCH, 16);
+            }
             Op::CvtF2I { dst, src, from_double, truncate } => {
                 let dst64 = dst.width == Width::W64;
                 let tmp = self.b.reg();

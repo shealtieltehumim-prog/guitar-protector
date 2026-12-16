@@ -566,10 +566,16 @@ pub enum Op {
     /// preserving the upper bits. Round-to-nearest-even (default MXCSR);
     /// never overflows (every int fits the FP exponent range).
     CvtI2F { dst: u8, src: Rm, src64: bool, to_double: bool },
+    /// VEX VCVTSI2SS/SD: 3-operand — low lane converted from the GPR `src`, the
+    /// upper lanes taken from `src1`.
+    CvtI2F3 { dst: u8, src1: u8, src: Rm, src64: bool, to_double: bool },
     /// Scalar FP → FP conversion: CVTSD2SS (`to_double`=false) and CVTSS2SD
     /// (`to_double`=true). Converts `src`'s low bits (the opposite width) to
     /// `dst`'s low 64/32 bits, preserving the upper bits.
     CvtF2F { dst: u8, src: XmmMem, to_double: bool },
+    /// VEX VCVTSS2SD/SD2SS: 3-operand — low lane converted from `src2`, the upper
+    /// lanes taken from `src1`.
+    CvtF2F3 { dst: u8, src1: u8, src2: XmmMem, to_double: bool },
     /// Scalar FP → signed-integer conversion: CVTTSD2SI/CVTTSS2SI (`truncate`)
     /// and the rounding CVTSD2SI/CVTSS2SI. `src` is an XMM reg or m64/m32
     /// (`from_double` selects the width); `dst` is a GPR (its `width` selects
@@ -1313,6 +1319,10 @@ fn is_sse(instr: &Instruction) -> bool {
         Ucomisd | Ucomiss | Comisd | Comiss => true,
         Cvtsi2sd | Cvtsi2ss | Cvtsd2ss | Cvtss2sd => true,
         Cvttsd2si | Cvttss2si | Cvtsd2si | Cvtss2si => true,
+        // VEX scalar float→int: 2-operand (GPR dst, XMM/mem src), same layout as SSE.
+        Vcvttsd2si | Vcvttss2si | Vcvtsd2si | Vcvtss2si => true,
+        // VEX scalar converts: 3-operand (dst, src1 for upper lanes, src2 value).
+        Vcvtsd2ss | Vcvtss2sd | Vcvtsi2sd | Vcvtsi2ss => instr.op_register(0).is_xmm(),
         Sqrtsd | Sqrtss => true,
         Minsd | Maxsd | Minss | Maxss => true,
         Pxor | Pand | Por | Pandn => true,
@@ -1475,9 +1485,63 @@ fn lift_sse(instr: &Instruction) -> Op {
             };
             return Op::CvtF2F { dst, src, to_double };
         }
-        Cvttsd2si | Cvttss2si | Cvtsd2si | Cvtss2si => {
-            let from_double = matches!(instr.mnemonic(), Cvttsd2si | Cvtsd2si);
-            let truncate = matches!(instr.mnemonic(), Cvttsd2si | Cvttss2si);
+        Vcvtss2sd | Vcvtsd2ss => {
+            // 3-operand: low lane = convert(src2), upper lanes from src1.
+            let to_double = instr.mnemonic() == Vcvtss2sd;
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let src2 = match xmm_operand(instr, 2) {
+                Some(x) => x,
+                None => return unsupported(instr),
+            };
+            return Op::CvtF2F3 { dst, src1, src2, to_double };
+        }
+        Vcvtsi2sd | Vcvtsi2ss => {
+            // 3-operand: low lane = convert(GPR src), upper lanes from src1.
+            let to_double = instr.mnemonic() == Vcvtsi2sd;
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            let src1 = match instr.op_kind(1) {
+                OpKind::Register => match xmm_idx(instr.op_register(1)) {
+                    Some(s) => s,
+                    None => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            let (src, src64) = match instr.op_kind(2) {
+                OpKind::Register => match map_reg(instr.op_register(2)) {
+                    Some(g) if matches!(g.width, Width::W32 | Width::W64) => {
+                        (Rm::Reg(g), g.width == Width::W64)
+                    }
+                    _ => return unsupported(instr),
+                },
+                OpKind::Memory => match (mem_ref(instr), mem_width(instr)) {
+                    (Some(m), Some(w)) if matches!(w, Width::W32 | Width::W64) => {
+                        (Rm::Mem(m), w == Width::W64)
+                    }
+                    _ => return unsupported(instr),
+                },
+                _ => return unsupported(instr),
+            };
+            return Op::CvtI2F3 { dst, src1, src, src64, to_double };
+        }
+        Cvttsd2si | Cvttss2si | Cvtsd2si | Cvtss2si | Vcvttsd2si | Vcvttss2si | Vcvtsd2si
+        | Vcvtss2si => {
+            // VEX forms are a pure-frontend add: identical 2-operand layout (GPR dst,
+            // XMM/mem src), writing a GPR so there is no upper-lane concern.
+            let from_double = matches!(instr.mnemonic(), Cvttsd2si | Cvtsd2si | Vcvttsd2si | Vcvtsd2si);
+            let truncate = matches!(instr.mnemonic(), Cvttsd2si | Cvttss2si | Vcvttsd2si | Vcvttss2si);
             let dst = match dst_reg(instr) {
                 Some(g) if matches!(g.width, Width::W32 | Width::W64) => g,
                 _ => return unsupported(instr),
@@ -3626,6 +3690,37 @@ impl Machine {
                     let mask = xmm_mask(dst_bytes);
                     let di = *dst as usize;
                     self.xmm[di] = (self.xmm[di] & !mask) | ((bits as u128) & mask);
+                }
+                Op::CvtF2F3 { dst, src1, src2, to_double } => {
+                    let src_bytes: u8 = if *to_double { 4 } else { 8 };
+                    let src_bits = match src2 {
+                        XmmMem::Xmm(s) => (self.xmm[*s as usize] & xmm_mask(src_bytes)) as u64,
+                        XmmMem::Mem(m) => self.load_n(self.ea(m), src_bytes) as u64,
+                    };
+                    let (bits, dst_bytes) = if *to_double {
+                        (f64::from(f32::from_bits(src_bits as u32)).to_bits(), 8u8)
+                    } else {
+                        ((f64::from_bits(src_bits) as f32).to_bits() as u64, 4u8)
+                    };
+                    let mask = xmm_mask(dst_bytes);
+                    let upper = self.xmm[*src1 as usize]; // upper lanes from src1
+                    self.xmm[*dst as usize] = (upper & !mask) | ((bits as u128) & mask);
+                }
+                Op::CvtI2F3 { dst, src1, src, src64, to_double } => {
+                    let raw = self.read_rm(*src, if *src64 { Width::W64 } else { Width::W32 });
+                    let ival: i64 = if *src64 {
+                        raw as i64
+                    } else {
+                        (raw as u32) as i32 as i64
+                    };
+                    let (bits, nbytes) = if *to_double {
+                        ((ival as f64).to_bits(), 8u8)
+                    } else {
+                        ((ival as f32).to_bits() as u64, 4u8)
+                    };
+                    let mask = xmm_mask(nbytes);
+                    let upper = self.xmm[*src1 as usize]; // upper lanes from src1
+                    self.xmm[*dst as usize] = (upper & !mask) | ((bits as u128) & mask);
                 }
                 Op::CvtF2I { dst, src, from_double, truncate } => {
                     let src_bytes: u8 = if *from_double { 8 } else { 4 };
