@@ -3483,6 +3483,28 @@ With this the entire empirical lift-scan list is cleared. Remaining deferred:
 **Counts.** vmguard-lift 32 · vmguard-compile 298 · vm-core 196 ·
 protect 11.  clippy fully clean; Windows check passes.
 
+### Increment 142 — PSLLDQ / PSRLDQ (whole-register byte shift)
+
+A second, broader empirical lift-scan turned up more gaps (8-bit MUL/DIV/
+IMUL, 8/16-bit shifts/rotates, CMOVcc-with-memory, PSHUFLW/HW, MOVHPS/MOVLPS,
+memory forms of PINSR/PEXTR/EXTRACTPS, JRCXZ, …); this increment takes the
+first: PSLLDQ/PSRLDQ, the whole-128-bit-register byte shift (distinct from the
+per-lane `XmmShift`). `Op::XmmByteShift { dst, left, count }` shifts the
+register by `min(count,16)` bytes, zero-filling — a plain `u128 << / >> (n*8)`
+— confirmed bit-for-bit against `_mm_slli_si128`/`_mm_srli_si128` over all
+counts 0..=20. Compiles to one new VM opcode `XMM_BYTESHIFT` (0xAE), mirrored
+in the `Machine`. 1 new pipeline test (299 total): `byte_shift_dq` pins the
+`<<8`/`>>8`/count-16-zero KATs and runs an 8-variant random differential
+across both directions and representative counts.
+
+Remaining deferred: 256-bit YMM (Windows-CI Ctx transfer). New lift-scan
+backlog (parked): 8-bit MUL/DIV/IMUL and 8/16-bit shifts/rotates, CMOVcc with
+a memory source, PSHUFLW/PSHUFHW, MOVHPS/MOVLPS, the memory forms of
+PINSRB/W + PEXTRB + EXTRACTPS + MOVDDUP/UNPCKLPS, JRCXZ/LOOPNE.
+
+**Counts.** vmguard-lift 32 · vmguard-compile 299 · vm-core 196 ·
+protect 11.  clippy fully clean; Windows check passes.
+
 ### Increment 107 — BMI2 RORX (flag-free rotate)
 
 `Op::Rorx { dst, src, imm, width }` — rotate-right by an immediate

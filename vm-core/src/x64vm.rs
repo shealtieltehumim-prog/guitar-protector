@@ -542,6 +542,9 @@ pub const BT_MEM_REG: u8 = 0xAC;
 /// `data` to `[rdi]`: byte `i` is written iff the MSB of `mask` byte `i` is
 /// set; unselected bytes are left unchanged.
 pub const MASKMOVDQU: u8 = 0xAD;
+/// `XMM_BYTESHIFT dst_xmm, left, count` — PSLLDQ/PSRLDQ: shift the whole 128-bit
+/// register by `count` bytes (saturated to 16), zero-filling. `left`=1 → PSLLDQ.
+pub const XMM_BYTESHIFT: u8 = 0xAE;
 
 /// Memory-access width, encoded as a single byte in the bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2509,6 +2512,12 @@ impl Builder {
         self.u8(mask);
         self.r(rdi);
     }
+    pub fn xmm_byteshift(&mut self, dst: u8, left: bool, count: u8) {
+        self.u8(XMM_BYTESHIFT);
+        self.u8(dst);
+        self.u8(left as u8);
+        self.u8(count);
+    }
     pub fn xmm_bit_rr(&mut self, dst: u8, src: u8, kind: u8) {
         self.u8(XMM_BIT_RR);
         self.u8(dst);
@@ -4307,6 +4316,19 @@ impl Vm {
                             self.store_mem(base.wrapping_add(i), MemWidth::B1, byte);
                         }
                     }
+                }
+                XMM_BYTESHIFT => {
+                    let (dst, left, count) = (c.xmm()?, c.u8()? != 0, c.u8()?);
+                    let v = self.get_xmm(dst);
+                    let n = (count as u32).min(16) * 8;
+                    let r = if n >= 128 {
+                        0
+                    } else if left {
+                        v << n
+                    } else {
+                        v >> n
+                    };
+                    self.set_xmm(dst, r);
                 }
                 XMM_BIT_RR => {
                     let (d, s, kind) = (c.xmm()?, c.xmm()?, c.u8()?);

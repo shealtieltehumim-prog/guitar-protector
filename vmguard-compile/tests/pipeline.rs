@@ -679,6 +679,56 @@ fn pushfq_popfq() {
 }
 
 #[test]
+fn byte_shift_dq() {
+    // PSLLDQ/PSRLDQ: whole-register byte shift (count saturated to 16), zero
+    // fill. Confirmed bit-for-bit against _mm_slli/srli_si128.
+    // KAT: value << 8 (shift left 1 byte) and >> 8 (right 1 byte).
+    let v = 0x0F0E_0D0C_0B0A_0908_0706_0504_0302_0100u128;
+    let ll = lift(&asm(|a| a.pslldq(xmm0, 1i32)), 0x1000);
+    assert!(ll.fully_supported, "pslldq should lift: {:?}", ll.ops);
+    let mut m = Machine::new();
+    m.xmm[0] = v;
+    assert!(m.run(&ll.ops));
+    assert_eq!(m.xmm[0], v << 8, "pslldq 1 → <<8");
+    let lr = lift(&asm(|a| a.psrldq(xmm0, 1i32)), 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = v;
+    assert!(m.run(&lr.ops));
+    assert_eq!(m.xmm[0], v >> 8, "psrldq 1 → >>8");
+    // Count ≥ 16 → zero.
+    let l16 = lift(&asm(|a| a.pslldq(xmm0, 16i32)), 0x1000);
+    let mut m = Machine::new();
+    m.xmm[0] = v;
+    assert!(m.run(&l16.ops));
+    assert_eq!(m.xmm[0], 0, "pslldq 16 → 0");
+
+    // Differential over counts and both directions, random xmm0.
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let variants: &[(&str, Build)] = &[
+        ("pslldq0", |a| a.pslldq(xmm0, 0i32).map(|_| ())),
+        ("pslldq3", |a| a.pslldq(xmm0, 3i32).map(|_| ())),
+        ("pslldq8", |a| a.pslldq(xmm0, 8i32).map(|_| ())),
+        ("pslldq15", |a| a.pslldq(xmm0, 15i32).map(|_| ())),
+        ("pslldq17", |a| a.pslldq(xmm0, 17i32).map(|_| ())),
+        ("psrldq1", |a| a.psrldq(xmm0, 1i32).map(|_| ())),
+        ("psrldq7", |a| a.psrldq(xmm0, 7i32).map(|_| ())),
+        ("psrldq16", |a| a.psrldq(xmm0, 16i32).map(|_| ())),
+    ];
+    for (name, build) in variants {
+        let bytes = asm(*build);
+        let lifted = lift(&bytes, 0x1000);
+        assert!(lifted.fully_supported, "{name} should lift: {:?}", lifted.ops);
+        let prog = compile(&lifted).unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
+        let mut rng = Rng(0xB5_0000 ^ (name.len() as u64 * 37));
+        for trial in 0..32 {
+            let mut xmm = [0u128; 16];
+            xmm[0] = ((rng.next() as u128) << 64) | rng.next() as u128;
+            compare_once_xmm(name, trial, &lifted, &prog, [0u64; 16], [false; 6], xmm, None);
+        }
+    }
+}
+
+#[test]
 fn maskmovdqu() {
     // Byte-granular masked store of xmm1 to [rdi], selected by the MSB of each
     // byte of xmm2. Semantics confirmed bit-for-bit against _mm_maskmoveu_si128.

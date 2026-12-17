@@ -2876,6 +2876,9 @@ impl Compiler {
                     }
                 }
             }
+            Op::XmmByteShift { dst, left, count } => {
+                self.b.xmm_byteshift(*dst, *left, *count);
+            }
             Op::XmmShift3 { kind, dst, src1, count, lane_bytes } => {
                 // 3-operand: data from src1, count from the third operand. The count
                 // register (0..15) never collides with the scratch (16).

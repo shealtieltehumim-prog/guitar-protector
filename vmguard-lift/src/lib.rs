@@ -788,6 +788,9 @@ pub enum Op {
     /// 64-bit lane form in SSE2.
     XmmShift { kind: ShiftKind, dst: u8, count: XmmShiftCount, lane_bytes: u8 },
     XmmShift3 { kind: ShiftKind, dst: u8, src1: u8, count: XmmShiftCount, lane_bytes: u8 },
+    /// PSLLDQ/PSRLDQ — shift the whole 128-bit register by `count` *bytes*
+    /// (immediate, saturated to 16), zero-filling. `left` picks PSLLDQ.
+    XmmByteShift { dst: u8, left: bool, count: u8 },
     /// MOVD/MOVQ, GPR/mem → XMM: `dst` low `width` (4 or 8) bytes = `src`,
     /// with the rest of the 128-bit register zeroed. `src` is a GPR or memory.
     MovToXmm { dst: u8, src: Rm, width: u8 },
@@ -1977,6 +1980,7 @@ fn is_sse(instr: &Instruction) -> bool {
         Vmpsadbw => instr.op_register(0).is_xmm(),
         Pmovmskb | Movmskps | Movmskpd => true,
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => true,
+        Pslldq | Psrldq => true,
         Vpsllw | Vpslld | Vpsllq | Vpsrlw | Vpsrld | Vpsrlq | Vpsraw | Vpsrad => {
             instr.op_register(0).is_xmm()
         }
@@ -3342,6 +3346,17 @@ fn lift_sse(instr: &Instruction) -> Op {
                 _ => return unsupported(instr),
             };
             return Op::XmmShift { kind, dst, count, lane_bytes };
+        }
+        Pslldq | Psrldq => {
+            let left = instr.mnemonic() == Pslldq;
+            let dst = match xmm_operand(instr, 0) {
+                Some(XmmMem::Xmm(d)) => d,
+                _ => return unsupported(instr),
+            };
+            if instr.op_kind(1) != OpKind::Immediate8 {
+                return unsupported(instr);
+            }
+            return Op::XmmByteShift { dst, left, count: instr.immediate8() };
         }
         Vpsllw | Vpslld | Vpsllq | Vpsrlw | Vpsrld | Vpsrlq | Vpsraw | Vpsrad => {
             // 3-operand: op0=dst, op1=src1 (data), op2=count (imm8 / xmm / m128).
@@ -5588,6 +5603,17 @@ impl Machine {
                     };
                     let a = self.xmm[*src1 as usize];
                     self.xmm[*dst as usize] = packed_shift(a, *kind, cnt, *lane_bytes);
+                }
+                Op::XmmByteShift { dst, left, count } => {
+                    let v = self.xmm[*dst as usize];
+                    let n = (*count as u32).min(16) * 8;
+                    self.xmm[*dst as usize] = if n >= 128 {
+                        0
+                    } else if *left {
+                        v << n
+                    } else {
+                        v >> n
+                    };
                 }
                 Op::MovToXmm { dst, src, width } => {
                     let w = if *width == 8 { Width::W64 } else { Width::W32 };
